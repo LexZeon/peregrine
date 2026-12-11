@@ -315,6 +315,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     };
     let touch = Arc::new(Mutex::new(touch));
     let keyboard = Arc::new(keyboard);
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let control = control::serve(control::Targets {
         machine: Arc::downgrade(&machine),
         display: display.clone(),
@@ -322,6 +323,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         keyboard: keyboard.clone(),
         sensors: sensors.clone(),
         adb,
+        ready: ready.clone(),
     })
     .context("打开控制通道")?;
     control.write(&config.instance_dir).context("写 run.json")?;
@@ -330,7 +332,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     if let Some(adb) = adb {
         let mut provision = config.provision;
         provision.connect_wifi &= config.network;
-        provision::spawn(provision, Arc::downgrade(&machine), adb).context("启动开机整备线程")?;
+        provision::spawn(provision, Arc::downgrade(&machine), adb, ready).context("启动开机整备线程")?;
     }
 
     Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, _run_file: run_file })

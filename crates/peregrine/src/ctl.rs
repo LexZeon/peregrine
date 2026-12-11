@@ -19,6 +19,11 @@ pub struct Target {
 }
 
 impl Target {
+    #[cfg(test)]
+    pub(crate) fn at(dir: PathBuf) -> Target {
+        Target { instance: Some(dir) }
+    }
+
     /// 这次操作的是哪台虚拟机（它的数据目录）。
     pub fn dir(&self) -> Result<PathBuf> {
         match &self.instance {
@@ -33,12 +38,12 @@ impl Target {
         RunInfo::read(&dir).with_context(|| format!("{} 里没有正在运行的虚拟机（先用 peregrine boot 启动）", dir.display()))
     }
 
-    fn control(&self) -> Result<Client> {
+    pub(crate) fn control(&self) -> Result<Client> {
         let info = self.info()?;
         Client::connect(&info).with_context(|| format!("连不上虚拟机的控制通道 {}（它可能已经退出）", info.control))
     }
 
-    fn adb(&self, timeout: Duration) -> Result<Adb> {
+    pub(crate) fn adb(&self, timeout: Duration) -> Result<Adb> {
         let info = self.info()?;
         let addr = info.adb.context("这台虚拟机启动时没有开 adb")?;
         Adb::connect_tcp(addr, timeout).with_context(|| format!("连不上 adb {addr}（安卓可能还没启动完，可以先 peregrine wait-boot）"))
@@ -102,11 +107,17 @@ pub enum Ctl {
 
 /// 把一帧 `bgra8` 像素存成 PNG。
 pub fn save_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()> {
+    let png = encode_png(width, height, bgra)?;
+    std::fs::write(path, png).with_context(|| format!("写 {}", path.display()))
+}
+
+/// 把一帧 `bgra8` 像素编码成 PNG。
+pub fn encode_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
-        bail!("屏幕还没点亮，没有画面可存");
+        bail!("屏幕还没点亮，没有画面");
     }
-    let file = std::fs::File::create(path).with_context(|| format!("创建 {}", path.display()))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    let mut out = Vec::with_capacity(bgra.len() / 8);
+    let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     // 截图常常是给程序看的，存得快比文件小要紧。
@@ -117,7 +128,28 @@ pub fn save_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()>
         rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
     }
     writer.write_image_data(&rgb)?;
-    Ok(())
+    writer.finish()?;
+    Ok(out)
+}
+
+/// 这台安卓现在的状态。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum State {
+    /// 没有虚拟机在跑（或者还没来得及把自己登记到实例目录里）。
+    NotRunning,
+    /// 虚拟机在跑，安卓还在开机。
+    Booting,
+    /// 安卓开机完成，开机整备（关锁屏、连 Wi-Fi……）也做完了。
+    Ready,
+}
+
+pub(crate) fn state(target: &Target) -> State {
+    let Ok(mut control) = target.control() else { return State::NotRunning };
+    match control.call(&Request::Info) {
+        Ok(reply) if reply.json["ready"] == true => State::Ready,
+        Ok(_) => State::Booting,
+        Err(_) => State::NotRunning,
+    }
 }
 
 pub fn run(target: Target, command: Ctl) -> Result<i32> {
@@ -198,25 +230,31 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
     Ok(0)
 }
 
-/// 反复问安卓 `sys.boot_completed`，直到它说启动完了。
+/// 等到安卓可以用了：开机完成，开机整备也做完了。
+///
+/// 可以紧跟在后台启动的 `peregrine boot` 后面调用：虚拟机还没来得及登记自己时接着等，
+/// 不算错；但它出现过又没了（启动失败、被停掉），就不再等。
 fn wait_boot(target: &Target, timeout: Duration) -> Result<i32> {
     let started = Instant::now();
+    let mut seen = false;
     loop {
-        // 虚拟机没了就不用等了。
-        target.control()?;
-        let booted = target
-            .adb(Duration::from_secs(2))
-            .ok()
-            .and_then(|adb| adb.shell("getprop sys.boot_completed").ok())
-            .is_some_and(|output| output.stdout_text().trim() == "1");
-        if booted {
-            println!("安卓已启动完成（等了 {:.1} 秒）", started.elapsed().as_secs_f64());
-            return Ok(0);
+        match state(target) {
+            State::Ready => {
+                println!("安卓已启动完成（等了 {:.1} 秒）", started.elapsed().as_secs_f64());
+                return Ok(0);
+            }
+            State::Booting => seen = true,
+            State::NotRunning if seen => bail!("虚拟机退出了，安卓没有启动完"),
+            State::NotRunning => {}
         }
         if started.elapsed() >= timeout {
-            eprintln!("等了 {} 秒安卓还没启动完", timeout.as_secs());
+            if seen {
+                eprintln!("等了 {} 秒安卓还没启动完", timeout.as_secs());
+            } else {
+                eprintln!("等了 {} 秒，{} 里一直没有虚拟机在运行（先用 peregrine boot 启动）", timeout.as_secs(), target.dir()?.display());
+            }
             return Ok(1);
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }

@@ -88,6 +88,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 它会一直运行到虚拟机关机。另开一个终端（或把上面那条放到后台）操作它，
 `--instance` 也可以用环境变量 `PEREGRINE_INSTANCE` 给：
 
+`wait-boot` 可以紧跟在后台启动的 `boot` 后面：它等到安卓开机完成、开机整备（关锁屏、连 Wi-Fi）也做完才返回。
+
 | 命令 | 作用 |
 |---|---|
 | `peregrine -i <实例> wait-boot` | 等安卓启动完成（M 系列上从启动命令算起约 8 秒） |
@@ -110,6 +112,21 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
 `crates/peregrine-runtime/src/control.rs` 开头，地址和口令在 `<实例目录>/run.json`。
+
+### 作为 MCP 服务接给 agent
+
+```bash
+peregrine mcp
+```
+
+走标准输入输出的 MCP 服务，操作默认那台安卓（别的加 `--instance <目录>`）。在 Claude Code 里接入：
+
+```bash
+claude mcp add peregrine -- peregrine mcp
+```
+
+工具：`status`、`start`（没在运行就启动并等到可用）、`stop`、`screenshot`（PNG，约 5 毫秒）、`tap`、`swipe`、`key`、
+`type_text`、`shell`、`launch_app`、`install_apk`、`push_file`、`pull_file`。坐标都是屏幕像素，和截图一一对应。
 
 ### 图形界面
 

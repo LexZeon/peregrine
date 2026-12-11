@@ -6,6 +6,7 @@ mod ctl;
 mod doctor;
 mod image;
 mod logger;
+mod mcp;
 #[cfg(target_arch = "aarch64")]
 mod run;
 // 终端的原始模式只有 `run`（把串口接到终端）用到。
@@ -47,6 +48,8 @@ enum Command {
         #[command(subcommand)]
         command: image::ImageCommand,
     },
+    /// 以 MCP 服务的形式运行（标准输入输出），让 AI agent 直接操作安卓
+    Mcp,
     #[command(flatten)]
     Ctl(ctl::Ctl),
 }
@@ -61,6 +64,7 @@ fn main() {
         #[cfg(target_arch = "aarch64")]
         Command::Run(args) => run::run(args),
         Command::Image { command } => image::run(command),
+        Command::Mcp => mcp::run(cli.target),
         Command::Ctl(command) => ctl::run(cli.target, command),
     };
     let code = match result {

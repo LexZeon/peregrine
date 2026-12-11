@@ -46,6 +46,7 @@
 - [x] 网络：virtio-net + 用户态 NAT（DHCP、DNS、TCP、UDP、ping；不需要管理员权限）。安卓里显示为连着
       名叫 VirtWifi 的 Wi-Fi，开机后自动连上
 - [x] `peregrine image fetch` 一条命令下载系统镜像
+- [x] MCP 服务（`peregrine mcp`）：AI agent 直接启动安卓、截图、点击、打字、执行命令、装应用
 - [x] 键位映射引擎（有单元测试）
 - [x] 一句话安装脚本（macOS 实测过；Windows 的还没在真机上跑过）
 
@@ -55,7 +56,6 @@
 
 还没做的：
 
-- [ ] MCP 服务
 - [ ] GPU 加速、蓝牙、电话、定位、摄像头的主机侧
 - [ ] 与现有模拟器的性能对比
 

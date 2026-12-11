@@ -8,7 +8,8 @@
 //!   是空闲时陷出的最大来源；日志仍然可以随时用 `logcat` 命令通过 adb 取。
 
 use std::net::SocketAddr;
-use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use peregrine_adb::Adb;
@@ -62,14 +63,22 @@ impl Provision {
 const BOOT_TIMEOUT: Duration = Duration::from_secs(600);
 const RETRY: Duration = Duration::from_millis(250);
 
-/// 在后台等安卓启动完成，然后执行整备命令。虚拟机没了就不等了。
-pub(crate) fn spawn(provision: Provision, machine: Weak<Machine>, adb: SocketAddr) -> std::io::Result<()> {
-    let Some(script) = provision.script() else { return Ok(()) };
+/// 在后台等安卓启动完成，然后执行整备命令，做完把 `ready` 置真。虚拟机没了就不等了。
+///
+/// `ready` 是给外面看的「可以用了」：安卓开机完成，而且该做的整备都做完了。
+pub(crate) fn spawn(
+    provision: Provision,
+    machine: Weak<Machine>,
+    adb: SocketAddr,
+    ready: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let script = provision.script();
     std::thread::Builder::new().name("provision".into()).spawn(move || {
         let started = Instant::now();
         while machine.strong_count() > 0 && started.elapsed() < BOOT_TIMEOUT {
-            if try_once(adb, &script) {
-                log::info!("开机整备完成（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
+            if try_once(adb, script.as_deref()) {
+                log::info!("安卓已就绪（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
+                ready.store(true, Ordering::Release);
                 return;
             }
             std::thread::sleep(RETRY);
@@ -79,13 +88,14 @@ pub(crate) fn spawn(provision: Provision, machine: Weak<Machine>, adb: SocketAdd
     Ok(())
 }
 
-/// 安卓已经启动完成的话执行脚本并返回真。
-fn try_once(addr: SocketAddr, script: &str) -> bool {
+/// 安卓已经启动完成的话执行脚本（如果有）并返回真。
+fn try_once(addr: SocketAddr, script: Option<&str>) -> bool {
     let Ok(adb) = Adb::connect_tcp(addr, Duration::from_secs(2)) else { return false };
     match adb.shell("getprop sys.boot_completed") {
         Ok(output) if output.stdout_text().trim() == "1" => {}
         _ => return false,
     }
+    let Some(script) = script else { return true };
     match adb.shell(script) {
         Ok(output) => {
             if output.exit_code.is_some_and(|code| code != 0) {

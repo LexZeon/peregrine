@@ -252,6 +252,8 @@ mod server {
         pub keyboard: Arc<Keyboard>,
         pub sensors: Sensors,
         pub adb: Option<SocketAddr>,
+        /// 安卓开机完成、开机整备也做完了。没开 adb 时没法知道，一直是假。
+        pub ready: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// 开始监听。返回的 [`RunInfo`] 由调用方写进实例目录。
@@ -341,6 +343,7 @@ mod server {
                         "height": t.display.height(),
                         "frames": t.display.generation(),
                         "adb": t.adb.map(|a| a.to_string()),
+                        "ready": t.ready.load(std::sync::atomic::Ordering::Acquire),
                         "pid": std::process::id(),
                         "exits": exits,
                     }),
