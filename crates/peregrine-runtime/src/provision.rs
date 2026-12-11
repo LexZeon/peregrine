@@ -51,11 +51,16 @@ impl Provision {
             // 已经存过就不再连一次，免得把开机时自动连上的连接又断开重连。
             steps.push("cmd wifi list-networks | grep -q VirtWifi || cmd wifi connect-network VirtWifi open");
         }
-        if !self.serial_logcat {
-            // 停服务要 root；userdebug 镜像里有 su。
-            steps.push("su 0 stop seriallogging");
-        }
         (!steps.is_empty()).then(|| steps.join("; "))
+    }
+
+    /// adb 一能用就执行的命令，不等开机完成。
+    ///
+    /// 「logcat 写串口」在开机最忙的那几秒里写得最多（Mac 上开机阶段七成的陷出来自它），
+    /// 而 adb 在开机第一秒就能连上了。`stop` 对还没启动的服务也有效：init 会把它标成禁用，
+    /// 等到按类别启动服务时跳过它。停服务要 root；userdebug 镜像里有 su。
+    fn early_script(&self) -> Option<&'static str> {
+        (!self.serial_logcat).then_some("su 0 stop seriallogging")
     }
 }
 
@@ -81,9 +86,19 @@ pub(crate) fn spawn(
     stage: Arc<AtomicU8>,
 ) -> std::io::Result<()> {
     let script = provision.script();
+    let mut early = provision.early_script();
     std::thread::Builder::new().name("provision".into()).spawn(move || {
         let started = Instant::now();
         while machine.strong_count() > 0 && started.elapsed() < BOOT_TIMEOUT {
+            if let Some(command) = early {
+                let done = Adb::connect_tcp(adb, Duration::from_secs(2))
+                    .and_then(|adb| adb.shell(command))
+                    .is_ok_and(|output| output.exit_code == Some(0));
+                if done {
+                    log::info!("开机后 {:.1} 秒：{command}", started.elapsed().as_secs_f64());
+                    early = None;
+                }
+            }
             if let Some(adb) = try_once(adb, script.as_deref()) {
                 log::info!("安卓桌面可用（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
                 stage.store(STAGE_BOOTED, Ordering::Release);
@@ -154,10 +169,10 @@ mod tests {
             all.script().unwrap(),
             "locksettings set-disabled true; wm dismiss-keyguard; svc power stayon true; \
              cmd wifi set-wifi-enabled enabled; \
-             cmd wifi list-networks | grep -q VirtWifi || cmd wifi connect-network VirtWifi open; \
-             su 0 stop seriallogging"
+             cmd wifi list-networks | grep -q VirtWifi || cmd wifi connect-network VirtWifi open"
         );
-        assert_eq!(Provision::default().script().unwrap().matches("seriallogging").count(), 0);
+        assert_eq!(all.early_script(), Some("su 0 stop seriallogging"));
+        assert_eq!(Provision::default().early_script(), None, "默认保留串口 logcat");
         let none = Provision { skip_lock_screen: false, stay_awake: false, connect_wifi: false, serial_logcat: true };
         assert_eq!(none.script(), None);
     }
