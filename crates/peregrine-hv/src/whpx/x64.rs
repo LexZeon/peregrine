@@ -193,6 +193,7 @@ impl Vm {
             index,
             exit: WHV_RUN_VP_EXIT_CONTEXT::ZERO,
             pending: None,
+            pending_write: None,
             _not_send: PhantomData,
         })
     }
@@ -281,6 +282,8 @@ pub struct Vcpu {
     index: u32,
     exit: WHV_RUN_VP_EXIT_CONTEXT,
     pending: Option<Pending>,
+    /// 上一次 MMIO 写的源寄存器和宽度，值留到 VMM 要用时才读。
+    pending_write: Option<(Gpr, u8)>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -337,6 +340,7 @@ impl Vcpu {
     /// 还没收到 SIPI 的从核会一直阻塞在这里（可以被 [`Vm::kick`] 踢出）。
     pub fn run(&mut self) -> Result<VcpuExit> {
         debug_assert!(self.pending.is_none(), "上一次退出还没有 complete");
+        self.pending_write = None;
         self.vm.partition.run(self.index, &mut self.exit)?;
         let reason = self.exit.ExitReason;
         match reason {
@@ -451,14 +455,14 @@ impl Vcpu {
                 Ok(VcpuExit::MmioRead { addr, len: insn.size })
             }
             MmioOp::Store { reg } if access_type == WHvMemoryAccessWrite => {
-                let [value] = self.vm.partition.get_regs(self.index, OP_GET, &[WHvX64RegisterRax + reg.index as u32])?;
-                let data = x86_mmio::store_value(value.as_u64(), insn.size, reg);
+                // 值等 VMM 确实要用再读（见 VcpuExit::MmioWrite），省一次 hypervisor 调用。
                 self.set_reg(Reg::Rip, next_rip)?;
-                Ok(VcpuExit::MmioWrite { addr, len: insn.size, data })
+                self.pending_write = Some((reg, insn.size));
+                Ok(VcpuExit::MmioWrite { addr, len: insn.size, data: None })
             }
             MmioOp::StoreImm { value } if access_type == WHvMemoryAccessWrite => {
                 self.set_reg(Reg::Rip, next_rip)?;
-                Ok(VcpuExit::MmioWrite { addr, len: insn.size, data: value })
+                Ok(VcpuExit::MmioWrite { addr, len: insn.size, data: Some(value) })
             }
             _ => {
                 log::warn!(
@@ -497,6 +501,14 @@ impl Vcpu {
             self.pending = Some(Pending::IoIn { next_rip, len, rax: io.Rax });
             Ok(VcpuExit::IoIn { port, len })
         }
+    }
+
+    /// 读出上一次 MMIO 写（`data` 为 `None` 的那次）写入的值。一次 hypervisor 调用。
+    pub fn mmio_write_data(&mut self) -> Result<u64> {
+        let (reg, size) =
+            self.pending_write.take().ok_or_else(|| Error::InvalidArgument("没有待读取的 MMIO 写入值".into()))?;
+        let [value] = self.vm.partition.get_regs(self.index, OP_GET, &[WHvX64RegisterRax + reg.index as u32])?;
+        Ok(x86_mmio::store_value(value.as_u64(), size, reg))
     }
 
     /// 把设备模型读到的值写回触发 MMIO 读的那条指令的目的寄存器。

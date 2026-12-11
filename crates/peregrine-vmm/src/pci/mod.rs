@@ -34,6 +34,11 @@ pub trait PciDevice: Send + Sync {
     fn read_bar(&self, bar: usize, offset: u64, len: u8) -> u64;
     fn write_bar(&self, bar: usize, offset: u64, len: u8, value: u64);
 
+    /// 见 [`crate::bus::MmioDevice::uses_write_value`]。
+    fn uses_bar_write_value(&self, _bar: usize, _offset: u64) -> bool {
+        true
+    }
+
     /// 客户机写过配置空间之后，主桥把 MSI-X capability 里 Message Control 的当前值转告设备
     /// （只对声明了 MSI-X 的设备调用）。
     fn msix_control(&self, _control: u16) {}

@@ -403,8 +403,12 @@ impl PciDevice for VirtioPci {
         0
     }
 
+    fn uses_bar_write_value(&self, _bar: usize, offset: u64) -> bool {
+        offset < NOTIFY_OFFSET
+    }
+
     fn write_bar(&self, _bar: usize, offset: u64, len: u8, value: u64) {
-        // 通知是数据路径，尽量短。队列号由地址决定，写进来的值不用看。
+        // 通知是数据路径，尽量短。队列号由地址决定，写进来的值不用看（所以 WHPX 上连读都不读）。
         if offset >= NOTIFY_OFFSET {
             let queue = (offset - NOTIFY_OFFSET) / NOTIFY_MULTIPLIER as u64;
             let mut s = self.state.lock().unwrap();

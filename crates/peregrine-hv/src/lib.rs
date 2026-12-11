@@ -230,8 +230,12 @@ pub enum VcpuExit {
     /// 客户机读取了未映射的物理地址（MMIO）。设备模型算出值后调用
     /// [`Vcpu::complete_mmio_read`]，再继续 `run`。
     MmioRead { addr: u64, len: u8 },
-    /// 客户机写未映射的物理地址。`data` 已按 `len` 截断。
-    MmioWrite { addr: u64, len: u8, data: u64 },
+    /// 客户机写未映射的物理地址，指令已经跳过。`data` 已按 `len` 截断。
+    ///
+    /// `data` 为 `None` 表示后端还没读写入的值：WHPX 上读源寄存器要单独一次 hypervisor 调用
+    /// （约 4 微秒，和整个陷出的 VMM 处理时间同一量级），而 virtio 的通知寄存器之类只看地址、
+    /// 不看值。设备真要这个值时调用 `Vcpu::mmio_write_data`，只能在下一次 `run` 之前调用。
+    MmioWrite { addr: u64, len: u8, data: Option<u64> },
     /// x86：端口读。完成后调用 `Vcpu::complete_io_in`。
     IoIn { port: u16, len: u8 },
     /// x86：端口写。

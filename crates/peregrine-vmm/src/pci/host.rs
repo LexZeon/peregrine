@@ -285,6 +285,14 @@ impl MmioDevice for Window {
             mapping.device.write_bar(mapping.bar, offset, len, value);
         }
     }
+
+    #[inline]
+    fn uses_write_value(&self, offset: u64) -> bool {
+        let state = self.0.state.read().unwrap();
+        state
+            .find(self.0.window_base + offset)
+            .is_none_or(|(mapping, offset)| mapping.device.uses_bar_write_value(mapping.bar, offset))
+    }
 }
 
 #[cfg(test)]

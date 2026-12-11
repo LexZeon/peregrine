@@ -418,7 +418,8 @@ impl Vcpu {
                     let raw = if reg == 31 { 0 } else { self.reg(Reg::X(reg))? };
                     let data = if len == 8 { raw } else { raw & ((1u64 << (len * 8)) - 1) };
                     self.advance_pc()?;
-                    Ok(VcpuExit::MmioWrite { addr, len, data })
+                    // HVF 读寄存器不进内核，直接给出值。
+                    Ok(VcpuExit::MmioWrite { addr, len, data: Some(data) })
                 } else {
                     self.pending_read = Some(PendingRead {
                         reg,
@@ -483,6 +484,11 @@ impl Vcpu {
             return Ok(Some(Duration::ZERO));
         }
         Ok(Some(self.timebase.ticks_to_duration(cval - now)))
+    }
+
+    /// HVF 的 MMIO 写陷出总是带着值，不会走到这里。
+    pub fn mmio_write_data(&mut self) -> Result<u64> {
+        Err(Error::InvalidArgument("没有待读取的 MMIO 写入值".into()))
     }
 
     /// 把设备模型读到的值写回触发 MMIO 读的那条指令的目的寄存器。

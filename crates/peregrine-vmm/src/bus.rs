@@ -8,6 +8,12 @@ use std::sync::Arc;
 pub trait MmioDevice: Send + Sync {
     fn read(&self, offset: u64, len: u8) -> u64;
     fn write(&self, offset: u64, len: u8, value: u64);
+
+    /// 往 `offset` 写时用不用得着写入的值。返回 `false` 的话 [`Bus::write_with`] 不去取值、
+    /// 传 0 进来：WHPX 上取值要一次 hypervisor 调用。只看地址的门铃类寄存器应该返回 `false`。
+    fn uses_write_value(&self, _offset: u64) -> bool {
+        true
+    }
 }
 
 struct Entry {
@@ -70,6 +76,16 @@ impl Bus {
             None => false,
         }
     }
+
+    /// 写，写入的值只在设备用得着时才调 `value` 去取（见 [`MmioDevice::uses_write_value`]）。
+    /// 返回是否有设备接收；没有设备时也不取值。
+    #[inline]
+    pub fn write_with<E>(&self, addr: u64, len: u8, value: impl FnOnce() -> Result<u64, E>) -> Result<bool, E> {
+        let Some((e, off)) = self.find(addr) else { return Ok(false) };
+        let value = if e.device.uses_write_value(off) { value()? } else { 0 };
+        e.device.write(off, len, value);
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -101,5 +117,36 @@ mod tests {
         assert!(bus.write(0x2000, 4, 7));
         assert_eq!(bus.read(0x2000, 4), Some(7));
         assert!(!bus.write(0x5000, 4, 7));
+    }
+
+    struct Doorbell(AtomicU64);
+    impl MmioDevice for Doorbell {
+        fn read(&self, _offset: u64, _len: u8) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn write(&self, offset: u64, _len: u8, value: u64) {
+            self.0.store(offset * 1000 + value, Ordering::Relaxed);
+        }
+        fn uses_write_value(&self, offset: u64) -> bool {
+            offset < 0x100
+        }
+    }
+
+    #[test]
+    fn write_with_fetches_the_value_only_when_the_device_uses_it() {
+        let mut bus = Bus::new();
+        bus.insert(0x1000, 0x1000, Arc::new(Doorbell(AtomicU64::new(0)))).unwrap();
+        let fetched = std::cell::Cell::new(0);
+        let fetch = || -> Result<u64, ()> {
+            fetched.set(fetched.get() + 1);
+            Ok(7)
+        };
+        assert_eq!(bus.write_with(0x1010, 4, fetch), Ok(true));
+        assert_eq!((bus.read(0x1000, 4), fetched.get()), (Some(16 * 1000 + 7), 1));
+        assert_eq!(bus.write_with(0x1200, 4, fetch), Ok(true), "门铃：不取值，按 0 写");
+        assert_eq!((bus.read(0x1000, 4), fetched.get()), (Some(0x200 * 1000), 1));
+        assert_eq!(bus.write_with(0x9000, 4, fetch), Ok(false), "没有设备");
+        assert_eq!(fetched.get(), 1);
+        assert_eq!(bus.write_with(0x1010, 4, || Err::<u64, &str>("取不到")), Err("取不到"));
     }
 }

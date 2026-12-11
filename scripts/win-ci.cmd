@@ -87,9 +87,10 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-call :cmpboot h8 PEREGRINE_IO_HANDLES 8 --no-serial-logcat
-call :cmpboot h1 PEREGRINE_IO_HANDLES 1 --no-serial-logcat
-call :cmpboot logcat PEREGRINE_IO_HANDLES 8
+call :cmpboot base PEREGRINE_BLK_POLL_US 200 --no-serial-logcat
+call :cmpboot poll1000 PEREGRINE_BLK_POLL_US 1000 --no-serial-logcat
+rem Last: if WHP does not treat every assert as an edge, interrupts get lost and this boot hangs.
+call :cmpboot assert PEREGRINE_WHPX_EDGE assert --no-serial-logcat
 exit /b 0
 
 :publish
@@ -116,7 +117,7 @@ exit /b 0
 :oneboot
 start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
-%EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
+%EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_|sf_stop_bootanim' | cut -c19-110; getprop | grep -E 'ro.boottime.(init|vold|zygote|adbd)]'; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
 %EXE% --instance "%INSTX%" stop
 ping -n 2 127.0.0.1 >nul

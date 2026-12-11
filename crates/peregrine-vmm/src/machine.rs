@@ -630,8 +630,14 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
                 }
                 VcpuExit::MmioWrite { addr, len, data } => {
                     shared.stats.record_mmio(addr, true);
-                    if !shared.bus.write(addr, len, data) {
-                        log::debug!("vcpu{index}: 写未映射的 MMIO {addr:#x} = {data:#x}");
+                    let value = || data.map_or_else(|| vcpu.mmio_write_data(), Ok);
+                    match shared.bus.write_with(addr, len, value) {
+                        Ok(true) => {}
+                        Ok(false) => log::debug!("vcpu{index}: 写未映射的 MMIO {addr:#x}"),
+                        Err(e) => {
+                            shared.request_exit(ExitReason::Error(format!("vcpu{index}: {e}")));
+                            return;
+                        }
                     }
                 }
                 VcpuExit::Hypercall => {

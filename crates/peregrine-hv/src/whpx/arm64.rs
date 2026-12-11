@@ -249,6 +249,7 @@ impl Vm {
             index,
             exit: WHV_RUN_VP_EXIT_CONTEXT::ZERO,
             pending_read: None,
+            pending_write: None,
             _not_send: PhantomData,
         })
     }
@@ -298,6 +299,12 @@ impl Vm {
 
     /// 给一条客户机配成边沿触发的 SPI 送一个沿（MSI 落到 SPI 上就是这样）。任意线程可调用。
     pub fn trigger_edge_spi(&self, intid: u32) -> Result<()> {
+        // 实验开关：PEREGRINE_WHPX_EDGE=assert 只拉高不拉低，看 WHP 是否把每次拉高都当成一个沿。
+        // 是的话每个中断能省一次 hypervisor 调用；不是的话第二个中断起就丢了，开机会卡住。
+        static ASSERT_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ASSERT_ONLY.get_or_init(|| std::env::var("PEREGRINE_WHPX_EDGE").is_ok_and(|v| v == "assert")) {
+            return self.set_spi(intid, true);
+        }
         // WHP 把 Asserted 当作线上的电平，边沿触发的中断在线拉高的那一下挂起，所以拉高后要马上拉低，
         // 下一次才有新的沿（QEMU 在 WHPX 上发 GICv2m 的 MSI 也是这样一拉一放）。两个线程同时对
         // 同一条线做这一对动作，可能只留下一个沿、丢掉后一次中断，所以整个一对动作串行化。
@@ -338,6 +345,8 @@ pub struct Vcpu {
     index: u32,
     exit: WHV_RUN_VP_EXIT_CONTEXT,
     pending_read: Option<PendingRead>,
+    /// 上一次 MMIO 写的源寄存器号和宽度，值留到 VMM 要用时才读。
+    pending_write: Option<(u8, u8)>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -366,6 +375,7 @@ impl Vcpu {
     /// 还没被 PSCI CPU_ON 启动的从核会一直阻塞在这里（可以被 [`Vm::kick`] 踢出）。
     pub fn run(&mut self) -> Result<VcpuExit> {
         debug_assert!(self.pending_read.is_none(), "上一次 MMIO 读还没有 complete");
+        self.pending_write = None;
         self.vm.partition.run(self.index, &mut self.exit)?;
         let reason = self.exit.ExitReason;
         match reason {
@@ -412,9 +422,14 @@ impl Vcpu {
         // 和 HVF 不同，PC 停在触发中止的指令上，要由我们跳过它。IL=1 是 32 位指令。
         let next_pc = access.Header.Pc.wrapping_add(if esr & ESR_IL != 0 { 4 } else { 2 });
         if esr & ESR_WNR != 0 {
-            let raw = if reg == 31 { 0 } else { self.reg(Reg::X(reg))? };
-            let data = if len == 8 { raw } else { raw & ((1u64 << (len * 8)) - 1) };
             self.set_reg(Reg::Pc, next_pc)?;
+            // 源寄存器是 XZR 时值就是 0；否则等 VMM 确实要用再读（见 VcpuExit::MmioWrite）。
+            let data = if reg == 31 {
+                Some(0)
+            } else {
+                self.pending_write = Some((reg, len));
+                None
+            };
             Ok(VcpuExit::MmioWrite { addr, len, data })
         } else {
             self.pending_read = Some(PendingRead {
@@ -426,6 +441,14 @@ impl Vcpu {
             });
             Ok(VcpuExit::MmioRead { addr, len })
         }
+    }
+
+    /// 读出上一次 MMIO 写（`data` 为 `None` 的那次）写入的值。一次 hypervisor 调用。
+    pub fn mmio_write_data(&mut self) -> Result<u64> {
+        let (reg, len) =
+            self.pending_write.take().ok_or_else(|| Error::InvalidArgument("没有待读取的 MMIO 写入值".into()))?;
+        let raw = self.reg(Reg::X(reg))?;
+        Ok(if len == 8 { raw } else { raw & ((1u64 << (len * 8)) - 1) })
     }
 
     /// 把设备模型读到的值写回触发 MMIO 读的那条指令的目的寄存器。
