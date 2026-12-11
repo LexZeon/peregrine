@@ -93,6 +93,9 @@ pub struct AndroidConfig {
     pub height: u32,
     pub density: u32,
     pub refresh_hz: u32,
+    /// 最后用的是软件渲染时改用这个刷新率。软件渲染时触摸到画面的延迟花在 CPU 画图上，刷新率加倍
+    /// 并不更快（Windows ARM64 上 120 Hz 13.3 → 15.6 毫秒），只是出帧加倍、多耗约两成 CPU。
+    pub software_refresh_hz: Option<u32>,
     /// 内核日志（早期启动和 init 的输出）除了存进日志文件以外还写到哪，比如终端。
     pub serial_out: Box<dyn Write + Send>,
     /// 把完整的内核日志（包括 init 的每一行）都送到控制台。调试启动问题时打开；
@@ -154,6 +157,7 @@ impl AndroidConfig {
             height: 1280,
             density: 320,
             refresh_hz: 60,
+            software_refresh_hz: None,
             serial_out: Box::new(std::io::sink()),
             kernel_log: false,
             adb_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
@@ -342,7 +346,11 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     log::debug!("内核命令行: {}", plan.cmdline);
     log::debug!("bootconfig:\n{}", plan.bootconfig);
 
-    let display = Display::new(config.width, config.height, config.refresh_hz);
+    let refresh_hz = match (&accel, config.software_refresh_hz) {
+        (None, Some(hz)) => hz,
+        _ => config.refresh_hz,
+    };
+    let display = Display::new(config.width, config.height, refresh_hz);
     let (touch_device, touch) = TouchScreen::new(config.width, config.height);
     let (keyboard_device, keyboard) = Keyboard::new();
     let (vsock_device, vsock) = Vsock::new(GUEST_CID);

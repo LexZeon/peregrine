@@ -17,6 +17,7 @@ peregrine-hv.workspace = true
 peregrine-vmm.workspace = true
 anyhow.workspace = true
 log.workspace = true
+peregrine-adb = { path = "../peregrine-adb" }
 peregrine-keymap = { path = "../peregrine-keymap" }
 peregrine-runtime = { path = "../peregrine-runtime" }
 clap = { version = "4", features = ["derive"] }

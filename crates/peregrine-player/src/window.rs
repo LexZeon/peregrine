@@ -1,6 +1,8 @@
 //! 播放器窗口：显示客户机画面，把鼠标和键盘变成触摸和按键。
 
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,8 +19,12 @@ use winit::keyboard::PhysicalKey;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::file_drop::{self, Action, Dropper, Status};
 use crate::keys;
 use crate::scale::{Scaler, Viewport};
+
+/// 拖入文件的结果在标题栏上留多久。
+const STATUS_SHOWN: Duration = Duration::from_secs(8);
 
 /// 键位引擎的推进间隔。摇杆平滑、连点、宏都靠它驱动；4 毫秒对应 250 Hz，高于任何屏幕的刷新率。
 const TICK: Duration = Duration::from_millis(4);
@@ -29,6 +35,8 @@ pub enum UserEvent {
     Frame,
     /// 虚拟机停了，附带给用户看的原因（空表示正常关机）。
     MachineExited(String),
+    /// 拖进来的文件处理到哪了。
+    Drop(Status),
 }
 
 pub struct Session {
@@ -44,6 +52,10 @@ pub struct Session {
     pub boost: Option<Arc<peregrine_hv::HostBoost>>,
     /// 安卓用的是显卡渲染（gfxstream）：试着让渲染器直接画到窗口上，画面不经过 CPU。
     pub gpu_direct: bool,
+    /// 安卓的 adb 地址；拖进窗口的文件经它装进安卓。没有时不接受拖入。
+    pub adb: Option<SocketAddr>,
+    /// 一启动就当作拖了进来的文件（`--drop`，自动化测试用）。
+    pub dropped: Vec<PathBuf>,
     /// 关窗口时调用，用来停掉虚拟机。
     pub on_close: Box<dyn FnMut()>,
 }
@@ -67,6 +79,11 @@ struct App {
     direct: bool,
     /// 上次按多大的窗口放子视图、涂边（物理像素）；没变就什么都不用做。
     direct_size: Option<(u32, u32)>,
+    dropper: Option<Dropper>,
+    /// 正拖在窗口上方、还没松手的文件。
+    hovered: Vec<PathBuf>,
+    /// 标题栏上拖入文件的进度，以及（做完了的话）什么时候撤掉。
+    status: Option<(String, Option<Instant>)>,
 }
 
 /// 运行窗口事件循环直到窗口关闭或虚拟机停机。`setup` 拿到的代理可以从别的线程往窗口发事件。
@@ -87,6 +104,17 @@ pub fn run(session: Session, setup: impl FnOnce(EventLoopProxy<UserEvent>)) -> R
         }
     });
     setup(event_loop.create_proxy());
+    let dropper = session.adb.map(|adb| {
+        let proxy = event_loop.create_proxy();
+        Dropper::start(adb, move |status| {
+            let _ = proxy.send_event(UserEvent::Drop(status));
+        })
+    });
+    if let Some(dropper) = &dropper {
+        for path in &session.dropped {
+            dropper.drop_file(path.clone());
+        }
+    }
 
     let engine = Engine::new(session.profile.clone());
     let mut app = App {
@@ -104,6 +132,9 @@ pub fn run(session: Session, setup: impl FnOnce(EventLoopProxy<UserEvent>)) -> R
         error: None,
         direct: false,
         direct_size: None,
+        dropper,
+        hovered: Vec::new(),
+        status: None,
     };
     app.direct = app.session.gpu_direct;
     event_loop.run_app(&mut app)?;
@@ -240,6 +271,36 @@ impl App {
     }
 
     /// 松开所有按键和触点（窗口失焦时，避免客户机里留下「粘住」的输入）。
+    /// 标题栏：拖着文件时说松手后会怎样，否则显示拖入文件的进度或结果。
+    fn update_title(&self) {
+        let Some(window) = &self.window else { return };
+        let base = &self.session.title;
+        let extra = if !self.hovered.is_empty() {
+            Some(match self.hovered.as_slice() {
+                [one] => {
+                    let name = one.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    match file_drop::action_for(one) {
+                        _ if self.dropper.is_none() => "这台虚拟机没开 adb，不能拖入文件".to_string(),
+                        Action::Install => format!("松开鼠标安装 {name}"),
+                        Action::Push { dir } if dir.starts_with("/sdcard/Android/obb/") => {
+                            format!("松开鼠标把游戏数据包 {name} 放进 {}", dir.trim_start_matches("/sdcard/"))
+                        }
+                        Action::Push { .. } => format!("松开鼠标把 {name} 放进安卓的「下载」"),
+                        Action::Unsupported(why) => why,
+                    }
+                }
+                many => format!("松开鼠标处理这 {} 个文件（APK 安装，其他放进安卓的「下载」）", many.len()),
+            })
+        } else {
+            self.status.as_ref().map(|(text, _)| text.clone())
+        };
+        match extra {
+            // 窗口常是竖着的、很窄，标题放不下时从末尾截掉：要紧的放前面。
+            Some(extra) => window.set_title(&format!("{extra} — {base}")),
+            None => window.set_title(base),
+        }
+    }
+
     fn release_everything(&mut self) {
         self.engine.reset(&mut self.outputs);
         self.apply_outputs();
@@ -322,6 +383,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 event_loop.exit();
             }
+            UserEvent::Drop(status) => {
+                self.status = Some(match status {
+                    Status::Busy(text) => (text, None),
+                    Status::Done(text) => {
+                        log::info!("{text}");
+                        (text, Some(Instant::now() + STATUS_SHOWN))
+                    }
+                });
+                self.update_title();
+            }
         }
     }
 
@@ -342,6 +413,25 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(false) => self.release_everything(),
+            WindowEvent::HoveredFile(path) => {
+                self.hovered.push(path);
+                self.update_title();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.hovered.clear();
+                self.update_title();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.hovered.clear();
+                match &self.dropper {
+                    Some(dropper) => dropper.drop_file(path),
+                    None => {
+                        self.status =
+                            Some(("这台虚拟机没开 adb，不能拖入文件".into(), Some(Instant::now() + STATUS_SHOWN)))
+                    }
+                }
+                self.update_title();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 if !self.captured {
                     let (x, y) = self.viewport.normalize(position.x, position.y);
@@ -391,6 +481,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if self.status.as_ref().is_some_and(|(_, until)| until.is_some_and(|until| now >= until)) {
+            self.status = None;
+            self.update_title();
+        }
         let elapsed = now - self.last_tick;
         if elapsed >= TICK {
             self.last_tick = now;

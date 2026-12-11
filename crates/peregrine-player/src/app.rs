@@ -46,7 +46,8 @@ struct Args {
     #[arg(long, default_value_t = 240)]
     density: u32,
 
-    /// 屏幕刷新率（Hz）；默认和主显示器一样（读不到时 60）。越高触摸到画面越快，动画时也越费电
+    /// 屏幕刷新率（Hz）；默认用显卡渲染时和主显示器一样（读不到时 60），软件渲染时 60。
+    /// 越高触摸到画面越快，动画时也越费电
     #[arg(long)]
     refresh: Option<u32>,
 
@@ -73,6 +74,10 @@ struct Args {
     /// 截图保存路径，配合 --exit-after
     #[arg(long)]
     screenshot: Option<PathBuf>,
+
+    /// 启动后当作把这个文件拖进了窗口（自动化测试用，可重复）
+    #[arg(long, hide = true)]
+    drop: Vec<PathBuf>,
 
     /// 【调试】不启动安卓，直接启动这个 Linux 内核
     #[arg(long, conflicts_with_all = ["image", "instance"])]
@@ -187,6 +192,9 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     config.height = height;
     config.density = args.density;
     config.refresh_hz = refresh_hz(args);
+    if args.refresh.is_none() {
+        config.software_refresh_hz = Some(60);
+    }
     // 普通用户用不上串口里的 logcat，省下的陷出留给游戏。
     config.provision.serial_logcat = false;
     config.gpu_window = !args.copy_frames;
@@ -323,6 +331,8 @@ fn run(args: Args) -> Result<()> {
         profile,
         boost: _android.as_ref().map(|vm| vm.boost.clone()),
         gpu_direct: !args.copy_frames && _android.as_ref().is_some_and(|vm| vm.gpu == "gfxstream"),
+        adb,
+        dropped: args.drop.clone(),
         // 关窗口不是拔电源：先让安卓把数据落盘。
         on_close: Box::new(move || peregrine_runtime::shutdown(&closer, adb)),
     };

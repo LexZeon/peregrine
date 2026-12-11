@@ -37,6 +37,10 @@ git log --oneline -1
 rustc -vV
 powershell -NoProfile -Command "$c=Get-CimInstance Win32_Processor; 'cpu=' + $c.Name + ' cores=' + $c.NumberOfCores + ' mhz=' + $c.CurrentClockSpeed + '/' + $c.MaxClockSpeed; $b=Get-CimInstance Win32_Battery; if ($b) { 'battery_status=' + $b.BatteryStatus + ' (2 = on AC power) charge=' + $b.EstimatedChargeRemaining } else { 'battery=none' }; powercfg /getactivescheme; 'overlay=' + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue).ActiveOverlayAcPowerScheme"
 for /f "delims=" %%f in ('dir /s /b "%ProgramFiles(x86)%\Windows Kits\10\Include\WinHvPlatform*.h" 2^>nul') do findstr /n /c:"WHvPartitionPropertyCode" "%%f"
+rem What the host GPU path on Windows will need: the GPU and its driver, a Vulkan loader and registered drivers,
+rem and the tools to build gfxstream (meson/ninja or cmake, and clang-cl or MSVC).
+echo == gpu probe
+powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | ForEach-Object { 'gpu=' + $_.Name + ' driver=' + $_.DriverVersion + ' refresh=' + $_.CurrentRefreshRate + ' res=' + $_.CurrentHorizontalResolution + 'x' + $_.CurrentVerticalResolution }; 'vulkan_loader=' + (Test-Path (Join-Path $env:SystemRoot 'System32\vulkan-1.dll')); Get-ItemProperty 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue | Out-String; foreach ($t in 'meson','ninja','clang-cl','cl','cmake','python','python3','vulkaninfo') { $c = Get-Command $t -ErrorAction SilentlyContinue; $t + '=' + $(if ($c) { $c.Source } else { 'missing' }) }"
 echo == cargo build --release
 cargo build --release
 echo BUILD_EXIT=%ERRORLEVEL%
@@ -102,16 +106,6 @@ echo == guest busy after
 call :swipecost "%INST%" 60
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
-rem The same on a second fresh instance whose screen runs at 120 Hz: how much touch-to-frame latency it saves
-rem and how much more guest CPU the same swipes cost (software rendering doubles its work).
-echo == bench refresh 120
-set "INSTR=%LOCALAPPDATA%\Peregrine\instances\ci-120hz"
-if exist "%INSTR%" rmdir /s /q "%INSTR%"
-start "" /b cmd /c "%EXE% --instance "%INSTR%" boot --quiet --no-serial-logcat --refresh 120 --timeout 900 > "%TEMP%\peregrine-boot-120.log" 2>&1"
-%EXE% --instance "%INSTR%" wait-boot --timeout 300
-%EXE% --instance "%INSTR%" bench
-call :swipecost "%INSTR%" 120
-%EXE% --instance "%INSTR%" stop
 echo == boot log
 ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
@@ -120,6 +114,8 @@ rem Comparison boots, each on its own fresh instance with one experiment variabl
 rem (Earlier runs settled the others: write-through made a fresh boot 31 s instead of 8 s, skipping host flushes
 rem and pinning device threads changed nothing, a guest that never WFIs boots 0.5 s faster but burns every core.)
 rem The host boost was settled the same way: off, a fresh boot took 13.5-14.7 s instead of 7.8 s.
+rem So was the refresh rate with software rendering: 120 Hz gave no faster touch-to-frame (15.6 ms vs 13.3 ms)
+rem and cost about a fifth more guest CPU for the same swipes, so software rendering stays at 60 Hz.
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
 exit /b 0
 

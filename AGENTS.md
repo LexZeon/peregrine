@@ -177,9 +177,14 @@ claude mcp add peregrine -- peregrine mcp
 peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x720] [--density 240] [--profile 键位方案.json] [--gpu auto]
 ```
 
-安卓的屏幕刷新率默认和主显示器一样（120 Hz 时触摸到画面比 60 Hz 快将近一半），`--refresh <Hz>` 可以指定；
-`boot` 默认 60，也有 `--refresh`。分辨率太高、EDID 放不下时降到一半（比如 1080×2400 要 240 时给 120）。
-实际用的刷新率看 `info` 的 `refresh_hz`。
+安卓的屏幕刷新率：用显卡渲染时默认和主显示器一样（120 Hz 时触摸到画面比 60 Hz 快将近一半），软件渲染时 60
+（软件渲染提高刷新率不更快，只更费 CPU）；`--refresh <Hz>` 可以指定。`boot` 默认 60，也有 `--refresh`。
+分辨率太高、EDID 放不下时降到一半（比如 1080×2400 要 240 时给 120）。实际用的刷新率看 `info` 的 `refresh_hz`。
+
+把文件拖进播放器窗口：`.apk` 直接安装（`pm install -r -t --bypass-low-target-sdk-block`，覆盖安装保留数据），
+`main|patch.<版本>.<包名>.obb` 放到 `/sdcard/Android/obb/<包名>/`，其他文件放进 `/sdcard/Download/`（同名时另起
+「名字 (1)」）。安卓还没启动完时先等它；进度和结果在标题栏上。自动化测试可以用隐藏参数 `--drop <文件>`（可重复），
+效果和拖进窗口一样。
 
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`
 （`PEREGRINE_HOME` 可以改这个根目录）。播放器里的安卓同样开着控制通道，上面那些命令对它也能用。

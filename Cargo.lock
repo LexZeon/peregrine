@@ -1341,6 +1341,7 @@ dependencies = [
  "anyhow",
  "clap",
  "log",
+ "peregrine-adb",
  "peregrine-hv",
  "peregrine-keymap",
  "peregrine-runtime",
