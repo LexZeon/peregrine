@@ -58,17 +58,8 @@ fn save_png(frame: &Frame, path: &Path) -> Result<()> {
         // 客户机还没点亮屏幕（或已经关掉了它），没有画面可存。
         return Ok(());
     }
-    let file = std::fs::File::create(path).with_context(|| format!("创建 {}", path.display()))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), frame.width, frame.height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header()?;
-    let mut rgb = Vec::with_capacity(frame.pixels.len() * 3);
-    for pixel in &frame.pixels {
-        rgb.extend_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8]);
-    }
-    writer.write_image_data(&rgb)?;
-    Ok(())
+    let bgra: Vec<u8> = frame.pixels.iter().flat_map(|pixel| pixel.to_le_bytes()).collect();
+    crate::ctl::save_png(path, frame.width, frame.height, &bgra)
 }
 
 pub fn run(args: BootArgs) -> Result<i32> {
@@ -98,6 +89,7 @@ pub fn run(args: BootArgs) -> Result<i32> {
     if let Some(adb) = vm.adb {
         eprintln!("adb 地址：{adb}（adb connect {adb}）");
     }
+    eprintln!("控制通道：{}（peregrine --instance {} screenshot / tap / shell …）", vm.control.control, args.instance.display());
     for log in &vm.logs {
         eprintln!("日志：{}", log.display());
     }

@@ -2,8 +2,9 @@
 
 用 Rust 从零写的安卓模拟器，目标是 macOS（Apple Silicon）和 Windows（x64 / ARM64）。
 
-> **状态：早期开发中。** 在 Apple Silicon 的 Mac 上已经能把 AOSP 的安卓 17（Cuttlefish arm64 镜像）启动到锁屏，
-> 开机约 8.5 秒；网络、GPU 加速和 Windows 真机验证还没做完。下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
+> **状态：早期开发中。** 在 Apple Silicon 的 Mac 上已经能把 AOSP 的安卓 17（Cuttlefish arm64 镜像）启动到桌面
+> （从启动命令到开机完成约 8 秒），触摸、按键、截图、adb 都能用；网络、GPU 加速、图形界面里跑安卓和
+> Windows 真机验证还没做完。下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
 
 ## 设计
 
@@ -37,9 +38,11 @@
 - [x] PCI 主桥 + virtio-pci，每个槽位独占一条中断线
 - [x] virtio-blk / console / rng / gpu（2D）/ input（多点触摸、键盘）/ vsock
 - [x] 磁盘后端：安卓稀疏镜像、写时复制、GPT 组合盘（原始镜像只读，改动落在实例目录）
-- [x] 启动安卓 17（AOSP Cuttlefish arm64）到锁屏：`peregrine boot --image <镜像目录> --instance <实例目录>`
+- [x] 启动安卓 17（AOSP Cuttlefish arm64）到桌面：`peregrine boot --image <镜像目录> --instance <实例目录>`
 - [x] 传感器（加速度、陀螺仪、地磁、光线、气压等）的主机侧
-- [x] 键位映射引擎、内置 adb 客户端（有单元测试）
+- [x] 控制通道：截图直接读显存（约 20 毫秒）、触摸和按键直接进虚拟设备，不绕 adb
+- [x] 内置 adb 客户端接入命令行：`shell` / `install` / `push` / `pull` / `wait-boot`（用法见 [AGENTS.md](AGENTS.md)）
+- [x] 键位映射引擎（有单元测试）
 - [x] 一句话安装脚本（macOS 实测过；Windows 的还没在真机上跑过）
 
 写了但还没在真机上验证的：
@@ -49,7 +52,7 @@
 还没做的：
 
 - [ ] 网络（virtio-net + 用户态 NAT，开发中）
-- [ ] 命令行接入 adb（装包、点击、截图）、MCP 服务
+- [ ] MCP 服务
 - [ ] 播放器启动安卓（现在只会启动 Linux）
 - [ ] GPU 加速、蓝牙、电话、定位、摄像头的主机侧
 - [ ] 与现有模拟器的性能对比

@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod boot;
+mod ctl;
 mod doctor;
 mod logger;
 #[cfg(target_arch = "aarch64")]
@@ -15,9 +16,12 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "peregrine", version, about = "Peregrine 安卓模拟器（开发者 / agent 命令行）")]
 struct Cli {
-    /// 输出更多日志（可重复：-v 信息，-vv 调试）
+    /// 输出更多日志（可重复：-v 信息，-vv 调试，-vvv 逐包跟踪）
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     verbose: u8,
+
+    #[command(flatten)]
+    target: ctl::Target,
 
     #[command(subcommand)]
     command: Command,
@@ -37,6 +41,8 @@ enum Command {
     /// 直接启动一个 Linux 内核，串口接到当前终端（调试用）
     #[cfg(target_arch = "aarch64")]
     Run(run::RunArgs),
+    #[command(flatten)]
+    Ctl(ctl::Ctl),
 }
 
 fn main() {
@@ -48,6 +54,7 @@ fn main() {
         Command::Boot(args) => boot::run(args),
         #[cfg(target_arch = "aarch64")]
         Command::Run(args) => run::run(args),
+        Command::Ctl(command) => ctl::run(cli.target, command),
     };
     let code = match result {
         Ok(code) => code,

@@ -183,7 +183,7 @@ impl Shared {
         let Some(a) = &mut self.active else { return };
         let mut delivered = false;
         while let Some(event) = self.pending.front().copied() {
-            match a.events.pop(&a.mem, &mut self.chain) {
+            match a.events.pop_or_arm(&a.mem, &mut self.chain) {
                 Ok(true) => {}
                 _ => break,
             }
@@ -291,7 +291,7 @@ impl VirtioDevice for Input {
         // 状态队列：收下就还回去，内容（指示灯状态）用不上。
         let s = &mut *s;
         let Some(a) = &mut s.active else { return };
-        while let Ok(true) = a.status.pop(&a.mem, &mut s.chain) {
+        while let Ok(true) = a.status.pop_or_arm(&a.mem, &mut s.chain) {
             let _ = a.status.push_used(&a.mem, s.chain.head, 0);
         }
         if a.status.needs_interrupt(&a.mem).unwrap_or(true) {

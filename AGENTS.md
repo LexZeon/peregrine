@@ -61,6 +61,38 @@ peregrine doctor --json
 
 `available` 为 `true` 表示这台机器可以运行虚拟机；为 `false` 时 `fix` 字段是修复方法。
 
+## 启动和操作安卓
+
+目前只有 Apple Silicon 的 Mac 能跑（Windows 后端还没在真机上验证过）。
+
+系统镜像用 AOSP 的 Cuttlefish arm64 版（`aosp_cf_arm64_only_phone-userdebug`，从 ci.android.com 下载
+`aosp_cf_arm64_only_phone-img-*.zip` 解压到一个目录）。镜像目录只读，所有改动落在实例目录里。
+
+```bash
+peregrine boot --image <镜像目录> --instance <实例目录> --quiet
+```
+
+它会一直运行到虚拟机关机。另开一个终端（或把上面那条放到后台）操作它，
+`--instance` 也可以用环境变量 `PEREGRINE_INSTANCE` 给：
+
+| 命令 | 作用 |
+|---|---|
+| `peregrine -i <实例> wait-boot` | 等安卓启动完成（M 系列上从启动命令算起约 8 秒） |
+| `peregrine -i <实例> screenshot out.png` | 截图。直接读显存，约 20 毫秒，不经过安卓 |
+| `peregrine -i <实例> tap X Y` / `swipe X1 Y1 X2 Y2 [--ms N]` | 触摸。直接进虚拟触摸屏，坐标是屏幕像素 |
+| `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
+| `peregrine -i <实例> shell <命令…>` | 在安卓里执行命令，退出码原样带回 |
+| `peregrine -i <实例> install [-r] [-g] app.apk` | 装包 |
+| `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件 |
+| `peregrine -i <实例> info` | 屏幕大小、adb 地址等（JSON） |
+| `peregrine -i <实例> stop` | 立刻停掉（相当于拔电源）；正常关机用 `shell reboot -p` |
+
+刚开机时停在锁屏，没有密码：`swipe 360 1100 360 300` 上滑解锁。
+
+需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
+想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
+`crates/peregrine-runtime/src/control.rs` 开头，地址和口令在 `<实例目录>/run.json`。
+
 ## 在仓库里开发
 
 ```bash

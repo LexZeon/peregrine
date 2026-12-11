@@ -174,11 +174,19 @@ impl Core {
                 Outgoing::Data { key, data, sent } => (*key, OP_RW, 0, data.len() - *sent),
             };
             let Some(a) = &mut state.active else { break };
-            match a.rx.pop(&a.mem, &mut state.chain) {
+            match a.rx.pop_or_arm(&a.mem, &mut state.chain) {
                 Ok(true) => {}
-                _ => break,
+                Ok(false) => {
+                    log::trace!("vsock: 客户机的接收队列空了，还有 {} 个包等着", state.outbox.len());
+                    break;
+                }
+                Err(e) => {
+                    log::warn!("vsock: 接收队列出错：{e:?}");
+                    break;
+                }
             }
             let capacity: usize = state.chain.writable().map(|b| b.len as usize).sum();
+            log::trace!("vsock: 发出 op={op} 端口 {}→{} 载荷 {want} 字节，缓冲区 {capacity} 字节", key.host_port, key.guest_port);
             if capacity < HDR || (want > 0 && capacity == HDR) {
                 // 放不下任何有用内容的缓冲区，原样还回去。
                 let _ = a.rx.push_used(&a.mem, state.chain.head, 0);
@@ -243,6 +251,7 @@ impl Core {
         let mut state = self.lock();
         if state.active.is_none() {
             // 客户机的驱动还没起来，连了也没人应。
+            log::debug!("vsock: 客户机的驱动还没就绪，拒绝到端口 {guest_port} 的连接");
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
@@ -269,6 +278,7 @@ impl Core {
                 to_host: None,
             },
         );
+        log::debug!("vsock: 请求连接 主机端口 {} → 客户机端口 {}", key.host_port, key.guest_port);
         self.send_control(&mut state, key, OP_REQUEST, 0);
     }
 
@@ -307,12 +317,18 @@ impl Core {
         let _ = thread::Builder::new().name("vsock-in".into()).spawn(move || pump_from_host(core, key, reader));
     }
 
-    /// 客户机以为我们的缓冲区用掉了一大半时，主动告诉它实际已经腾出来了多少，免得它停下来等。
+    /// 数据转给 TCP 之后，及时告诉客户机我们腾出了多少，免得它用完额度停下来等。
+    ///
+    /// 客户机能连着发多少不只看我们给的 `buf_alloc`：新一些的 Linux 把发送额度封顶在它自己的
+    /// 缓冲区大小上（默认 256 KiB），所以回报的间隔要按两者中较小的那个来算。攒到窗口的四分之一
+    /// 就报一次：再勤也只是多几个包，报晚了两头会互相等。
     fn report_credit(&self, key: ConnKey) {
         let mut state = self.lock();
         let Some(conn) = state.conns.get_mut(&key) else { return };
-        if conn.rx_cnt.wrapping_sub(conn.reported) > BUF_ALLOC / 2 {
-            conn.reported = conn.forwarded.load(Ordering::Acquire);
+        let forwarded = conn.forwarded.load(Ordering::Acquire);
+        let window = BUF_ALLOC.min(conn.peer_buf_alloc);
+        if forwarded.wrapping_sub(conn.reported) >= (window / 4).max(1) {
+            conn.reported = forwarded;
             self.send_control(&mut state, key, OP_CREDIT_UPDATE, 0);
         }
     }
@@ -320,6 +336,10 @@ impl Core {
     /// 处理客户机发来的一个包。
     fn receive(self: &Arc<Self>, state: &mut State, hdr: Header, payload: Vec<u8>) {
         let key = ConnKey { host_port: hdr.dst_port, guest_port: hdr.src_port };
+        log::trace!(
+            "vsock: 收到 op={} {}:{} → {}:{} len={} flags={:#x} buf_alloc={} fwd_cnt={}",
+            hdr.op, hdr.src_cid, hdr.src_port, hdr.dst_cid, hdr.dst_port, hdr.len, hdr.flags, hdr.buf_alloc, hdr.fwd_cnt
+        );
         if hdr.dst_cid != HOST_CID || hdr.kind != TYPE_STREAM {
             if hdr.op != OP_RST {
                 self.send_control(state, key, OP_RST, 0);
@@ -508,7 +528,7 @@ impl VirtioDevice for Vsock {
                 let mut header = [0u8; HDR];
                 loop {
                     let Some(a) = &mut state.active else { return };
-                    match a.tx.pop(&a.mem, &mut state.chain) {
+                    match a.tx.pop_or_arm(&a.mem, &mut state.chain) {
                         Ok(true) => {}
                         _ => break,
                     }
@@ -654,6 +674,38 @@ mod tests {
             };
             self.send(hdr, payload);
         }
+    }
+
+    #[test]
+    fn credit_is_reported_before_the_guest_runs_out() {
+        let (mut guest, handle) = Guest::new();
+        let addr = handle.forward_tcp("127.0.0.1:0".parse().unwrap(), 5555).unwrap();
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (request, _) = guest.recv();
+        guest.reply(&request, OP_RESPONSE, 0, &[], 0);
+
+        // 这个客户机自己的缓冲区是 8192 字节：它连着发的量以此为限，所以每转出 2048 字节就该报一次。
+        // 一口气发 3 个 1000 字节，期间不给主机任何别的机会带回 fwd_cnt。
+        let chunk = [0x5au8; 1000];
+        for _ in 0..3 {
+            guest.reply(&request, OP_RW, 0, &chunk, 0);
+        }
+        let (update, _) = guest.recv();
+        assert_eq!((update.op, update.fwd_cnt, update.buf_alloc), (OP_CREDIT_UPDATE, 3000, BUF_ALLOC));
+        let mut buf = [0u8; 3000];
+        tcp.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|b| *b == 0x5a));
+
+        // 再发两块：累计只多了 2000，还不到下一次回报的门槛。
+        for _ in 0..2 {
+            guest.reply(&request, OP_RW, 0, &chunk, 0);
+        }
+        tcp.read_exact(&mut buf[..2000]).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(guest.rx.take_used().is_none());
+        guest.reply(&request, OP_RW, 0, &chunk, 0);
+        assert_eq!(guest.recv().0.fwd_cnt, 6000);
     }
 
     #[test]

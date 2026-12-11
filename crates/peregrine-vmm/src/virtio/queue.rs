@@ -176,6 +176,21 @@ impl Queue {
         }
     }
 
+    /// 和 [`Queue::pop`] 一样，但队列空了的时候顺便告诉驱动「再放进请求时通知我」，
+    /// 并复查一次，免得漏掉恰好这时放进来的。
+    ///
+    /// 等着驱动来喂的队列（它发给我们的包、它补给我们的接收缓冲区）都应该用这个取：
+    /// 协商了 EVENT_IDX 以后，不重新登记的话驱动只会在第一个请求时通知一次，之后的就没人取了。
+    pub fn pop_or_arm(&mut self, mem: &GuestMemory, chain: &mut Chain) -> Result<bool, QueueError> {
+        if self.pop(mem, chain)? {
+            return Ok(true);
+        }
+        if self.enable_notify(mem)? {
+            return self.pop(mem, chain);
+        }
+        Ok(false)
+    }
+
     /// 处理完一批后调用：告诉驱动「再有新请求请通知我」，并复查这期间是否已经来了新请求。
     /// 返回真表示还有请求要处理（调用方应继续循环，不要去睡）。
     pub fn enable_notify(&mut self, mem: &GuestMemory) -> Result<bool, MemError> {
@@ -370,5 +385,28 @@ mod tests {
         assert_eq!(mem.read_obj::<u16>(drv.used + 4 + 8 * 8).unwrap(), 4);
         drv.submit(&[Buf { addr: 0x4001_0000, len: 1, writable: false }]);
         assert!(q.enable_notify(&mem).unwrap());
+    }
+
+    #[test]
+    fn pop_or_arm_asks_for_a_kick_once_the_queue_runs_dry() {
+        let mem = mem();
+        let mut drv = Driver::new(&mem, 0x4000_0000, 8);
+        let mut q = drv.queue(true);
+        let avail_event = drv.used + 4 + 8 * 8;
+        let buf = [Buf { addr: 0x4001_0000, len: 1, writable: false }];
+        let mut chain = Chain::default();
+
+        drv.submit(&buf);
+        assert!(q.pop_or_arm(&mem, &mut chain).unwrap());
+        assert_eq!(mem.read_obj::<u16>(avail_event).unwrap(), 0, "还有请求时不必登记");
+        assert!(!q.pop_or_arm(&mem, &mut chain).unwrap());
+        // 登记在「已经取到第 1 个」：驱动放第 2 个时按规则必须通知。
+        assert_eq!(mem.read_obj::<u16>(avail_event).unwrap(), 1);
+        drv.submit(&buf);
+        drv.submit(&buf);
+        assert!(q.pop_or_arm(&mem, &mut chain).unwrap());
+        assert!(q.pop_or_arm(&mem, &mut chain).unwrap());
+        assert!(!q.pop_or_arm(&mem, &mut chain).unwrap());
+        assert_eq!(mem.read_obj::<u16>(avail_event).unwrap(), 3);
     }
 }

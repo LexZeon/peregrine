@@ -29,7 +29,7 @@ impl Shared {
     fn flush_input(&mut self, chain: &mut Chain) {
         let Some(a) = &mut self.active else { return };
         while !self.pending.is_empty() {
-            match a.rx.pop(&a.mem, chain) {
+            match a.rx.pop_or_arm(&a.mem, chain) {
                 Ok(true) => {}
                 _ => break,
             }

@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use peregrine_image::cuttlefish::{self, BootParams};
@@ -17,10 +17,12 @@ use peregrine_vmm::virtio::rng::Rng;
 use peregrine_vmm::virtio::vsock::Vsock;
 use peregrine_vmm::virtio::VirtioDevice;
 
+use crate::control::{self, RunInfo};
 use crate::sensors::{self, Sensors};
 
-/// 安卓里的 adb 代理监听的 vsock 端口（转到 adbd 的 TCP 5555）。
-const ADB_VSOCK_PORT: u32 = 6520;
+/// 安卓里的 adbd 自己监听的 vsock 端口。
+/// （官方启动器对外的 6520 是主机上的 TCP 端口，不是客户机里的。）
+const ADB_VSOCK_PORT: u32 = 5555;
 /// 客户机在 vsock 里的地址。
 const GUEST_CID: u64 = 3;
 
@@ -114,8 +116,9 @@ impl AndroidConfig {
 pub struct AndroidVm {
     pub machine: Arc<Machine>,
     pub display: Display,
-    pub touch: TouchScreen,
-    pub keyboard: Keyboard,
+    /// 触摸屏。界面和控制通道都会往里注入，所以加了锁。
+    pub touch: Arc<Mutex<TouchScreen>>,
+    pub keyboard: Arc<Keyboard>,
     /// adb 在主机上的地址：`adb connect` 它，或者用内置的 adb 客户端连。
     pub adb: Option<SocketAddr>,
     /// 往安卓的串口 shell（hvc1）里输入。只有 bootconfig 打开了串口控制台时那头才有人听。
@@ -124,6 +127,18 @@ pub struct AndroidVm {
     pub sensors: Sensors,
     /// 各路控制台的输出存成的日志文件。
     pub logs: Vec<PathBuf>,
+    /// 控制通道的地址和口令；同样的内容写在实例目录的 `run.json` 里，虚拟机销毁时删掉。
+    pub control: RunInfo,
+    _run_file: RunFile,
+}
+
+/// 实例目录里的 `run.json`：在就表示这台虚拟机正在运行。
+struct RunFile(PathBuf);
+
+impl Drop for RunFile {
+    fn drop(&mut self) {
+        RunInfo::remove(&self.0);
+    }
 }
 
 fn open_log(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
@@ -221,7 +236,20 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         Some(listen) => Some(vsock.forward_tcp(listen, ADB_VSOCK_PORT).context("为 adb 监听本地端口")?),
         None => None,
     };
+    let touch = Arc::new(Mutex::new(touch));
+    let keyboard = Arc::new(keyboard);
+    let control = control::serve(control::Targets {
+        machine: Arc::downgrade(&machine),
+        display: display.clone(),
+        touch: touch.clone(),
+        keyboard: keyboard.clone(),
+        sensors: sensors.clone(),
+        adb,
+    })
+    .context("打开控制通道")?;
+    control.write(&config.instance_dir).context("写 run.json")?;
+    let run_file = RunFile(config.instance_dir.clone());
     machine.start().context("启动虚拟机")?;
 
-    Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs })
+    Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, _run_file: run_file })
 }

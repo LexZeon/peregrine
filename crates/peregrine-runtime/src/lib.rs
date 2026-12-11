@@ -5,6 +5,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod android;
+pub mod control;
 #[cfg(target_arch = "aarch64")]
 pub mod sensors;
 
