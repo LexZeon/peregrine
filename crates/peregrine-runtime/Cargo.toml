@@ -9,6 +9,7 @@ license.workspace = true
 peregrine-hv.workspace = true
 peregrine-vmm.workspace = true
 peregrine-image = { path = "../peregrine-image" }
+peregrine-adb = { path = "../peregrine-adb" }
 anyhow.workspace = true
 log.workspace = true
 serde.workspace = true

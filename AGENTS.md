@@ -87,7 +87,12 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> info` | 屏幕大小、adb 地址等（JSON） |
 | `peregrine -i <实例> stop` | 立刻停掉（相当于拔电源）；正常关机用 `shell reboot -p` |
 
-刚开机时停在锁屏，没有密码：`swipe 360 1100 360 300` 上滑解锁。
+开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
+跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到
+三百次左右；日志改用 `peregrine -i <实例> shell logcat -d` 取。
+
+排查性能问题：`boot --stats` 结束时打印各类陷出的次数；再设环境变量 `PEREGRINE_MMIO_PROFILE=1`
+会按寄存器地址列出陷出最多的 30 个。
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见

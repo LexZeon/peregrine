@@ -1,0 +1,113 @@
+//! 开机后的整备：安卓启动完成后，通过 adb 做几件每次都要做的事。
+//!
+//! - 关掉锁屏。模拟器里没有要防的人，每次开机先滑一下只是添麻烦。
+//! - 保持亮屏。不然一分钟没操作屏幕就黑了。
+//! - （可选）停掉把 logcat 写到串口的服务。它每 16 字节就让虚拟机陷出一次，
+//!   是空闲时陷出的最大来源；日志仍然可以随时用 `logcat` 命令通过 adb 取。
+
+use std::net::SocketAddr;
+use std::sync::Weak;
+use std::time::{Duration, Instant};
+
+use peregrine_adb::Adb;
+use peregrine_vmm::machine::Machine;
+
+/// 开机后要做哪些事。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provision {
+    /// 关掉锁屏并把当前的锁屏界面收起来。
+    pub skip_lock_screen: bool,
+    /// 保持亮屏。
+    pub stay_awake: bool,
+    /// 保留「logcat 写到串口」的服务（日志存进实例目录的 `logs/hvc2-logcat.log`）。
+    /// 调试启动问题时有用；关掉以后空闲时的陷出少一个数量级。
+    pub serial_logcat: bool,
+}
+
+impl Default for Provision {
+    fn default() -> Self {
+        Provision { skip_lock_screen: true, stay_awake: true, serial_logcat: true }
+    }
+}
+
+impl Provision {
+    /// 要在安卓里执行的命令；没有要做的事时是 `None`。
+    fn script(&self) -> Option<String> {
+        let mut steps = Vec::new();
+        if self.skip_lock_screen {
+            steps.push("locksettings set-disabled true");
+            steps.push("wm dismiss-keyguard");
+        }
+        if self.stay_awake {
+            steps.push("svc power stayon true");
+        }
+        if !self.serial_logcat {
+            // 停服务要 root；userdebug 镜像里有 su。
+            steps.push("su 0 stop seriallogging");
+        }
+        (!steps.is_empty()).then(|| steps.join("; "))
+    }
+}
+
+/// 最多等安卓启动多久。
+const BOOT_TIMEOUT: Duration = Duration::from_secs(600);
+const RETRY: Duration = Duration::from_millis(250);
+
+/// 在后台等安卓启动完成，然后执行整备命令。虚拟机没了就不等了。
+pub(crate) fn spawn(provision: Provision, machine: Weak<Machine>, adb: SocketAddr) -> std::io::Result<()> {
+    let Some(script) = provision.script() else { return Ok(()) };
+    std::thread::Builder::new().name("provision".into()).spawn(move || {
+        let started = Instant::now();
+        while machine.strong_count() > 0 && started.elapsed() < BOOT_TIMEOUT {
+            if try_once(adb, &script) {
+                log::info!("开机整备完成（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
+                return;
+            }
+            std::thread::sleep(RETRY);
+        }
+        log::warn!("安卓一直没启动完，开机整备没有执行");
+    })?;
+    Ok(())
+}
+
+/// 安卓已经启动完成的话执行脚本并返回真。
+fn try_once(addr: SocketAddr, script: &str) -> bool {
+    let Ok(adb) = Adb::connect_tcp(addr, Duration::from_secs(2)) else { return false };
+    match adb.shell("getprop sys.boot_completed") {
+        Ok(output) if output.stdout_text().trim() == "1" => {}
+        _ => return false,
+    }
+    match adb.shell(script) {
+        Ok(output) => {
+            if output.exit_code.is_some_and(|code| code != 0) {
+                log::warn!(
+                    "开机整备的命令没有全部成功：{}{}",
+                    output.stdout_text().trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            true
+        }
+        Err(e) => {
+            log::debug!("开机整备：{e}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_reflects_the_chosen_steps() {
+        let all = Provision { skip_lock_screen: true, stay_awake: true, serial_logcat: false };
+        assert_eq!(
+            all.script().unwrap(),
+            "locksettings set-disabled true; wm dismiss-keyguard; svc power stayon true; su 0 stop seriallogging"
+        );
+        assert_eq!(Provision::default().script().unwrap().matches("seriallogging").count(), 0);
+        let none = Provision { skip_lock_screen: false, stay_awake: false, serial_logcat: true };
+        assert_eq!(none.script(), None);
+    }
+}

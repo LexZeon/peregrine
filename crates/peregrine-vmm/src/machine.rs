@@ -1,5 +1,6 @@
 //! 把后端、内存、设备和 vCPU 线程组装成一台能跑的虚拟机（arm64 客户机）。
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -151,9 +152,36 @@ pub struct Stats {
     pub hypercalls: AtomicU64,
     pub wfi: AtomicU64,
     pub other: AtomicU64,
+    /// 按地址统计的 MMIO 访问次数：(地址, 是否写) → 次数。
+    /// 只在环境变量 `PEREGRINE_MMIO_PROFILE` 非空时才记，用来找出陷出都花在哪个寄存器上。
+    profile: Option<Mutex<HashMap<(u64, bool), u64>>>,
 }
 
 impl Stats {
+    fn new() -> Stats {
+        let profile = std::env::var_os("PEREGRINE_MMIO_PROFILE")
+            .is_some_and(|v| !v.is_empty())
+            .then(|| Mutex::new(HashMap::new()));
+        Stats { profile, ..Stats::default() }
+    }
+
+    #[inline]
+    fn record_mmio(&self, addr: u64, write: bool) {
+        let counter = if write { &self.mmio_writes } else { &self.mmio_reads };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(profile) = &self.profile {
+            *profile.lock().unwrap().entry((addr, write)).or_default() += 1;
+        }
+    }
+
+    /// 访问最多的那些 MMIO 地址，按次数从多到少；没开统计时是空的。
+    pub fn mmio_profile(&self) -> Vec<(u64, bool, u64)> {
+        let Some(profile) = &self.profile else { return Vec::new() };
+        let mut rows: Vec<_> = profile.lock().unwrap().iter().map(|(&(addr, write), &n)| (addr, write, n)).collect();
+        rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        rows
+    }
+
     pub fn total_exits(&self) -> u64 {
         self.mmio_reads.load(Ordering::Relaxed)
             + self.mmio_writes.load(Ordering::Relaxed)
@@ -325,7 +353,7 @@ impl Machine {
                 stopping: AtomicBool::new(false),
                 exit: Mutex::new(None),
                 exit_cv: Condvar::new(),
-                stats: Stats::default(),
+                stats: Stats::new(),
                 entry: loaded.entry,
                 fdt_addr: place.fdt_addr,
             }),
@@ -495,7 +523,7 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
             };
             match exit {
                 VcpuExit::MmioRead { addr, len } => {
-                    shared.stats.mmio_reads.fetch_add(1, Ordering::Relaxed);
+                    shared.stats.record_mmio(addr, false);
                     let value = shared.bus.read(addr, len).unwrap_or_else(|| {
                         log::debug!("vcpu{index}: 读未映射的 MMIO {addr:#x}");
                         0
@@ -506,7 +534,7 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
                     }
                 }
                 VcpuExit::MmioWrite { addr, len, data } => {
-                    shared.stats.mmio_writes.fetch_add(1, Ordering::Relaxed);
+                    shared.stats.record_mmio(addr, true);
                     if !shared.bus.write(addr, len, data) {
                         log::debug!("vcpu{index}: 写未映射的 MMIO {addr:#x} = {data:#x}");
                     }

@@ -39,6 +39,16 @@ pub struct BootArgs {
     /// 不把内核日志打到终端
     #[arg(long)]
     quiet: bool,
+    /// 保留锁屏（默认开机后自动关掉锁屏）
+    #[arg(long)]
+    keep_lock_screen: bool,
+    /// 允许熄屏（默认保持亮屏）
+    #[arg(long)]
+    allow_sleep: bool,
+    /// 开机后停掉「logcat 写到串口」的服务：空闲时陷出少一个数量级，
+    /// 代价是 logs/hvc2-logcat.log 不再更新（日志改用 peregrine shell logcat 取）
+    #[arg(long)]
+    no_serial_logcat: bool,
     /// 运行多少秒后自动停止
     #[arg(long)]
     timeout: Option<u64>,
@@ -76,6 +86,9 @@ pub fn run(args: BootArgs) -> Result<i32> {
     config.height = height;
     config.density = args.density;
     config.extra_cmdline = args.cmdline;
+    config.provision.skip_lock_screen = !args.keep_lock_screen;
+    config.provision.stay_awake = !args.allow_sleep;
+    config.provision.serial_logcat = !args.no_serial_logcat;
     for item in &args.bootconfig {
         let (key, value) = item.split_once('=').with_context(|| format!("--bootconfig 的格式是 键=值：{item}"))?;
         config.bootconfig.push((key.to_string(), value.to_string()));
@@ -122,6 +135,18 @@ pub fn run(args: BootArgs) -> Result<i32> {
         let secs = started.elapsed().as_secs_f64();
         let total = stats.total_exits();
         eprintln!("运行 {secs:.2} 秒，共陷出 {total} 次（每秒 {:.0} 次）", total as f64 / secs);
+        let load = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "  读寄存器 {}，写寄存器 {}，hypercall {}，WFI {}，其它 {}",
+            load(&stats.mmio_reads),
+            load(&stats.mmio_writes),
+            load(&stats.hypercalls),
+            load(&stats.wfi),
+            load(&stats.other)
+        );
+        for (addr, write, count) in stats.mmio_profile().into_iter().take(30) {
+            eprintln!("  {addr:#012x} {} {count:>9}（每秒 {:.0}）", if write { "写" } else { "读" }, count as f64 / secs);
+        }
     }
     Ok(match reason {
         ExitReason::Shutdown | ExitReason::Reset | ExitReason::Stopped => 0,

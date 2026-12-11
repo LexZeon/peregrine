@@ -18,6 +18,7 @@ use peregrine_vmm::virtio::vsock::Vsock;
 use peregrine_vmm::virtio::VirtioDevice;
 
 use crate::control::{self, RunInfo};
+use crate::provision::{self, Provision};
 use crate::sensors::{self, Sensors};
 
 /// 安卓里的 adbd 自己监听的 vsock 端口。
@@ -82,10 +83,12 @@ pub struct AndroidConfig {
     pub height: u32,
     pub density: u32,
     pub refresh_hz: u32,
-    /// 内核日志（早期启动和 init 的输出）写到哪。
+    /// 内核日志（早期启动和 init 的输出）除了存进日志文件以外还写到哪，比如终端。
     pub serial_out: Box<dyn Write + Send>,
     /// 在主机的哪个地址上提供 adb（端口填 0 让系统挑）；`None` 表示不提供。
     pub adb_listen: Option<SocketAddr>,
+    /// 安卓启动完成后自动做的事（关锁屏、保持亮屏……）。需要 adb，`adb_listen` 为 `None` 时不做。
+    pub provision: Provision,
     /// 追加或覆盖的 bootconfig 参数。
     pub bootconfig: Vec<(String, String)>,
     /// 追加的内核参数。
@@ -106,6 +109,7 @@ impl AndroidConfig {
             refresh_hz: 60,
             serial_out: Box::new(std::io::sink()),
             adb_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            provision: Provision::default(),
             bootconfig: Vec::new(),
             extra_cmdline: String::new(),
         }
@@ -141,6 +145,36 @@ impl Drop for RunFile {
     }
 }
 
+/// 几个写入方共用的一个输出（早期串口和内核控制台先后往同一个地方写）。
+#[derive(Clone)]
+struct SharedOut(Arc<Mutex<Box<dyn Write + Send>>>);
+
+impl Write for SharedOut {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap().flush()
+    }
+}
+
+/// 一份写两处。第二处出错不影响第一处（终端关了日志文件照常记）。
+struct Tee<A, B>(A, B);
+
+impl<A: Write, B: Write> Write for Tee<A, B> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(bytes)?;
+        let _ = self.1.write_all(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = self.1.flush();
+        self.0.flush()
+    }
+}
+
 fn open_log(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
     let path = dir.join(format!("{name}.log"));
     let file = File::create(&path).with_context(|| format!("创建日志文件 {}", path.display()))?;
@@ -165,8 +199,11 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
 
     // 系统盘在 PCI 上，first-stage init 靠这个路径找到它的分区。
     let boot_devices = format!("{:x}.pcie", layout::PCI_ECAM_BASE);
-    // virtio 控制台是内核模块，加载之前的日志只能走内建的 PL011。
-    let console = format!("console=ttyAMA0 earlycon=pl011,mmio32,{:#x}", layout::UART_BASE);
+    // 内核控制台放在 virtio 控制台（hvc0）上，和官方启动器一样。PL011 只当 earlycon：
+    // virtio 控制台是内核模块，加载之前的日志只能走它。不让 PL011 当正式控制台是因为它
+    // 每输出一个字符要陷出两次（查状态、写数据），安卓开机时内核日志有几十万字符，
+    // 空闲时每秒也有几千，全走它的话九成的陷出都花在打日志上。
+    let console = format!("console=hvc0 earlycon=pl011,mmio32,{:#x}", layout::UART_BASE);
     let mut params = BootParams::new(boot_devices, console);
     params.cpus = config.cpus;
     params.memory_mb = config.memory_mb;
@@ -197,6 +234,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         (SLOT_VSOCK, Box::new(vsock_device)),
         (SLOT_RNG, Box::new(Rng::new())),
     ];
+    let serial_out = SharedOut(Arc::new(Mutex::new(config.serial_out)));
     let mut logs = Vec::new();
     let mut inputs = Vec::new();
     let (sensors_tap, sensors_rx) = sensors::control_channel();
@@ -205,7 +243,12 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         let out: Box<dyn Write + Send> = if index < LOGGED_CONSOLES {
             let (path, file) = open_log(&log_dir, &format!("hvc{index}-{name}"))?;
             logs.push(path);
-            Box::new(file)
+            if index == 0 {
+                // 内核日志：存文件的同时也给调用方一份。
+                Box::new(Tee(file, serial_out.clone()))
+            } else {
+                Box::new(file)
+            }
         } else if index == HVC_SENSORS_CONTROL {
             Box::new(sensors_tap.take().expect("控制通道只有一路"))
         } else {
@@ -226,7 +269,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         kernel: plan.kernel,
         initrd: Some(plan.initrd),
         cmdline: plan.cmdline,
-        serial_out: config.serial_out,
+        serial_out: Box::new(serial_out),
         virtio: devices.into_iter().map(|(slot, device)| VirtioConfig::pci_at(device, slot)).collect(),
     })
     .context("创建虚拟机")?;
@@ -250,6 +293,9 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     control.write(&config.instance_dir).context("写 run.json")?;
     let run_file = RunFile(config.instance_dir.clone());
     machine.start().context("启动虚拟机")?;
+    if let Some(adb) = adb {
+        provision::spawn(config.provision, Arc::downgrade(&machine), adb).context("启动开机整备线程")?;
+    }
 
     Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, _run_file: run_file })
 }

@@ -7,9 +7,13 @@
 mod android;
 pub mod control;
 #[cfg(target_arch = "aarch64")]
+mod provision;
+#[cfg(target_arch = "aarch64")]
 pub mod sensors;
 
 #[cfg(target_arch = "aarch64")]
 pub use android::{start, AndroidConfig, AndroidVm};
+#[cfg(target_arch = "aarch64")]
+pub use provision::Provision;
 #[cfg(target_arch = "aarch64")]
 pub use sensors::Sensors;
