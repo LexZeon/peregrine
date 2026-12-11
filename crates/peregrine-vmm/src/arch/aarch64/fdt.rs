@@ -1,0 +1,186 @@
+//! 生成 arm64 客户机的设备树。
+
+use peregrine_hv::GicInfo;
+use vm_fdt::{Error as FdtError, FdtWriter};
+
+use super::layout::{self, mpidr};
+
+const GIC_PHANDLE: u32 = 1;
+const CLOCK_PHANDLE: u32 = 2;
+
+const GIC_SPI: u32 = 0;
+const GIC_PPI: u32 = 1;
+const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
+
+/// 一个已经占用插槽的 virtio-mmio 设备。
+#[derive(Clone, Copy, Debug)]
+pub struct VirtioSlot {
+    pub base: u64,
+    pub spi: u32,
+}
+
+pub struct FdtConfig<'a> {
+    pub cpus: u32,
+    pub ram_base: u64,
+    pub ram_size: u64,
+    pub cmdline: &'a str,
+    /// initrd 在客户机内存里的 [起, 止) 地址。
+    pub initrd: Option<(u64, u64)>,
+    pub gic: GicInfo,
+    pub virtio: &'a [VirtioSlot],
+    /// 给内核熵池的种子。
+    pub rng_seed: [u8; 32],
+    pub kaslr_seed: u64,
+}
+
+pub fn build(cfg: &FdtConfig) -> Result<Vec<u8>, FdtError> {
+    let mut fdt = FdtWriter::new()?;
+    let root = fdt.begin_node("")?;
+    fdt.property_string("compatible", "linux,dummy-virt")?;
+    fdt.property_string("model", "Peregrine")?;
+    fdt.property_u32("#address-cells", 2)?;
+    fdt.property_u32("#size-cells", 2)?;
+    fdt.property_u32("interrupt-parent", GIC_PHANDLE)?;
+
+    let chosen = fdt.begin_node("chosen")?;
+    fdt.property_string("bootargs", cfg.cmdline)?;
+    fdt.property_string("stdout-path", &format!("/pl011@{:x}", layout::UART_BASE))?;
+    if let Some((start, end)) = cfg.initrd {
+        fdt.property_u64("linux,initrd-start", start)?;
+        fdt.property_u64("linux,initrd-end", end)?;
+    }
+    fdt.property_u64("kaslr-seed", cfg.kaslr_seed)?;
+    fdt.property("rng-seed", &cfg.rng_seed)?;
+    fdt.end_node(chosen)?;
+
+    let memory = fdt.begin_node(&format!("memory@{:x}", cfg.ram_base))?;
+    fdt.property_string("device_type", "memory")?;
+    fdt.property_array_u64("reg", &[cfg.ram_base, cfg.ram_size])?;
+    fdt.end_node(memory)?;
+
+    let cpus = fdt.begin_node("cpus")?;
+    fdt.property_u32("#address-cells", 1)?;
+    fdt.property_u32("#size-cells", 0)?;
+    for i in 0..cfg.cpus {
+        let id = mpidr(i) as u32;
+        let cpu = fdt.begin_node(&format!("cpu@{id:x}"))?;
+        fdt.property_string("device_type", "cpu")?;
+        fdt.property_string("compatible", "arm,armv8")?;
+        fdt.property_string("enable-method", "psci")?;
+        fdt.property_u32("reg", id)?;
+        fdt.end_node(cpu)?;
+    }
+    fdt.end_node(cpus)?;
+
+    let psci = fdt.begin_node("psci")?;
+    fdt.property_string_list("compatible", vec!["arm,psci-1.0".into(), "arm,psci-0.2".into()])?;
+    fdt.property_string("method", "hvc")?;
+    fdt.end_node(psci)?;
+
+    let intc = fdt.begin_node(&format!("intc@{:x}", cfg.gic.dist_base))?;
+    fdt.property_string("compatible", "arm,gic-v3")?;
+    fdt.property_null("interrupt-controller")?;
+    fdt.property_u32("#interrupt-cells", 3)?;
+    fdt.property_u32("#address-cells", 2)?;
+    fdt.property_u32("#size-cells", 2)?;
+    fdt.property_null("ranges")?;
+    fdt.property_array_u64(
+        "reg",
+        &[
+            cfg.gic.dist_base,
+            cfg.gic.dist_size,
+            cfg.gic.redist_base,
+            cfg.gic.redist_size_per_cpu * cfg.cpus as u64,
+        ],
+    )?;
+    fdt.property_phandle(GIC_PHANDLE)?;
+    fdt.end_node(intc)?;
+
+    // 通用定时器：安全物理、非安全物理、虚拟、hyp 四个 PPI。
+    // 虚拟定时器 PPI 11（INTID 27）必须和后端内核态 GIC 的约定一致。
+    let timer = fdt.begin_node("timer")?;
+    fdt.property_string("compatible", "arm,armv8-timer")?;
+    fdt.property_null("always-on")?;
+    fdt.property_array_u32(
+        "interrupts",
+        &[
+            GIC_PPI, 13, IRQ_TYPE_LEVEL_HIGH,
+            GIC_PPI, 14, IRQ_TYPE_LEVEL_HIGH,
+            GIC_PPI, 11, IRQ_TYPE_LEVEL_HIGH,
+            GIC_PPI, 10, IRQ_TYPE_LEVEL_HIGH,
+        ],
+    )?;
+    fdt.end_node(timer)?;
+
+    let clk = fdt.begin_node("apb-pclk")?;
+    fdt.property_string("compatible", "fixed-clock")?;
+    fdt.property_u32("#clock-cells", 0)?;
+    fdt.property_u32("clock-frequency", 24_000_000)?;
+    fdt.property_string("clock-output-names", "clk24mhz")?;
+    fdt.property_phandle(CLOCK_PHANDLE)?;
+    fdt.end_node(clk)?;
+
+    let uart = fdt.begin_node(&format!("pl011@{:x}", layout::UART_BASE))?;
+    fdt.property_string_list("compatible", vec!["arm,pl011".into(), "arm,primecell".into()])?;
+    fdt.property_array_u64("reg", &[layout::UART_BASE, layout::UART_SIZE])?;
+    fdt.property_array_u32("interrupts", &[GIC_SPI, layout::UART_SPI, IRQ_TYPE_LEVEL_HIGH])?;
+    fdt.property_array_u32("clocks", &[CLOCK_PHANDLE, CLOCK_PHANDLE])?;
+    fdt.property_string_list("clock-names", vec!["uartclk".into(), "apb_pclk".into()])?;
+    fdt.end_node(uart)?;
+
+    let rtc = fdt.begin_node(&format!("pl031@{:x}", layout::RTC_BASE))?;
+    fdt.property_string_list("compatible", vec!["arm,pl031".into(), "arm,primecell".into()])?;
+    fdt.property_array_u64("reg", &[layout::RTC_BASE, layout::RTC_SIZE])?;
+    fdt.property_u32("clocks", CLOCK_PHANDLE)?;
+    fdt.property_string("clock-names", "apb_pclk")?;
+    fdt.end_node(rtc)?;
+
+    for slot in cfg.virtio {
+        let node = fdt.begin_node(&format!("virtio_mmio@{:x}", slot.base))?;
+        fdt.property_string("compatible", "virtio,mmio")?;
+        fdt.property_array_u64("reg", &[slot.base, layout::VIRTIO_SLOT_SIZE])?;
+        fdt.property_array_u32("interrupts", &[GIC_SPI, slot.spi, IRQ_TYPE_LEVEL_HIGH])?;
+        fdt.property_null("dma-coherent")?;
+        fdt.end_node(node)?;
+    }
+
+    fdt.end_node(root)?;
+    fdt.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_a_valid_blob() {
+        let gic = GicInfo {
+            dist_base: layout::GIC_DIST_BASE,
+            dist_size: 0x10000,
+            redist_base: layout::GIC_REDIST_BASE,
+            redist_size_per_cpu: 0x20000,
+            redist_region_size: 0x200_0000,
+            spi_base: 32,
+            spi_count: 988,
+        };
+        let blob = build(&FdtConfig {
+            cpus: 4,
+            ram_base: layout::RAM_BASE,
+            ram_size: 1 << 30,
+            cmdline: "console=ttyAMA0",
+            initrd: Some((0x4800_0000, 0x4900_0000)),
+            gic,
+            virtio: &[VirtioSlot { base: layout::VIRTIO_BASE, spi: 16 }],
+            rng_seed: [7; 32],
+            kaslr_seed: 42,
+        })
+        .unwrap();
+        // FDT 魔数 0xd00dfeed，大端。
+        assert_eq!(&blob[..4], &[0xd0, 0x0d, 0xfe, 0xed]);
+        let text = String::from_utf8_lossy(&blob);
+        for needle in ["arm,gic-v3", "arm,pl011", "virtio,mmio", "console=ttyAMA0", "cpu@3", "arm,psci-1.0"] {
+            assert!(text.contains(needle), "设备树里缺少 {needle}");
+        }
+        assert!(blob.len() < 2 << 20, "arm64 要求设备树不超过 2MB");
+    }
+}

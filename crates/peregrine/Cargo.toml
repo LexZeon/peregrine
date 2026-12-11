@@ -1,0 +1,19 @@
+[package]
+name = "peregrine"
+description = "Peregrine 安卓模拟器：开发者 / agent 用的命令行"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "peregrine"
+path = "src/main.rs"
+
+[dependencies]
+peregrine-hv.workspace = true
+peregrine-vmm.workspace = true
+peregrine-keymap.workspace = true
+anyhow.workspace = true
+log.workspace = true

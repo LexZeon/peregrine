@@ -1,0 +1,413 @@
+//! virtio-blk：块设备。
+//!
+//! 请求在专门的工作线程里处理，vCPU 线程只负责唤醒它。数据由磁盘后端直接读进
+//! （或写出）客户机内存，不经过中转缓冲区。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::queue::{Chain, Queue};
+use super::{device_type, read_config_bytes, Activation, VirtioDevice, VirtioIrq};
+use crate::disk::{Disk, IoBuf};
+use crate::mem::GuestMemory;
+
+const F_SEG_MAX: u64 = 1 << 2;
+const F_RO: u64 = 1 << 5;
+const F_BLK_SIZE: u64 = 1 << 6;
+const F_FLUSH: u64 = 1 << 9;
+
+const T_IN: u32 = 0;
+const T_OUT: u32 = 1;
+const T_FLUSH: u32 = 4;
+const T_GET_ID: u32 = 8;
+
+const S_OK: u8 = 0;
+const S_IOERR: u8 = 1;
+const S_UNSUPP: u8 = 2;
+
+const SECTOR: u64 = 512;
+const QUEUE_SIZE: u16 = 256;
+
+/// 处理完一批请求后先原地等这么久再去睡。连续 IO 时下一批请求通常紧跟着就到，
+/// 这样既省掉客户机的一次通知陷出，也省掉本线程的一次睡眠和唤醒。
+const POLL_WINDOW: Duration = Duration::from_micros(40);
+
+struct Worker {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+pub struct Blk {
+    disk: Arc<dyn Disk>,
+    config: [u8; 60],
+    id: [u8; 20],
+    worker: Option<Worker>,
+}
+
+impl Blk {
+    /// `id` 是客户机里能看到的序列号（/sys/block/vdX/serial），最多 20 字节。
+    pub fn new(disk: Arc<dyn Disk>, id: &str) -> Blk {
+        let mut config = [0u8; 60];
+        config[0..8].copy_from_slice(&(disk.size() / SECTOR).to_le_bytes());
+        // seg_max：一个请求最多带多少段数据（队列长度减去头和状态）。
+        config[12..16].copy_from_slice(&(QUEUE_SIZE as u32 - 2).to_le_bytes());
+        // blk_size：逻辑块大小。
+        config[20..24].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+        // 写回缓存开着（所以客户机会发 FLUSH）。
+        config[32] = 1;
+        let mut id_bytes = [0u8; 20];
+        let n = id.len().min(20);
+        id_bytes[..n].copy_from_slice(&id.as_bytes()[..n]);
+        Blk { disk, config, id: id_bytes, worker: None }
+    }
+}
+
+impl VirtioDevice for Blk {
+    fn device_type(&self) -> u32 {
+        device_type::BLOCK
+    }
+
+    fn features(&self) -> u64 {
+        F_SEG_MAX | F_BLK_SIZE | F_FLUSH | if self.disk.read_only() { F_RO } else { 0 }
+    }
+
+    fn queue_sizes(&self) -> &[u16] {
+        &[QUEUE_SIZE]
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        read_config_bytes(&self.config, offset, data);
+    }
+
+    fn activate(&mut self, mut a: Activation) {
+        self.reset();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (disk, id, queue) = (self.disk.clone(), self.id, a.queues.remove(0));
+        let flag = stop.clone();
+        let spawned = thread::Builder::new()
+            .name("virtio-blk".into())
+            .spawn(move || run(&*disk, &a.mem, queue, &a.irq, &flag, &id));
+        match spawned {
+            Ok(handle) => self.worker = Some(Worker { stop, handle }),
+            Err(e) => log::error!("virtio-blk: 启动工作线程失败: {e}"),
+        }
+    }
+
+    #[inline]
+    fn notify(&mut self, _queue: u16) {
+        if let Some(w) = &self.worker {
+            w.handle.thread().unpark();
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(w) = self.worker.take() {
+            w.stop.store(true, Ordering::SeqCst);
+            w.handle.thread().unpark();
+            let _ = w.handle.join();
+        }
+    }
+}
+
+impl Drop for Blk {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+fn run(disk: &dyn Disk, mem: &GuestMemory, mut queue: Queue, irq: &VirtioIrq, stop: &AtomicBool, id: &[u8; 20]) {
+    let mut chain = Chain::default();
+    let mut scratch = Scratch::default();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = queue.disable_notify(mem);
+        let mut busy = false;
+        loop {
+            match queue.pop(mem, &mut chain) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    // 驱动给了非法的描述符链，这个设备没法继续可靠工作了。
+                    log::error!("virtio-blk: {e}，设备停止服务");
+                    return;
+                }
+            }
+            let written = handle(disk, mem, &chain, &mut scratch, id);
+            if queue.push_used(mem, chain.head, written).is_err() {
+                log::error!("virtio-blk: used ring 地址非法，设备停止服务");
+                return;
+            }
+            // 每完成一个请求就让客户机决定要不要中断（EVENT_IDX 下它自己会合并）。
+            if queue.needs_interrupt(mem).unwrap_or(true) {
+                irq.signal_used();
+            }
+            busy = true;
+        }
+        if busy {
+            let deadline = Instant::now() + POLL_WINDOW;
+            let mut more = false;
+            while !more && Instant::now() < deadline {
+                std::hint::spin_loop();
+                more = queue.has_pending(mem).unwrap_or(false);
+            }
+            if more {
+                continue;
+            }
+        }
+        if queue.enable_notify(mem).unwrap_or(false) {
+            continue;
+        }
+        thread::park();
+    }
+}
+
+#[derive(Default)]
+struct Scratch {
+    /// 驱动给设备的数据段（写请求的内容）。
+    out: Vec<(u64, usize)>,
+    /// 设备可写的数据段（读请求的落点），不含最后的状态字节。
+    inn: Vec<(u64, usize)>,
+    iov: Vec<IoBuf>,
+}
+
+/// 处理一个请求，返回写进可写缓冲区的字节数（含状态字节）。
+fn handle(disk: &dyn Disk, mem: &GuestMemory, chain: &Chain, s: &mut Scratch, id: &[u8; 20]) -> u32 {
+    s.out.clear();
+    s.inn.clear();
+    let mut header = [0u8; 16];
+    let mut need = header.len();
+    for b in chain.readable() {
+        let (mut addr, mut len) = (b.addr, b.len as usize);
+        if need > 0 {
+            let n = need.min(len);
+            let at = header.len() - need;
+            if mem.read(addr, &mut header[at..at + n]).is_err() {
+                return 0;
+            }
+            need -= n;
+            addr += n as u64;
+            len -= n;
+        }
+        if len > 0 {
+            s.out.push((addr, len));
+        }
+    }
+    for b in chain.writable() {
+        if b.len > 0 {
+            s.inn.push((b.addr, b.len as usize));
+        }
+    }
+    // 状态字节是最后一个可写字节；没有它就没法回报结果。
+    let Some(last) = s.inn.last_mut() else { return 0 };
+    let status_addr = last.0 + last.1 as u64 - 1;
+    last.1 -= 1;
+    if last.1 == 0 {
+        s.inn.pop();
+    }
+
+    let (status, data_written) = if need > 0 {
+        (S_IOERR, 0)
+    } else {
+        let kind = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        match kind {
+            T_IN => match transfer(disk, mem, sector, &s.inn, &mut s.iov, false) {
+                Ok(n) => (S_OK, n),
+                Err(()) => (S_IOERR, 0),
+            },
+            T_OUT if disk.read_only() => (S_IOERR, 0),
+            T_OUT => match transfer(disk, mem, sector, &s.out, &mut s.iov, true) {
+                Ok(_) => (S_OK, 0),
+                Err(()) => (S_IOERR, 0),
+            },
+            T_FLUSH => match disk.flush() {
+                Ok(()) => (S_OK, 0),
+                Err(e) => {
+                    log::warn!("virtio-blk: flush 失败: {e}");
+                    (S_IOERR, 0)
+                }
+            },
+            T_GET_ID => match s.inn.first() {
+                Some(&(addr, len)) => {
+                    let n = len.min(id.len());
+                    match mem.write(addr, &id[..n]) {
+                        Ok(()) => (S_OK, n),
+                        Err(_) => (S_IOERR, 0),
+                    }
+                }
+                None => (S_IOERR, 0),
+            },
+            _ => (S_UNSUPP, 0),
+        }
+    };
+    if mem.write_obj(status_addr, status).is_err() {
+        return 0;
+    }
+    data_written as u32 + 1
+}
+
+fn transfer(
+    disk: &dyn Disk,
+    mem: &GuestMemory,
+    sector: u64,
+    segs: &[(u64, usize)],
+    iov: &mut Vec<IoBuf>,
+    write: bool,
+) -> Result<usize, ()> {
+    iov.clear();
+    let mut total = 0usize;
+    for &(addr, len) in segs {
+        let ptr = mem.ptr(addr, len).map_err(|_| ())?;
+        iov.push(IoBuf { ptr, len });
+        total += len;
+    }
+    let offset = sector.checked_mul(SECTOR).ok_or(())?;
+    let end = offset.checked_add(total as u64).ok_or(())?;
+    if total as u64 % SECTOR != 0 || end > disk.size() {
+        return Err(());
+    }
+    // 缓冲区刚刚逐段校验过，都落在客户机内存里。
+    let result = unsafe {
+        if write {
+            disk.write_at(offset, iov)
+        } else {
+            disk.read_at(offset, iov)
+        }
+    };
+    result.map(|()| total).map_err(|e| {
+        log::warn!("virtio-blk: {} 扇区 {sector} 失败: {e}", if write { "写" } else { "读" });
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::FileDisk;
+    use crate::irq::testing::RecordingSink;
+    use crate::virtio::mmio::{testing as t, VirtioMmio};
+    use crate::virtio::queue::testing::Driver;
+    use crate::virtio::queue::Buf;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_image(tag: &str, len: usize) -> TempFile {
+        let path = std::env::temp_dir().join(format!("peregrine-blk-{tag}-{}.img", std::process::id()));
+        let data: Vec<u8> = (0..len).map(|i| (i / 512 + i % 251) as u8).collect();
+        std::fs::File::create(&path).unwrap().write_all(&data).unwrap();
+        TempFile(path)
+    }
+
+    fn wait_used(drv: &mut Driver) -> (u16, u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(u) = drv.take_used() {
+                return u;
+            }
+            assert!(Instant::now() < deadline, "请求超时没有完成");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn header(mem: &GuestMemory, addr: u64, kind: u32, sector: u64) -> Buf {
+        mem.write_obj(addr, kind).unwrap();
+        mem.write_obj(addr + 4, 0u32).unwrap();
+        mem.write_obj(addr + 8, sector).unwrap();
+        Buf { addr, len: 16, writable: false }
+    }
+
+    #[test]
+    fn reads_writes_and_reports_errors() {
+        let image = temp_image("rw", 64 * 512);
+        let mem = GuestMemory::new(0x4000_0000, 1 << 20).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let disk = Arc::new(FileDisk::open(&image.0, false).unwrap());
+        let dev = VirtioMmio::new(Box::new(Blk::new(disk, "PEREGRINE-TEST")), mem.clone(), sink.line(50));
+        let mut drv = Driver::new(&mem, 0x4000_0000, 16);
+        t::init(&dev, &[&drv], 0);
+        assert_eq!(t::config(&dev, 0, 8), 64, "容量以 512 字节扇区计");
+
+        let (hdr, data, status) = (0x4001_0000u64, 0x4002_0000u64, 0x4003_0000u64);
+        let status_buf = Buf { addr: status, len: 1, writable: true };
+
+        // 读：扇区 2 起的 1024 字节，分成两段缓冲区。
+        mem.write_obj(status, 0xffu8).unwrap();
+        let h = drv.submit(&[
+            header(&mem, hdr, T_IN, 2),
+            Buf { addr: data, len: 512, writable: true },
+            Buf { addr: data + 0x1000, len: 512, writable: true },
+            status_buf,
+        ]);
+        t::notify(&dev, 0);
+        assert_eq!(wait_used(&mut drv), (h, 1025));
+        assert_eq!(mem.read_obj::<u8>(status).unwrap(), S_OK);
+        let mut got = vec![0u8; 512];
+        mem.read(data + 0x1000, &mut got).unwrap();
+        let want: Vec<u8> = (3 * 512..4 * 512).map(|i| (i / 512 + i % 251) as u8).collect();
+        assert_eq!(got, want);
+        assert!(sink.level(50), "完成后应拉高中断线");
+
+        // 写：把扇区 5 写成 0xA5，再直接读文件核对。
+        mem.fill(data, 512, 0xa5).unwrap();
+        let h = drv.submit(&[header(&mem, hdr, T_OUT, 5), Buf { addr: data, len: 512, writable: false }, status_buf]);
+        t::notify(&dev, 0);
+        assert_eq!(wait_used(&mut drv), (h, 1));
+        assert_eq!(mem.read_obj::<u8>(status).unwrap(), S_OK);
+        let mut file = std::fs::File::open(&image.0).unwrap();
+        file.seek(SeekFrom::Start(5 * 512)).unwrap();
+        let mut on_disk = [0u8; 512];
+        file.read_exact(&mut on_disk).unwrap();
+        assert_eq!(on_disk, [0xa5; 512]);
+
+        // 序列号。
+        let h = drv.submit(&[header(&mem, hdr, T_GET_ID, 0), Buf { addr: data, len: 20, writable: true }, status_buf]);
+        t::notify(&dev, 0);
+        assert_eq!(wait_used(&mut drv), (h, 21));
+        let mut serial = [0u8; 14];
+        mem.read(data, &mut serial).unwrap();
+        assert_eq!(&serial, b"PEREGRINE-TEST");
+
+        // 越界读必须报错而不是读到文件外面。
+        let h = drv.submit(&[header(&mem, hdr, T_IN, 64), Buf { addr: data, len: 512, writable: true }, status_buf]);
+        t::notify(&dev, 0);
+        assert_eq!(wait_used(&mut drv), (h, 1));
+        assert_eq!(mem.read_obj::<u8>(status).unwrap(), S_IOERR);
+
+        // 不认识的请求类型。
+        let h = drv.submit(&[header(&mem, hdr, 0x7777, 0), status_buf]);
+        t::notify(&dev, 0);
+        assert_eq!(wait_used(&mut drv), (h, 1));
+        assert_eq!(mem.read_obj::<u8>(status).unwrap(), S_UNSUPP);
+    }
+
+    #[test]
+    fn read_only_disk_rejects_writes() {
+        let image = temp_image("ro", 8 * 512);
+        let mem = GuestMemory::new(0x4000_0000, 1 << 20).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let disk = Arc::new(FileDisk::open(&image.0, true).unwrap());
+        let dev = VirtioMmio::new(Box::new(Blk::new(disk, "ro")), mem.clone(), sink.line(51));
+        let mut drv = Driver::new(&mem, 0x4000_0000, 16);
+        let accepted = t::init(&dev, &[&drv], F_RO);
+        assert_ne!(accepted & F_RO, 0, "只读盘必须向驱动声明 RO");
+
+        mem.fill(0x4002_0000, 512, 0x11).unwrap();
+        let h = drv.submit(&[
+            header(&mem, 0x4001_0000, T_OUT, 0),
+            Buf { addr: 0x4002_0000, len: 512, writable: false },
+            Buf { addr: 0x4003_0000, len: 1, writable: true },
+        ]);
+        t::notify(&dev, 0);
+        assert_eq!(wait_used(&mut drv), (h, 1));
+        assert_eq!(mem.read_obj::<u8>(0x4003_0000).unwrap(), S_IOERR);
+    }
+}

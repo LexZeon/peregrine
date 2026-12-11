@@ -1,0 +1,22 @@
+[package]
+name = "peregrine-vmm"
+description = "Peregrine 的机器模型：客户机内存、virtio 设备、内核加载与 vCPU 调度"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+peregrine-hv.workspace = true
+thiserror.workspace = true
+log.workspace = true
+vm-fdt = "0.3"
+flate2 = "1"
+getrandom = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Foundation"] }
