@@ -312,6 +312,7 @@ fn run(args: Args) -> Result<()> {
         touch,
         keyboard,
         profile,
+        boost: _android.as_ref().map(|vm| vm.boost.clone()),
         gpu_direct: !args.copy_frames && _android.as_ref().is_some_and(|vm| vm.gpu == "gfxstream"),
         // 关窗口不是拔电源：先让安卓把数据落盘。
         on_close: Box::new(move || peregrine_runtime::shutdown(&closer, adb)),

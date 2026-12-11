@@ -89,6 +89,9 @@ rem busy and the machine is on AC power). Left alone, the VM should go idle and 
 ping -n 21 127.0.0.1 >nul
 echo == boost after 20 s idle
 %EXE% --instance "%INST%" info
+ping -n 21 127.0.0.1 >nul
+echo == boost after 40 s idle
+%EXE% --instance "%INST%" info
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
 rem Same bench on a second fresh instance with the boost off: what the boost buys.
@@ -98,6 +101,11 @@ if exist "%INSTO%" rmdir /s /q "%INSTO%"
 start "" /b cmd /c "set PEREGRINE_HOST_BOOST=off&& %EXE% --instance "%INSTO%" boot --quiet --no-serial-logcat --timeout 900 > "%TEMP%\peregrine-boot-off.log" 2>&1"
 %EXE% --instance "%INSTO%" wait-boot --timeout 300
 %EXE% --instance "%INSTO%" bench
+rem The boost runs one spinner; two spinners were the smallest count tried before. Does one do as well?
+for %%n in (1 2) do (
+  echo == bench boost off host-spin %%n
+  %EXE% --instance "%INSTO%" bench --host-spin %%n
+)
 %EXE% --instance "%INSTO%" stop
 echo == boot log
 ping -n 2 127.0.0.1 >nul

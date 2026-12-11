@@ -15,8 +15,10 @@
 //! 量不出差别。
 //!
 //! 所以：虚拟机忙、而且插着电的时候，开一个最低优先级的空转线程；闲下来一会儿就停掉。判断忙不忙时，
-//! 不把空转线程自己用掉的 CPU 算进去。
+//! 不把空转线程自己用掉的 CPU 算进去。用户一有输入（[`HostBoost::poke`]）就立刻开，不等负载统计：
+//! 静置之后的第一下点击，正是最需要快的时候。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -66,6 +68,8 @@ const BUSY_CORES: f64 = 0.25;
 const HOLD: Duration = Duration::from_secs(3);
 /// 多久查一次是不是插着电。
 const POWER_CHECK: Duration = Duration::from_secs(2);
+/// `info` 里给多少个最近的负载样本（10 秒）。
+const HISTORY: usize = 40;
 
 /// 当前状态，给 `info` 看。
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +83,8 @@ pub struct BoostStatus {
     pub load: f64,
     /// 一共开了多久。
     pub active_time: Duration,
+    /// 开、停一共切换了多少次。
+    pub switches: u64,
 }
 
 struct Shared {
@@ -91,6 +97,12 @@ struct Shared {
     /// 千分之一个核。
     load: AtomicU32,
     active_ns: AtomicU64,
+    switches: AtomicU64,
+    /// 最近的负载样本（千分之一个核），最新的在后面。
+    history: Mutex<VecDeque<u32>>,
+    /// 上次有输入的时刻：`epoch` 之后多少纳秒，0 表示还没有过。
+    epoch: Instant,
+    poked: AtomicU64,
     /// 空转线程停着时在这里等。
     gate: Mutex<()>,
     wake: Condvar,
@@ -112,6 +124,10 @@ impl HostBoost {
             spinner_cpu: AtomicU64::new(0),
             load: AtomicU32::new(0),
             active_ns: AtomicU64::new(0),
+            switches: AtomicU64::new(0),
+            history: Mutex::new(VecDeque::with_capacity(HISTORY)),
+            epoch: Instant::now(),
+            poked: AtomicU64::new(0),
             gate: Mutex::new(()),
             wake: Condvar::new(),
         });
@@ -147,8 +163,31 @@ impl HostBoost {
             active: s.active.load(Ordering::Relaxed),
             load: s.load.load(Ordering::Relaxed) as f64 / 1000.0,
             active_time: Duration::from_nanos(s.active_ns.load(Ordering::Relaxed)),
+            switches: s.switches.load(Ordering::Relaxed),
         }
     }
+
+    /// 最近 10 秒的负载（几个核，不算空转线程），每 250 毫秒一个，最新的在后面。
+    pub fn history(&self) -> Vec<f64> {
+        self.shared.history.lock().unwrap().iter().map(|&m| m as f64 / 1000.0).collect()
+    }
+
+    /// 用户有输入了（点击、按键、控制通道注入）：马上要快，现在就开，不等下一次量负载。
+    pub fn poke(&self) {
+        let s = &self.shared;
+        s.poked.store((s.epoch.elapsed().as_nanos() as u64).max(1), Ordering::Release);
+        if s.allowed.load(Ordering::Relaxed) && !s.active.load(Ordering::Acquire) {
+            set_active(s, true);
+        }
+    }
+}
+
+fn set_active(s: &Shared, on: bool) {
+    let _gate = s.gate.lock().unwrap();
+    if s.active.swap(on, Ordering::AcqRel) != on {
+        s.switches.fetch_add(1, Ordering::Relaxed);
+    }
+    s.wake.notify_all();
 }
 
 impl Drop for HostBoost {
@@ -220,7 +259,15 @@ fn watch(s: &Shared) {
             s.active_ns.fetch_add(wall as u64, Ordering::Relaxed);
         }
         (last_at, last_cpu, last_spin) = (now, cpu, spin);
-        s.load.store((load * 1000.0).round() as u32, Ordering::Relaxed);
+        let milli = (load * 1000.0).round() as u32;
+        s.load.store(milli, Ordering::Relaxed);
+        {
+            let mut history = s.history.lock().unwrap();
+            if history.len() == HISTORY {
+                history.pop_front();
+            }
+            history.push_back(milli);
+        }
 
         if power_at.is_none_or(|at| now.duration_since(at) >= POWER_CHECK) {
             power_at = Some(now);
@@ -234,12 +281,17 @@ fn watch(s: &Shared) {
         if load >= BUSY_CORES {
             last_busy = Some(now);
         }
-        let want = allowed && last_busy.is_some_and(|at| now.duration_since(at) < HOLD);
+        let poked = s.poked.load(Ordering::Acquire);
+        if poked != 0 {
+            let at = s.epoch + Duration::from_nanos(poked);
+            if last_busy.is_none_or(|busy| at > busy) {
+                last_busy = Some(at);
+            }
+        }
+        let want = allowed && last_busy.is_some_and(|at| now.saturating_duration_since(at) < HOLD);
         if want != s.active.load(Ordering::Relaxed) {
             log::debug!("性能保持：{}（负载 {load:.2} 个核）", if want { "开" } else { "停" });
-            let _gate = s.gate.lock().unwrap();
-            s.active.store(want, Ordering::Release);
-            s.wake.notify_all();
+            set_active(s, want);
         }
     }
 }
@@ -323,6 +375,9 @@ fn on_ac_power() -> bool {
 mod tests {
     use super::*;
 
+    /// 负载是按整个进程量的：两个测试同时跑会把对方的线程（包括对方的空转线程）算成自己的负载。
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
     #[test]
     fn modes_parse_and_print() {
         for mode in [BoostMode::Auto, BoostMode::On, BoostMode::Off] {
@@ -341,6 +396,7 @@ mod tests {
 
     #[test]
     fn turns_on_under_load_and_off_when_idle() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let boost = HostBoost::start(BoostMode::On);
         // 让本进程忙起来：两个核算满。
         let stop = Arc::new(AtomicBool::new(false));
@@ -374,5 +430,26 @@ mod tests {
         assert!(!idle.active, "闲下来要停：{idle:?}");
         assert!(idle.load < BUSY_CORES, "空转线程不该算进负载：{idle:?}");
         assert!(idle.active_time > Duration::ZERO);
+        assert!(idle.switches >= 2);
+        assert!(!boost.history().is_empty());
+    }
+
+    #[test]
+    fn input_turns_it_on_at_once() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let boost = HostBoost::start(BoostMode::On);
+        // 等 watch 第一次看过电源（之前不知道允不允许）。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !boost.status().allowed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        boost.poke();
+        assert!(boost.status().active, "有输入要马上开");
+        // 之后没有输入、也不忙：HOLD 之后停。
+        let deadline = Instant::now() + HOLD + Duration::from_secs(3);
+        while boost.status().active && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!boost.status().active);
     }
 }

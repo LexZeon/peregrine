@@ -118,7 +118,9 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 性能保持：`boot` 和 `peregrine-player` 默认 `--host-boost auto`。Windows 上安卓在忙、电脑插着电时，主机上开一个
 最低优先级的空转线程，不让电源管理把芯片降到省电状态；闲下来 3 秒后停掉。macOS 上实测没有区别，auto 不开。
 `on` 是忙了就开（不管电源和系统），`off` 是不开。现在的状态看 `info` 的 `host_boost`：
-`active` 是不是开着，`load` 是安卓最近用了几个核（不算空转线程），`active_secs` 是一共开了多久。
+`active` 是不是开着，`load` 是安卓最近用了几个核（不算空转线程），`history` 是最近 10 秒的负载（每 250 毫秒一个），
+`active_secs` 是一共开了多久，`switches` 是开停切换了几次。点击、按键（播放器里或控制通道的 `tap` / `swipe` /
+`touch` / `key`）会让它立刻打开。
 
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到

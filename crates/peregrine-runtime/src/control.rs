@@ -340,6 +340,13 @@ mod server {
 
     fn handle(request: Request, t: &Targets) -> Result<(Value, Vec<u8>), String> {
         let done = || Ok((json!({}), Vec::new()));
+        let input = matches!(
+            request,
+            Request::Tap { .. } | Request::Swipe { .. } | Request::Touch { .. } | Request::Key { .. }
+        );
+        if input {
+            t.boost.poke();
+        }
         match request {
             Request::Info => {
                 let machine = t.machine.upgrade();
@@ -362,6 +369,8 @@ mod server {
                     "active": b.active,
                     "load": (b.load * 100.0).round() / 100.0,
                     "active_secs": (b.active_time.as_secs_f64() * 10.0).round() / 10.0,
+                    "switches": b.switches,
+                    "history": t.boost.history().iter().map(|l| (l * 100.0).round() / 100.0).collect::<Vec<_>>(),
                 });
                 Ok((
                     json!({

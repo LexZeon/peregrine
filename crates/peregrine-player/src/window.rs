@@ -40,6 +40,8 @@ pub struct Session {
     pub touch: Arc<Mutex<TouchScreen>>,
     pub keyboard: Arc<Keyboard>,
     pub profile: Profile,
+    /// 性能保持：有输入时告诉它，让它马上开（见 `peregrine_hv::HostBoost::poke`）。
+    pub boost: Option<Arc<peregrine_hv::HostBoost>>,
     /// 安卓用的是显卡渲染（gfxstream）：试着让渲染器直接画到窗口上，画面不经过 CPU。
     pub gpu_direct: bool,
     /// 关窗口时调用，用来停掉虚拟机。
@@ -178,6 +180,12 @@ impl App {
 
     /// 把一个输入事件交给键位引擎，并执行它的输出。
     fn feed(&mut self, event: InputEvent) {
+        // 光标没按键时的移动不算输入（只是在窗口上晃过）。
+        if !matches!(event, InputEvent::PointerMove { .. }) {
+            if let Some(boost) = &self.session.boost {
+                boost.poke();
+            }
+        }
         self.engine.handle(event, &mut self.outputs);
         self.apply_outputs();
     }
