@@ -297,13 +297,15 @@ unsafe impl Sync for Partition {}
 /// 这里明确退出这种节流（官方叫 HighQoS）。失败了不要紧，只是没有这层保证。
 /// 见 [`crate::prefer_performance_for_vcpu_thread`]。
 ///
-/// vCPU 线程的优先级比设备线程再高一档：客户机内核的自旋锁是排队交接的，排在队里的任何一个
-/// vCPU 被主机抢占，后面所有 vCPU 都得等它重新被调度。之前 vCPU 和设备线程同一档、挤在同样的
-/// 10 个性能核上，开机时几十个环回设备同时建立、抢同一把锁，整机能卡住 7–10 秒；采样看到忙的
-/// 时候三分之一的 vCPU 时间是「在 hypervisor 里、踢不出来」——主机线程根本没在跑。
+/// 性能核只留给 vCPU（设备线程不限定核，见 [`crate::prefer_performance_for_io_thread`]）：客户机
+/// 内核的自旋锁是排队交接的，排在队里的任何一个 vCPU 被主机抢占，后面所有 vCPU 都得等它重新被
+/// 调度。之前设备线程和 vCPU 挤在同样的 10 个性能核上，开机时几十个环回设备同时建立、抢同一把锁，
+/// 整机能卡住 7–10 秒；采样看到忙的时候三分之一的 vCPU 时间是「在 hypervisor 里、踢不出来」——
+/// 主机线程根本没在跑。优先级和设备线程同一档：同一档的线程被叫醒时系统先找空闲的核，不会去抢
+/// 正在跑的 vCPU；再高一档的话，客户机满负荷时 8 个 vCPU 线程可能把主机上别的程序压得太狠。
 pub(crate) fn prefer_performance_for_thread(vcpus: u32) {
-    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
-    boost_current_thread(performance_cpu_sets().len() >= vcpus as usize, THREAD_PRIORITY_HIGHEST);
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    boost_current_thread(performance_cpu_sets().len() >= vcpus as usize, THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
 /// 见 [`crate::prefer_performance_for_io_thread`]。
