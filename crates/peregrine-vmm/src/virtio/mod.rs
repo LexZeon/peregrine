@@ -8,6 +8,7 @@ pub mod input;
 pub mod mmio;
 pub mod queue;
 pub mod rng;
+pub mod vsock;
 mod worker;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,6 +26,7 @@ pub mod device_type {
     pub const RNG: u32 = 4;
     pub const GPU: u32 = 16;
     pub const INPUT: u32 = 18;
+    pub const VSOCK: u32 = 19;
 }
 
 /// 与设备无关的特性位。
