@@ -24,7 +24,12 @@ impl HostFile {
     pub(crate) fn new(file: File, writable: bool) -> HostFile {
         #[cfg(windows)]
         {
-            let lanes = (1..os::lane_count()).map_while(|_| os::reopen(&file, writable)).collect();
+            let lanes: Box<[File]> = (1..os::lane_count()).map_while(|_| os::reopen(&file, writable)).collect();
+            if writable {
+                for handle in std::iter::once(&file).chain(lanes.iter()) {
+                    os::freeze_times(handle);
+                }
+            }
             HostFile { file, lanes }
         }
         #[cfg(not(windows))]
@@ -257,6 +262,36 @@ mod os {
     }
 
     const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileTime(
+            file: *mut c_void,
+            creation: *const FileTime,
+            last_access: *const FileTime,
+            last_write: *const FileTime,
+        ) -> i32;
+    }
+
+    /// 让经这个句柄的读写不再更新文件的访问 / 修改时间（时间传全 1 是 Windows 约定的「冻结」）。
+    ///
+    /// 否则每次写入都把修改时间记脏，接下来的每次刷盘都要连带把文件的元数据（MFT 记录和 NTFS 日志）
+    /// 写下去：真机实测覆盖写 4 KiB 再刷盘 169 微秒，只刷数据 45 微秒。镜像文件的时间戳没人看。
+    /// 冻结只对这一个句柄有效，所以每条车道都要做。失败不要紧，只是少一层优化。
+    pub fn freeze_times(file: &File) {
+        let frozen = FileTime { low: u32::MAX, high: u32::MAX };
+        // SAFETY：句柄在 `file` 存活期间有效；结构体是本地变量。
+        let ok = unsafe { SetFileTime(file.as_raw_handle().cast(), std::ptr::null(), &frozen, &frozen) };
+        if ok == 0 {
+            log::debug!("冻结文件时间戳失败：{}", io::Error::last_os_error());
+        }
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
