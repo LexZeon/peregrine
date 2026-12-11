@@ -751,10 +751,20 @@ mod tests {
         tcp.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"hello from guest");
 
-        // 客户机问额度，主机如实回答已经转出去的字节数。
-        guest.reply(&request, OP_CREDIT_REQUEST, 0, &[], 20000);
-        let (update, _) = guest.recv();
-        assert_eq!((update.op, update.fwd_cnt, update.buf_alloc), (OP_CREDIT_UPDATE, 16, BUF_ALLOC));
+        // 客户机问额度，主机如实回答已经转出去的字节数。转发线程是先把数据写进 TCP、再记账的，
+        // 上面读到数据时那笔账可能还差一步没记上（Windows 真机上撞到过），所以给它一点时间。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            guest.reply(&request, OP_CREDIT_REQUEST, 0, &[], 20000);
+            let (update, _) = guest.recv();
+            assert_eq!((update.op, update.buf_alloc), (OP_CREDIT_UPDATE, BUF_ALLOC));
+            if update.fwd_cnt == 16 {
+                break;
+            }
+            assert_eq!(update.fwd_cnt, 0, "转出去的字节数只能是 0（还没记账）或 16");
+            assert!(std::time::Instant::now() < deadline, "转发了 16 字节，账却一直没记上");
+            thread::sleep(Duration::from_millis(5));
+        }
 
         // 主机关闭写方向 → 客户机收到 SHUTDOWN；客户机回 RST → TCP 这边读到结束。
         tcp.shutdown(Shutdown::Write).unwrap();
