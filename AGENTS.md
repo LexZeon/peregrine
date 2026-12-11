@@ -98,6 +98,15 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
 `crates/peregrine-runtime/src/control.rs` 开头，地址和口令在 `<实例目录>/run.json`。
 
+### 图形界面
+
+```bash
+peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x720] [--density 240] [--profile 键位方案.json]
+```
+
+不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`
+（`PEREGRINE_HOME` 可以改这个根目录）。播放器里的安卓同样开着控制通道，上面那些命令对它也能用。
+
 ## 在仓库里开发
 
 ```bash

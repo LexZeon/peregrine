@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -35,8 +35,9 @@ pub struct Session {
     /// 窗口出现时是否抢键盘焦点。自动化测试时不抢，免得打断正在用电脑的人。
     pub take_focus: bool,
     pub display: Display,
-    pub touch: TouchScreen,
-    pub keyboard: Keyboard,
+    /// 触摸屏和键盘是共享的：除了这个窗口，控制通道（agent、脚本）也会往里注入。
+    pub touch: Arc<Mutex<TouchScreen>>,
+    pub keyboard: Arc<Keyboard>,
     pub profile: Profile,
     /// 关窗口时调用，用来停掉虚拟机。
     pub on_close: Box<dyn FnMut()>,
@@ -171,7 +172,7 @@ impl App {
             }
         }
         if !self.points.is_empty() {
-            self.session.touch.submit(&self.points);
+            self.session.touch.lock().unwrap().submit(&self.points);
         }
         if let Some(on) = capture {
             self.set_capture(on);
@@ -199,7 +200,7 @@ impl App {
     fn release_everything(&mut self) {
         self.engine.reset(&mut self.outputs);
         self.apply_outputs();
-        self.session.touch.release_all();
+        self.session.touch.lock().unwrap().release_all();
         self.set_capture(false);
     }
 }

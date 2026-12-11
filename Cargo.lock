@@ -1223,6 +1223,7 @@ dependencies = [
  "log",
  "peregrine-hv",
  "peregrine-keymap",
+ "peregrine-runtime",
  "peregrine-vmm",
  "png",
  "softbuffer",

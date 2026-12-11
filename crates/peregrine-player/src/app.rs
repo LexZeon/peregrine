@@ -2,7 +2,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -22,19 +22,15 @@ use crate::window::{self, Session, UserEvent};
 #[derive(Parser)]
 #[command(name = "peregrine-player", version, about = "Peregrine 安卓模拟器播放器")]
 struct Args {
-    /// 内核镜像
+    /// 安卓系统镜像目录（默认 ~/.peregrine/images/default）
     #[arg(long)]
-    kernel: PathBuf,
+    image: Option<PathBuf>,
 
-    /// 初始内存盘
+    /// 这台安卓的数据目录（默认 ~/.peregrine/instances/default）
     #[arg(long)]
-    initrd: Option<PathBuf>,
+    instance: Option<PathBuf>,
 
-    /// 内核命令行
-    #[arg(long, default_value = "console=ttyAMA0")]
-    cmdline: String,
-
-    /// vCPU 个数（默认：主机逻辑核数，最多 8）
+    /// vCPU 个数（默认：主机逻辑核数的一半，2 到 8 之间）
     #[arg(long)]
     cpus: Option<u32>,
 
@@ -42,13 +38,13 @@ struct Args {
     #[arg(long, default_value_t = 4096)]
     mem: u64,
 
-    /// 磁盘镜像（raw），可重复；路径后加 ",ro" 表示只读
-    #[arg(long)]
-    disk: Vec<String>,
-
     /// 屏幕分辨率，例如 1080x2400
     #[arg(long, default_value = "1280x720")]
     size: String,
+
+    /// 屏幕密度（dpi）
+    #[arg(long, default_value_t = 240)]
+    density: u32,
 
     /// 屏幕刷新率
     #[arg(long, default_value_t = 60)]
@@ -66,9 +62,36 @@ struct Args {
     #[arg(long)]
     screenshot: Option<PathBuf>,
 
+    /// 【调试】不启动安卓，直接启动这个 Linux 内核
+    #[arg(long, conflicts_with_all = ["image", "instance"])]
+    kernel: Option<PathBuf>,
+
+    /// 【调试】配合 --kernel：初始内存盘
+    #[arg(long, requires = "kernel")]
+    initrd: Option<PathBuf>,
+
+    /// 【调试】配合 --kernel：内核命令行
+    #[arg(long, default_value = "console=ttyAMA0", requires = "kernel")]
+    cmdline: String,
+
+    /// 【调试】配合 --kernel：磁盘镜像（raw），可重复；路径后加 ",ro" 表示只读
+    #[arg(long, requires = "kernel")]
+    disk: Vec<String>,
+
     /// 输出更多日志
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
+}
+
+/// 放镜像和数据的地方：环境变量 `PEREGRINE_HOME`，没设就是主目录下的 `.peregrine`。
+fn home() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("PEREGRINE_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .context("找不到主目录，请用 --image 和 --instance 指明目录")?;
+    Ok(PathBuf::from(base).join(".peregrine"))
 }
 
 struct Logger;
@@ -124,6 +147,121 @@ pub fn main() {
     }
 }
 
+/// 一台已经在跑的虚拟机，和窗口要用到的那几样东西。
+struct Running {
+    machine: Arc<Machine>,
+    display: Display,
+    touch: Arc<Mutex<TouchScreen>>,
+    keyboard: Arc<Keyboard>,
+    title: String,
+    /// 只是为了让它活到窗口关闭（里面有控制通道和 run.json 的清理）。
+    _android: Option<peregrine_runtime::AndroidVm>,
+}
+
+fn default_cpus() -> u32 {
+    // 给主机留一半核：界面、显卡线程和用户自己的其它程序都要用。
+    (std::thread::available_parallelism().map_or(2, |n| n.get() as u32) / 2).clamp(2, 8)
+}
+
+fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
+    let image = match &args.image {
+        Some(dir) => dir.clone(),
+        None => home()?.join("images").join("default"),
+    };
+    let instance = match &args.instance {
+        Some(dir) => dir.clone(),
+        None => home()?.join("instances").join("default"),
+    };
+    if !image.join("boot.img").is_file() {
+        bail!(
+            "{} 里没有安卓系统镜像。\n请把 AOSP Cuttlefish 的镜像包（aosp_cf_arm64_only_phone-img-*.zip，来自 ci.android.com）\n解压到这个目录，或者用 --image 指向已经解压好的目录。",
+            image.display()
+        );
+    }
+    let mut config = peregrine_runtime::AndroidConfig::new(&image, &instance);
+    config.cpus = args.cpus.unwrap_or_else(default_cpus);
+    config.memory_mb = args.mem;
+    config.width = width;
+    config.height = height;
+    config.density = args.density;
+    config.refresh_hz = args.refresh;
+    // 普通用户用不上串口里的 logcat，省下的陷出留给游戏。
+    config.provision.serial_logcat = false;
+    if args.verbose > 0 {
+        config.serial_out = Box::new(std::io::stdout());
+    }
+    let vm = peregrine_runtime::start(config)?;
+    if let Some(adb) = vm.adb {
+        log::info!("adb 地址：{adb}");
+    }
+    Ok(Running {
+        machine: vm.machine.clone(),
+        display: vm.display.clone(),
+        touch: vm.touch.clone(),
+        keyboard: vm.keyboard.clone(),
+        title: "Peregrine".into(),
+        _android: Some(vm),
+    })
+}
+
+fn start_linux(args: &Args, kernel: &Path, width: u32, height: u32) -> Result<Running> {
+    let kernel = std::fs::read(kernel).with_context(|| format!("读取内核 {}", kernel.display()))?;
+    let initrd = match &args.initrd {
+        Some(path) => Some(std::fs::read(path).with_context(|| format!("读取 initrd {}", path.display()))?),
+        None => None,
+    };
+
+    let display = Display::new(width, height, args.refresh);
+    let (touch_device, touch) = TouchScreen::new(width, height);
+    let (keyboard_device, keyboard) = Keyboard::new();
+    let mut virtio: Vec<Box<dyn VirtioDevice>> = vec![
+        Box::new(Rng::new()),
+        Box::new(Gpu::new(display.clone())),
+        Box::new(touch_device),
+        Box::new(keyboard_device),
+    ];
+    for (i, spec) in args.disk.iter().enumerate() {
+        let (path, read_only) = match spec.strip_suffix(",ro") {
+            Some(path) => (path, true),
+            None => (spec.as_str(), false),
+        };
+        let disk = FileDisk::open(path, read_only).with_context(|| format!("打开磁盘 {path}"))?;
+        virtio.push(Box::new(Blk::new(Arc::new(disk), &format!("peregrine-disk{i}"))));
+    }
+
+    let machine = Arc::new(Machine::new(MachineConfig {
+        cpus: args.cpus.unwrap_or_else(default_cpus),
+        mem_size: args.mem << 20,
+        kernel,
+        initrd,
+        cmdline: args.cmdline.clone(),
+        serial_out: Box::new(std::io::stdout()),
+        virtio: virtio.into_iter().map(VirtioConfig::mmio).collect(),
+    })?);
+    machine.start()?;
+
+    // 终端输入转给客户机串口，方便调试。
+    let serial = machine.clone();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            serial.serial_input(&buf[..n]);
+        }
+    });
+    Ok(Running {
+        machine,
+        display,
+        touch: Arc::new(Mutex::new(touch)),
+        keyboard: Arc::new(keyboard),
+        title: "Peregrine（Linux 调试）".into(),
+        _android: None,
+    })
+}
+
 fn run(args: Args) -> Result<()> {
     let check = peregrine_hv::check_host();
     if !check.available {
@@ -149,58 +287,15 @@ fn run(args: Args) -> Result<()> {
         },
     };
 
-    let kernel = std::fs::read(&args.kernel).with_context(|| format!("读取内核 {}", args.kernel.display()))?;
-    let initrd = match &args.initrd {
-        Some(path) => Some(std::fs::read(path).with_context(|| format!("读取 initrd {}", path.display()))?),
-        None => None,
+    let running = match &args.kernel {
+        Some(kernel) => start_linux(&args, kernel, width, height)?,
+        None => start_android(&args, width, height)?,
     };
-
-    let display = Display::new(width, height, args.refresh);
-    let (touch_device, touch) = TouchScreen::new(width, height);
-    let (keyboard_device, keyboard) = Keyboard::new();
-    let mut virtio: Vec<Box<dyn VirtioDevice>> = vec![
-        Box::new(Rng::new()),
-        Box::new(Gpu::new(display.clone())),
-        Box::new(touch_device),
-        Box::new(keyboard_device),
-    ];
-    for (i, spec) in args.disk.iter().enumerate() {
-        let (path, read_only) = match spec.strip_suffix(",ro") {
-            Some(path) => (path, true),
-            None => (spec.as_str(), false),
-        };
-        let disk = FileDisk::open(path, read_only).with_context(|| format!("打开磁盘 {path}"))?;
-        virtio.push(Box::new(Blk::new(Arc::new(disk), &format!("peregrine-disk{i}"))));
-    }
-
-    let cpus = args.cpus.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32).min(8));
-    let machine = Arc::new(Machine::new(MachineConfig {
-        cpus,
-        mem_size: args.mem << 20,
-        kernel,
-        initrd,
-        cmdline: args.cmdline,
-        serial_out: Box::new(std::io::stdout()),
-        virtio: virtio.into_iter().map(VirtioConfig::mmio).collect(),
-    })?);
-    machine.start()?;
-
-    // 终端输入转给客户机串口，方便调试。
-    let serial = machine.clone();
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        let mut buf = [0u8; 256];
-        while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            serial.serial_input(&buf[..n]);
-        }
-    });
+    let Running { machine, display, touch, keyboard, title, _android } = running;
 
     let closer = machine.clone();
     let session = Session {
-        title: "Peregrine".into(),
+        title,
         take_focus: args.exit_after.is_none(),
         display: display.clone(),
         touch,

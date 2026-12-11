@@ -15,6 +15,7 @@ path = "src/main.rs"
 peregrine-hv.workspace = true
 peregrine-vmm.workspace = true
 peregrine-keymap = { path = "../peregrine-keymap" }
+peregrine-runtime = { path = "../peregrine-runtime" }
 anyhow.workspace = true
 log.workspace = true
 clap = { version = "4", features = ["derive"] }
