@@ -251,7 +251,11 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     params.cpus = config.cpus;
     params.memory_mb = config.memory_mb;
     params.display = cuttlefish::Display { width: config.width, height: config.height, density: config.density };
-    params.extra_cmdline = config.extra_cmdline.clone();
+    // 不要 swiotlb（DMA 回弹缓冲区）：我们的 virtio 设备都不声明 ACCESS_PLATFORM，驱动直接用客户机
+    // 物理地址，用不上它。内核默认在物理 4 GiB 下面分 64 MiB 并清零，Windows 上第一次碰这些页要
+    // hypervisor 逐页补映射，PC 采样看到开机最早期 vCPU0 在这里花了 90 毫秒（Mac 上 10 毫秒）。
+    // 放在用户附加参数前面，用户要的话还能自己再改。
+    params.extra_cmdline = format!("swiotlb=noforce {}", config.extra_cmdline);
     params.set_bootconfig("androidboot.vsock_lights_port", LIGHTS_VSOCK_PORT.to_string());
     params.set_bootconfig("androidboot.vsock_lights_cid", GUEST_CID.to_string());
     // Thread 网络服务要求一个大于 0 的节点号（官方用实例序号）。
