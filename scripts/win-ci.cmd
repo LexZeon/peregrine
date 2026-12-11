@@ -92,6 +92,13 @@ echo == boost after 20 s idle
 ping -n 21 127.0.0.1 >nul
 echo == boost after 40 s idle
 %EXE% --instance "%INST%" info
+rem Four guest busy loops for 5 s (20 vCPU-seconds): compare how much of that shows up in the process CPU time
+rem (host_cpu_ms, tick-sampled) and in the hypervisor's vCPU runtime counters (vcpu_runtime_ms).
+echo == guest busy before
+%EXE% --instance "%INST%" info
+%EXE% --instance "%INST%" shell "for i in 1 2 3 4; do timeout 5 sh -c 'while :; do :; done' & done; wait"
+echo == guest busy after
+%EXE% --instance "%INST%" info
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
 rem Same bench on a second fresh instance with the boost off: what the boost buys.

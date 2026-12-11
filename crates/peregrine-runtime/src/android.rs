@@ -415,6 +415,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     })
     .context("创建虚拟机")?;
     let machine = Arc::new(machine);
+    let weak = Arc::downgrade(&machine);
+    boost.set_guest_time(move || weak.upgrade()?.vcpu_runtime());
 
     let adb = match config.adb_listen {
         Some(listen) => Some(vsock.forward_tcp(listen, ADB_VSOCK_PORT).context("为 adb 监听本地端口")?),

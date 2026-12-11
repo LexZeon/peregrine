@@ -258,6 +258,16 @@ impl Vm {
         }
     }
 
+    /// 所有 vCPU 一共在物理核上跑了多久；这台系统读不到时返回 `None`。
+    pub fn vcpu_runtime(&self) -> Option<std::time::Duration> {
+        let created = self.created.lock().unwrap();
+        let mut total = std::time::Duration::ZERO;
+        for (index, _) in created.iter().enumerate().filter(|(_, &exists)| exists) {
+            total += self.partition.runtime(index as u32)?;
+        }
+        Some(total)
+    }
+
     pub fn kick_all(&self) {
         let created = self.created.lock().unwrap();
         for (index, _) in created.iter().enumerate().filter(|(_, &exists)| exists) {

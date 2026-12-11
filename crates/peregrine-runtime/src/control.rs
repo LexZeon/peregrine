@@ -363,6 +363,7 @@ mod server {
                     "flushes": p.flushes, "flush_ns": p.flush_nanos,
                 });
                 let b = t.boost.status();
+                let ms = |d: std::time::Duration| d.as_millis() as u64;
                 let boost = json!({
                     "mode": b.mode.as_str(),
                     "allowed": b.allowed,
@@ -371,6 +372,9 @@ mod server {
                     "active_secs": (b.active_time.as_secs_f64() * 10.0).round() / 10.0,
                     "switches": b.switches,
                     "history": t.boost.history().iter().map(|l| (l * 100.0).round() / 100.0).collect::<Vec<_>>(),
+                    // 两个累计量：进程用掉的 CPU（Windows 上按时钟中断抽样），hypervisor 记的 vCPU 运行时间。
+                    "host_cpu_ms": ms(peregrine_hv::process_cpu_time()),
+                    "vcpu_runtime_ms": machine.as_ref().and_then(|m| m.vcpu_runtime()).map(ms),
                 });
                 Ok((
                     json!({

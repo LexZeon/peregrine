@@ -14,8 +14,10 @@
 //! 慢了几倍：空转线程比空闲的核多，Windows 会给「饿着」的线程临时提权，反过来抢了 vCPU。macOS 上同样的做法
 //! 量不出差别。
 //!
-//! 所以：虚拟机忙、而且插着电的时候，开一个最低优先级的空转线程；闲下来一会儿就停掉。判断忙不忙时，
-//! 不把空转线程自己用掉的 CPU 算进去。用户一有输入（[`HostBoost::poke`]）就立刻开，不等负载统计：
+//! 所以：虚拟机忙、而且插着电的时候，开最低优先级的空转线程（8 核以上的机器 2 个：比 1 个各项再快 5–10%），
+//! 闲下来一会儿就停掉。忙不忙取两个量里大的那个：本进程用的 CPU（不算空转线程自己的），以及 hypervisor
+//! 报告的 vCPU 实际运行时间（[`HostBoost::set_guest_time`]；Windows 上进程的 CPU 时间按时钟中断抽样记账，
+//! 而 vCPU 的运行时间是精确的，客户机里的纯计算也不一定记在进程头上）。用户一有输入（[`HostBoost::poke`]）就立刻开，不等负载统计：
 //! 静置之后的第一下点击，正是最需要快的时候。
 
 use std::collections::VecDeque;
@@ -61,9 +63,12 @@ impl std::str::FromStr for BoostMode {
 /// 每隔多久看一次负载。Windows 上进程和线程的 CPU 时间按时钟中断（约 15.6 毫秒）记账，
 /// 窗口太短的话误差会比门槛还大。
 const SAMPLE: Duration = Duration::from_millis(250);
-/// 本进程（不算空转线程）用的 CPU 超过这么多个核，就算虚拟机在忙。空闲的安卓远低于它；
+/// 相邻两个样本平均超过这么多个核，就算虚拟机在忙。空闲的安卓平均 0.05 个核左右，但 Windows 按
+/// 15.6 毫秒一格记账，单个样本偶尔会跳到 0.3 多；看两个样本的平均就滤掉了这种抖动。
 /// 打开一个应用、滑一下屏幕都会远远超过它。
 const BUSY_CORES: f64 = 0.25;
+/// 单个样本超过这么多个核就不等下一个了。
+const BURST_CORES: f64 = 0.5;
 /// 闲下来这么久之后停掉空转线程：动画之间、点两下之间的短暂空闲不要来回开关。
 const HOLD: Duration = Duration::from_secs(3);
 /// 多久查一次是不是插着电。
@@ -92,8 +97,10 @@ struct Shared {
     stop: AtomicBool,
     allowed: AtomicBool,
     active: AtomicBool,
-    /// 空转线程自己报的 CPU 时间（纳秒）。
-    spinner_cpu: AtomicU64,
+    /// 每个空转线程自己报的 CPU 时间（纳秒）。
+    spinner_cpu: Vec<AtomicU64>,
+    /// vCPU 一共运行了多久（见 [`HostBoost::set_guest_time`]）。
+    guest_time: Mutex<Option<GuestTime>>,
     /// 千分之一个核。
     load: AtomicU32,
     active_ns: AtomicU64,
@@ -106,6 +113,17 @@ struct Shared {
     /// 空转线程停着时在这里等。
     gate: Mutex<()>,
     wake: Condvar,
+}
+
+type GuestTime = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
+
+/// 开几个空转线程。线程比空闲的核多会反过来抢 vCPU（见模块说明），核少的机器只开 1 个。
+fn spinner_count() -> usize {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 8 {
+        2
+    } else {
+        1
+    }
 }
 
 /// 见模块说明。丢掉时停下所有线程。
@@ -121,7 +139,8 @@ impl HostBoost {
             stop: AtomicBool::new(false),
             allowed: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            spinner_cpu: AtomicU64::new(0),
+            spinner_cpu: (0..spinner_count()).map(|_| AtomicU64::new(0)).collect(),
+            guest_time: Mutex::new(None),
             load: AtomicU32::new(0),
             active_ns: AtomicU64::new(0),
             switches: AtomicU64::new(0),
@@ -140,16 +159,19 @@ impl HostBoost {
         if !possible {
             return boost;
         }
-        let spinner = boost.shared.clone();
+        for index in 0..boost.shared.spinner_cpu.len() {
+            let spinner = boost.shared.clone();
+            match std::thread::Builder::new()
+                .name(format!("host-boost-spin-{index}"))
+                .spawn(move || spin(&spinner, index))
+            {
+                Ok(thread) => boost.threads.push(thread),
+                Err(e) => log::warn!("性能保持少开了一个空转线程：{e}"),
+            }
+        }
         let monitor = boost.shared.clone();
-        let spawned =
-            std::thread::Builder::new().name("host-boost-spin".into()).spawn(move || spin(&spinner)).and_then(|spin| {
-                let watch =
-                    std::thread::Builder::new().name("host-boost-watch".into()).spawn(move || watch(&monitor))?;
-                Ok([spin, watch])
-            });
-        match spawned {
-            Ok(threads) => boost.threads.extend(threads),
+        match std::thread::Builder::new().name("host-boost-watch".into()).spawn(move || watch(&monitor)) {
+            Ok(thread) => boost.threads.push(thread),
             Err(e) => log::warn!("性能保持没开起来：建线程失败：{e}"),
         }
         boost
@@ -170,6 +192,11 @@ impl HostBoost {
     /// 最近 10 秒的负载（几个核，不算空转线程），每 250 毫秒一个，最新的在后面。
     pub fn history(&self) -> Vec<f64> {
         self.shared.history.lock().unwrap().iter().map(|&m| m as f64 / 1000.0).collect()
+    }
+
+    /// 告诉它怎么读 vCPU 一共运行了多久（虚拟机建好之后才有）。读不到时返回 `None`。
+    pub fn set_guest_time(&self, read: impl Fn() -> Option<Duration> + Send + Sync + 'static) {
+        *self.shared.guest_time.lock().unwrap() = Some(Box::new(read));
     }
 
     /// 用户有输入了（点击、按键、控制通道注入）：马上要快，现在就开，不等下一次量负载。
@@ -204,15 +231,16 @@ impl Drop for HostBoost {
 }
 
 /// 空转线程：最低优先级，有别的线程要 CPU 时让出来。
-fn spin(s: &Shared) {
+fn spin(s: &Shared, index: usize) {
     crate::lowest_priority_for_current_thread();
+    let own = &s.spinner_cpu[index];
     let mut rounds = 0u32;
     loop {
         if s.stop.load(Ordering::Acquire) {
             return;
         }
         if !s.active.load(Ordering::Acquire) {
-            s.spinner_cpu.store(thread_cpu_ns(), Ordering::Release);
+            own.store(thread_cpu_ns(), Ordering::Release);
             let gate = s.gate.lock().unwrap();
             // 醒来的条件在锁里再看一遍，免得错过 watch 刚发的通知。
             if !s.active.load(Ordering::Acquire) && !s.stop.load(Ordering::Acquire) {
@@ -225,16 +253,20 @@ fn spin(s: &Shared) {
         }
         rounds = rounds.wrapping_add(1);
         if rounds.is_multiple_of(64) {
-            s.spinner_cpu.store(thread_cpu_ns(), Ordering::Release);
+            own.store(thread_cpu_ns(), Ordering::Release);
         }
     }
 }
 
 /// 看负载、决定开不开。
 fn watch(s: &Shared) {
+    let spinners = || s.spinner_cpu.iter().map(|c| c.load(Ordering::Acquire)).sum::<u64>();
+    let guest = || s.guest_time.lock().unwrap().as_ref().and_then(|read| read()).map(|d| d.as_nanos() as u64);
     let mut last_at = Instant::now();
     let mut last_cpu = process_cpu_ns();
-    let mut last_spin = s.spinner_cpu.load(Ordering::Acquire);
+    let mut last_spin = spinners();
+    let mut last_guest = guest();
+    let mut previous = 0.0f64;
     let mut last_busy: Option<Instant> = None;
     let mut power_at: Option<Instant> = None;
     let mut allowed = false;
@@ -251,14 +283,19 @@ fn watch(s: &Shared) {
         }
         let now = Instant::now();
         let cpu = process_cpu_ns();
-        let spin = s.spinner_cpu.load(Ordering::Acquire);
+        let spin = spinners();
+        let guest_now = guest();
         let wall = now.duration_since(last_at).as_nanos().max(1) as f64;
         let busy = cpu.saturating_sub(last_cpu).saturating_sub(spin.saturating_sub(last_spin)) as f64;
-        let load = busy / wall;
+        let guest_busy = match (guest_now, last_guest) {
+            (Some(now), Some(before)) => now.saturating_sub(before) as f64,
+            _ => 0.0,
+        };
+        let load = busy.max(guest_busy) / wall;
         if s.active.load(Ordering::Relaxed) {
             s.active_ns.fetch_add(wall as u64, Ordering::Relaxed);
         }
-        (last_at, last_cpu, last_spin) = (now, cpu, spin);
+        (last_at, last_cpu, last_spin, last_guest) = (now, cpu, spin, guest_now);
         let milli = (load * 1000.0).round() as u32;
         s.load.store(milli, Ordering::Relaxed);
         {
@@ -278,9 +315,10 @@ fn watch(s: &Shared) {
             };
             s.allowed.store(allowed, Ordering::Relaxed);
         }
-        if load >= BUSY_CORES {
+        if load >= BURST_CORES || (load + previous) / 2.0 >= BUSY_CORES {
             last_busy = Some(now);
         }
+        previous = load;
         let poked = s.poked.load(Ordering::Acquire);
         if poked != 0 {
             let at = s.epoch + Duration::from_nanos(poked);
@@ -294,6 +332,11 @@ fn watch(s: &Shared) {
             set_active(s, want);
         }
     }
+}
+
+/// 本进程到现在一共用掉的 CPU 时间（所有线程，用户态加内核态）。Windows 上按时钟中断抽样记账。
+pub fn process_cpu_time() -> Duration {
+    Duration::from_nanos(process_cpu_ns())
 }
 
 /// 本进程用掉的 CPU 时间（所有线程，用户态加内核态），纳秒。
@@ -432,6 +475,21 @@ mod tests {
         assert!(idle.active_time > Duration::ZERO);
         assert!(idle.switches >= 2);
         assert!(!boost.history().is_empty());
+    }
+
+    #[test]
+    fn guest_time_counts_as_load() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let boost = HostBoost::start(BoostMode::On);
+        // 假装客户机满满跑着一个核，而这些时间没记在本进程头上（Windows 上可能就是这样）。
+        let started = Instant::now();
+        boost.set_guest_time(move || Some(started.elapsed()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !boost.status().active && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = boost.status();
+        assert!(status.active && status.load >= 0.9, "vCPU 在跑就算忙：{status:?}");
     }
 
     #[test]

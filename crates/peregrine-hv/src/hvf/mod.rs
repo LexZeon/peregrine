@@ -295,6 +295,12 @@ impl Vm {
         }
     }
 
+    /// 所有 vCPU 一共跑了多久。HVF 的 `hv_vcpu_get_exec_time` 只能在 vCPU 自己的线程上调用，
+    /// 这里不提供；macOS 上客户机的时间本来就记在 vCPU 线程的 CPU 时间里。
+    pub fn vcpu_runtime(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     pub fn kick_all(&self) {
         let ids: Vec<hv_vcpu_t> = self.vcpu_ids.lock().unwrap().iter().flatten().copied().collect();
         if !ids.is_empty() {

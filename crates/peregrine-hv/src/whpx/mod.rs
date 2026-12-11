@@ -125,6 +125,8 @@ whp_api! {
     optional {
         WHvRequestInterrupt: FnWHvRequestInterrupt,
         WHvAdviseGpaRange: FnWHvAdviseGpaRange,
+        // 读 vCPU 的运行时间（性能保持用来判断客户机忙不忙）。
+        WHvGetVirtualProcessorCounters: FnWHvGetVirtualProcessorCounters,
         // 门铃：新接口和过时的旧接口，有哪个用哪个。
         WHvCreateNotificationPort: FnWHvCreateNotificationPort,
         WHvDeleteNotificationPort: FnWHvDeleteNotificationPort,
@@ -568,6 +570,24 @@ impl Partition {
         if hr < 0 {
             log::warn!("WHvDeleteVirtualProcessor({index}) 失败: {:#x}", hr as u32);
         }
+    }
+
+    /// `index` 号 vCPU 一共在物理核上跑了多久（hypervisor 精确记的，不是按时钟中断抽样）。
+    pub(crate) fn runtime(&self, index: u32) -> Option<std::time::Duration> {
+        let get = self.api.WHvGetVirtualProcessorCounters?;
+        let mut counters = WHV_PROCESSOR_RUNTIME_COUNTERS::default();
+        let mut written = 0u32;
+        let hr = unsafe {
+            get(
+                self.handle,
+                index,
+                WHV_PROCESSOR_COUNTER_SET_RUNTIME,
+                (&mut counters as *mut WHV_PROCESSOR_RUNTIME_COUNTERS).cast(),
+                size_of::<WHV_PROCESSOR_RUNTIME_COUNTERS>() as u32,
+                &mut written,
+            )
+        };
+        (hr >= 0).then(|| std::time::Duration::from_nanos(counters.TotalRuntime100ns.saturating_mul(100)))
     }
 
     /// 让 `index` 号 vCPU 正在进行（或下一次）的 `WHvRunVirtualProcessor` 以 `Canceled` 返回。

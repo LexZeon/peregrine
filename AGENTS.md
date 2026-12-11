@@ -116,10 +116,11 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 显示不对时给 `peregrine-player` 加 `--copy-frames` 换回由 CPU 拷贝画面。截图（`screenshot`、`--screenshot`）两种情况都能用。
 
 性能保持：`boot` 和 `peregrine-player` 默认 `--host-boost auto`。Windows 上安卓在忙、电脑插着电时，主机上开一个
-最低优先级的空转线程，不让电源管理把芯片降到省电状态；闲下来 3 秒后停掉。macOS 上实测没有区别，auto 不开。
+最低优先级的空转线程（8 核以上开 2 个），不让电源管理把芯片降到省电状态；闲下来 3 秒后停掉。macOS 上实测没有区别，auto 不开。
 `on` 是忙了就开（不管电源和系统），`off` 是不开。现在的状态看 `info` 的 `host_boost`：
 `active` 是不是开着，`load` 是安卓最近用了几个核（不算空转线程），`history` 是最近 10 秒的负载（每 250 毫秒一个），
-`active_secs` 是一共开了多久，`switches` 是开停切换了几次。点击、按键（播放器里或控制通道的 `tap` / `swipe` /
+`active_secs` 是一共开了多久，`switches` 是开停切换了几次；`host_cpu_ms` 和 `vcpu_runtime_ms` 是进程累计用掉的 CPU
+和 hypervisor 记的 vCPU 累计运行时间（后者只有 Windows 有）。点击、按键（播放器里或控制通道的 `tap` / `swipe` /
 `touch` / `key`）会让它立刻打开。
 
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。

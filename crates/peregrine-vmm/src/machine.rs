@@ -512,6 +512,11 @@ impl Machine {
         &self.shared.stats
     }
 
+    /// 所有 vCPU 一共在物理核上跑了多久（hypervisor 记的）；后端读不到时返回 `None`。
+    pub fn vcpu_runtime(&self) -> Option<std::time::Duration> {
+        self.shared.vm.vcpu_runtime()
+    }
+
     /// 向客户机串口送输入。
     pub fn serial_input(&self, bytes: &[u8]) {
         self.uart.push_input(bytes);

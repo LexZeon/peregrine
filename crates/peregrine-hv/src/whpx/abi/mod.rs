@@ -197,6 +197,26 @@ pub(crate) type FnWHvRequestInterrupt = unsafe extern "system" fn(
 
 // ---- WHvAdviseGpaRange（x64：Windows 10 20H2 起；两种架构布局相同） ----
 
+/// `WHV_PROCESSOR_COUNTER_SET` 里的 `WHvProcessorCounterSetRuntime`。
+pub(crate) const WHV_PROCESSOR_COUNTER_SET_RUNTIME: u32 = 0;
+
+/// `WHV_PROCESSOR_RUNTIME_COUNTERS`。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WHV_PROCESSOR_RUNTIME_COUNTERS {
+    pub TotalRuntime100ns: u64,
+    pub HypervisorRuntime100ns: u64,
+}
+
+pub(crate) type FnWHvGetVirtualProcessorCounters = unsafe extern "system" fn(
+    Partition: WHV_PARTITION_HANDLE,
+    VpIndex: u32,
+    CounterSet: u32,
+    Buffer: *mut c_void,
+    BufferSizeInBytes: u32,
+    BytesWritten: *mut u32,
+) -> HRESULT;
+
 pub(crate) type FnWHvAdviseGpaRange = unsafe extern "system" fn(
     Partition: WHV_PARTITION_HANDLE,
     GpaRanges: *const WHV_MEMORY_RANGE_ENTRY,
