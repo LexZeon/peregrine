@@ -262,8 +262,8 @@ pub(crate) fn prefer_performance_for_thread(vcpus: u32) {
 }
 
 /// 见 [`crate::prefer_performance_for_io_thread`]。
-pub(crate) fn prefer_performance_for_io_thread() {
-    boost_current_thread(true);
+pub(crate) fn prefer_performance_for_io_thread(pin: bool) {
+    boost_current_thread(pin);
 }
 
 /// 当前线程：不节流、优先级高一档；`pin` 时（且是大小核混合的机器）限定在性能核上。

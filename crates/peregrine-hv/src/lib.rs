@@ -307,13 +307,15 @@ pub fn prefer_performance_for_vcpu_thread(vcpus: u32) {
 ///
 /// 客户机等着这些线程完成 IO：Windows ARM64 上实测，没设置时同一个 4 KiB 的读在工作线程里
 /// 要 36 微秒，在一直忙着的线程里只要 4 微秒；叫醒它、发一次中断也各要二十多微秒。
-/// 环境变量 `PEREGRINE_IO_PERF=0` 关掉（对照试验用）。
+/// 环境变量 `PEREGRINE_IO_PERF`（对照试验用）：0 什么都不做，1 只提等级、不限定核，
+/// 其它（默认）提等级并限定在性能核上。
 pub fn prefer_performance_for_io_thread() {
-    if std::env::var_os("PEREGRINE_IO_PERF").is_some_and(|v| v == "0") {
+    let mode = std::env::var("PEREGRINE_IO_PERF").ok();
+    if mode.as_deref() == Some("0") {
         return;
     }
     #[cfg(windows)]
-    whpx::prefer_performance_for_io_thread();
+    whpx::prefer_performance_for_io_thread(mode.as_deref() != Some("1"));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     hvf::prefer_performance_for_thread();
 }

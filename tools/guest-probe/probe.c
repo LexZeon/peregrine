@@ -12,9 +12,13 @@
  *            hypervisor 那层不会再缺页），两者之差就是 hypervisor 那层补映射的代价
  *   pingpong 两个进程钉在不同的核上，用两根管道来回传一个字节 2 万次：跨核唤醒一次的代价
  *            （发 IPI、对方从 WFI 里醒来），虚拟机里这要经过 hypervisor
+ *   cntvct   读 100 万次虚拟计数器（CNTVCT_EL0，取时间都靠它）：正常几纳秒；hypervisor 拦截
+ *            这条指令的话要微秒级，而且我们的 VMM 看不到这种陷出
+ *   wfe      100 万次 sevl + wfe（自旋锁等待用的指令）：hypervisor 拦截 WFE 的话也会很慢
  *
  * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
- * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"fault_ns":…,"refault_ns":…,"pingpong_ns":…}
+ * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"fault_ns":…,"refault_ns":…,"pingpong_ns":…,
+ *                 "cntvct_ns":…,"wfe_ns":…}
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -107,6 +111,21 @@ void _start(void) {
     for (unsigned i = 0; i < 1000000u; i++) sys6(SYS_getppid, 0, 0, 0, 0, 0, 0);
     u64 syscall = (now_ns() - t0) / 1000000u;
 
+    /* cntvct：isb 保证每次都真的去读，不被乱序合并。isb 本身也算在里面（几纳秒）。 */
+    u64 tick = 0;
+    t0 = now_ns();
+    for (unsigned i = 0; i < 1000000u; i++) {
+        u64 c;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(c));
+        tick += c;
+    }
+    u64 cntvct = (now_ns() - t0) / 1000000u;
+
+    /* wfe：sevl 先置位本核的事件寄存器，wfe 看到它就立刻返回，不会真的睡。 */
+    t0 = now_ns();
+    for (unsigned i = 0; i < 1000000u; i++) __asm__ volatile("sevl\n\twfe" ::: "memory");
+    u64 wfe = (now_ns() - t0) / 1000000u;
+
     /* pingpong：父进程在 0 号核，子进程在 1 号核。 */
     int ab[2], ba[2];
     sys6(SYS_pipe2, (i64)ab, 0, 0, 0, 0, 0);
@@ -148,8 +167,12 @@ void _start(void) {
     put_num(refault);
     put(",\"pingpong_ns\":");
     put_num(pingpong);
+    put(",\"cntvct_ns\":");
+    put_num(cntvct);
+    put(",\"wfe_ns\":");
+    put_num(wfe);
     put(",\"check\":");
-    put_num((x ^ v) & 0xffff);
+    put_num((x ^ v ^ tick) & 0xffff);
     put("}\n");
     sys6(SYS_write, 1, (i64)out, pos, 0, 0, 0);
     sys6(SYS_exit, 0, 0, 0, 0, 0, 0);

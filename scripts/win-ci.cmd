@@ -69,7 +69,7 @@ rem Android's own validation instead (an HTTP probe over TCP).
 %EXE% --instance "%INST%" shell "getprop ro.build.fingerprint; getprop sys.boot_completed; cmd wifi status | grep 'Wifi is'; dumpsys connectivity | grep -m1 -oE 'NetworkAgentInfo.{0,200}' | grep -oE 'VALIDATED|PARTIAL_CONNECTIVITY|NOT_VALIDATED' | head -1"
 echo SHELL_EXIT=%ERRORLEVEL%
 echo == guest info
-%EXE% --instance "%INST%" shell "nproc; grep -m1 -E 'BogoMIPS|Features' /proc/cpuinfo | cut -c1-150; grep -E 'MemTotal|MemFree' /proc/meminfo; head -1 /proc/interrupts | cut -c1-60; grep -E 'arch_timer|IPI0|IPI1' /proc/interrupts | cut -c1-110; ls /sys/block/vda/mq; grep -E ' vd[a-z] ' /proc/diskstats; grep -E '^ctxt' /proc/stat"
+%EXE% --instance "%INST%" shell "nproc; grep -m1 -E 'BogoMIPS|Features' /proc/cpuinfo | cut -c1-150; grep -E 'MemTotal|MemFree' /proc/meminfo; head -1 /proc/interrupts | cut -c1-60; grep -E 'arch_timer|IPI0|IPI1' /proc/interrupts | cut -c1-110; ls /sys/block/vda/mq; grep -E ' vd[a-z] ' /proc/diskstats; grep -E '^ctxt' /proc/stat; time sh -c 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'"
 %EXE% --instance "%INST%" info
 echo == boot timeline
 %EXE% --instance "%INST%" shell "cat /proc/uptime; getprop | grep -E 'boottime.(init|zygote|surfaceflinger|adbd|vold)]'; logcat -d -b events | grep -E 'boot_progress|bootanim' | cut -c1-110"
@@ -87,10 +87,10 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-call :cmpboot mmap0 PEREGRINE_DISK_MMAP 0
-call :cmpboot mmap1 PEREGRINE_DISK_MMAP 1
-call :cmpboot mmap2 PEREGRINE_DISK_MMAP 2
-call :cmpboot nohlt PEREGRINE_UNUSED 0 --cmdline nohlt
+call :cmpboot iopin PEREGRINE_IO_PERF 2
+call :cmpboot iofree PEREGRINE_IO_PERF 1
+call :cmpboot iopin PEREGRINE_IO_PERF 2
+call :cmpboot iofree PEREGRINE_IO_PERF 1
 exit /b 0
 
 :publish

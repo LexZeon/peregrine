@@ -206,13 +206,11 @@ fn host_file_read_us() -> Result<f64> {
     result
 }
 
-/// 在真的系统镜像（默认镜像目录里的 super.img，几 GB）里随机读 128 KiB，三种读法各要多少微秒：
-/// 读文件（read / ReadFile）、整个文件映射后直接拷、映射后先预取再拷。同一组偏移先读一遍
-/// 不计时，保证都在系统的文件缓存里；后两种每种用一个新的映射，量的是映射后第一次碰到这些页。
-/// 开机时客户机读系统分区就是这个样子：大文件、随机、每块只读一次。
-#[cfg(target_arch = "aarch64")]
-fn host_image_read_us() -> Result<(f64, f64, f64)> {
-    use peregrine_vmm::disk::Mapping;
+/// 在真的系统镜像（默认镜像目录里的 super.img，几 GB）里随机读 128 KiB，每次多少微秒。
+/// 同一组偏移先读一遍不计时，保证都在系统的文件缓存里。开机时客户机读系统分区就是这个样子：
+/// 大文件、随机、块不小。Windows ARM64 上实测 28 微秒（Mac 9 微秒）；整个文件映射后再拷反而
+/// 更慢（39 微秒，先预取 44 微秒），所以磁盘后端还是读文件。
+fn host_image_read_us() -> Result<f64> {
     const BLOCK: usize = 128 << 10;
     const READS: usize = 1000;
     let path = peregrine_runtime::paths::default_image_dir().context("找不到主目录")?.join("super.img");
@@ -251,31 +249,7 @@ fn host_image_read_us() -> Result<(f64, f64, f64)> {
     for &offset in &offsets {
         read(&mut buf, offset)?;
     }
-    let file_us = per_read(started);
-    let mut sum = 0u64;
-    let map = Mapping::new(&file)?;
-    let started = Instant::now();
-    for &offset in &offsets {
-        buf.copy_from_slice(&map.as_slice()[offset..offset + BLOCK]);
-        sum = sum.wrapping_add(buf[BLOCK / 2] as u64);
-    }
-    let mapped_us = per_read(started);
-    drop(map);
-    let map = Mapping::new(&file)?;
-    let started = Instant::now();
-    for &offset in &offsets {
-        map.prefetch(offset as u64, BLOCK);
-        buf.copy_from_slice(&map.as_slice()[offset..offset + BLOCK]);
-        sum = sum.wrapping_add(buf[BLOCK / 2] as u64);
-    }
-    let prefetched_us = per_read(started);
-    std::hint::black_box(sum);
-    Ok((file_us, mapped_us, prefetched_us))
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn host_image_read_us() -> Result<(f64, f64, f64)> {
-    anyhow::bail!("x86_64 主机上还没有虚拟机")
+    Ok(per_read(started))
 }
 
 /// 客户机里所有虚拟磁盘累计的（读完成次数，读花的毫秒），来自 /proc/diskstats。
@@ -448,11 +422,7 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "host_cpu_ms": host.map(|(before, _)| round(before, 0)),
         "host_cpu_ms_high_qos": host.map(|(_, after)| round(after, 0)),
         "host_file_read_us": host_read.map(|us| round(us, 1)),
-        "host_image_read_us": image_read.map(|(file, mapped, prefetched)| json!({
-            "file": round(file, 1),
-            "mapped": round(mapped, 1),
-            "prefetched": round(prefetched, 1),
-        })),
+        "host_image_read_us": image_read.map(|us| round(us, 1)),
         "host_chase_ns": host_chase.map(|ns| round(ns, 0)),
         "guest_compute_ms": probe.as_ref().map(|p| p["compute_ms"].clone()),
         "guest_chase_ns": probe.as_ref().map(|p| p["chase_ns"].clone()),
@@ -460,6 +430,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "guest_fault_ns": probe.as_ref().map(|p| p["fault_ns"].clone()),
         "guest_refault_ns": probe.as_ref().map(|p| p["refault_ns"].clone()),
         "guest_pingpong_us": probe.as_ref().and_then(|p| p["pingpong_ns"].as_f64()).map(|ns| round(ns / 1e3, 1)),
+        "guest_cntvct_ns": probe.as_ref().map(|p| p["cntvct_ns"].clone()),
+        "guest_wfe_ns": probe.as_ref().map(|p| p["wfe_ns"].clone()),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -506,14 +478,13 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         show("guest_refault_ns")
     );
     println!("跨核唤醒        客户机里一来一回 {} 微秒（两个核之间用管道传一个字节）", show("guest_pingpong_us"));
+    println!(
+        "特殊指令        客户机里读计数器每次 {} 纳秒，sevl+wfe 每次 {} 纳秒（被 hypervisor 拦截的话是微秒级）",
+        show("guest_cntvct_ns"),
+        show("guest_wfe_ns")
+    );
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
-    match &result["host_image_read_us"] {
-        Value::Null => println!("主机读系统镜像  没量出来"),
-        v => println!(
-            "主机读系统镜像  每次 128 KiB：读文件 {} 微秒，映射后拷贝 {}，映射后先预取再拷 {}（super.img 里随机读）",
-            v["file"], v["mapped"], v["prefetched"]
-        ),
-    }
+    println!("主机读系统镜像  每次 {} 微秒（super.img 里随机读 128 KiB，在系统缓存里）", show("host_image_read_us"));
     println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));
     println!("陷出往返        {} 微秒（其中 VMM 处理 {} 微秒）", show("exit_round_trip_us"), show("exit_vmm_us"));
     println!("内存写入        首次 {} MiB/s，再次 {} MiB/s（256 MiB）", show("mem_first_touch_mib_s"), show("mem_rewrite_mib_s"));
