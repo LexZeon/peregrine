@@ -162,6 +162,12 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
         let secs = started.elapsed().as_secs_f64();
         let total = stats.total_exits();
         eprintln!("运行 {secs:.2} 秒，共陷出 {total} 次（每秒 {:.0} 次）", total as f64 / secs);
+        let handling = stats.handler_nanos.load(std::sync::atomic::Ordering::Relaxed) as f64;
+        eprintln!(
+            "  VMM 处理陷出共用 {:.2} 秒（平均每次 {:.1} 微秒）",
+            handling / 1e9,
+            handling / 1e3 / total.max(1) as f64
+        );
         let load = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!(
             "  读寄存器 {}，写寄存器 {}，hypercall {}，WFI {}，其它 {}",

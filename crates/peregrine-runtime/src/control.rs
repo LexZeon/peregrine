@@ -255,8 +255,8 @@ mod server {
         pub keyboard: Arc<Keyboard>,
         pub sensors: Sensors,
         pub adb: Option<SocketAddr>,
-        /// 安卓开机完成、开机整备也做完了。没开 adb 时没法知道，一直是假。
-        pub ready: Arc<std::sync::atomic::AtomicBool>,
+        /// 安卓启动到哪一级了（`provision::STAGE_*`）。没开 adb 时没法知道，一直是 0。
+        pub stage: Arc<std::sync::atomic::AtomicU8>,
     }
 
     /// 开始监听。返回的 [`RunInfo`] 由调用方写进实例目录。
@@ -339,16 +339,22 @@ mod server {
         let done = || Ok((json!({}), Vec::new()));
         match request {
             Request::Info => {
-                let exits = t.machine.upgrade().map(|m| m.stats().total_exits());
+                let machine = t.machine.upgrade();
+                let exits = machine.as_ref().map(|m| m.stats().total_exits());
+                let handler_ns =
+                    machine.as_ref().map(|m| m.stats().handler_nanos.load(std::sync::atomic::Ordering::Relaxed));
+                let stage = t.stage.load(std::sync::atomic::Ordering::Acquire);
                 Ok((
                     json!({
                         "width": t.display.width(),
                         "height": t.display.height(),
                         "frames": t.display.generation(),
                         "adb": t.adb.map(|a| a.to_string()),
-                        "ready": t.ready.load(std::sync::atomic::Ordering::Acquire),
+                        "booted": stage >= crate::provision::STAGE_BOOTED,
+                        "ready": stage >= crate::provision::STAGE_READY,
                         "pid": std::process::id(),
                         "exits": exits,
+                        "handler_ns": handler_ns,
                     }),
                     Vec::new(),
                 ))

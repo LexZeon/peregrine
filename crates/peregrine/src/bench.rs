@@ -120,141 +120,156 @@ fn memory_touch(target: &Target, mb: u64) -> Option<(f64, f64)> {
     Some((mb as f64 / first?, mb as f64 / second?))
 }
 
+/// 一次陷出（客户机访问虚拟设备的寄存器）从发生到回到客户机要多久。
+///
+/// 做法：在安卓里反复读一个 PCI 设备的配置空间，每读一次就是一次陷出；同样的循环读一个普通
+/// 文件作对照，两者的时间差除以这段时间里的陷出次数就是往返一次的时间。返回（往返微秒，
+/// 其中 VMM 处理占的微秒）；后者是我们自己的代码花的，剩下的是 hypervisor 的。
+fn exit_round_trip(target: &Target, control: &mut Client) -> Result<(f64, f64)> {
+    const READS: u32 = 10_000;
+    let loop_of = |file: &str| format!("i=0; while [ $i -lt {READS} ]; do read -n 4 x < {file}; i=$((i+1)); done");
+    let counters = |control: &mut Client| -> Result<(u64, u64)> {
+        let info = info(control)?;
+        Ok((info["exits"].as_u64().context("没有陷出次数")?, info["handler_ns"].as_u64().unwrap_or(0)))
+    };
+    let baseline = timed_shell(target, &loop_of("/proc/version"))?;
+    let (exits_before, handler_before) = counters(control)?;
+    let trapping = timed_shell(target, &loop_of("/sys/bus/pci/devices/0000:00:01.0/config"))?;
+    let (exits_after, handler_after) = counters(control)?;
+    let exits = exits_after - exits_before;
+    if exits < READS as u64 / 2 {
+        bail!("读配置空间只引起了 {exits} 次陷出，量不出来");
+    }
+    let round_trip = (trapping - baseline).max(0.0) * 1e6 / exits as f64;
+    let handling = (handler_after - handler_before) as f64 / 1e3 / exits as f64;
+    Ok((round_trip, handling))
+}
+
 pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
-    if ctl::state(&target) != ctl::State::Ready {
-        bail!("安卓还没就绪。先 peregrine boot --quiet --no-serial-logcat，再 peregrine wait-boot。");
+    if !matches!(ctl::state(&target), ctl::State::Booted | ctl::State::Ready) {
+        bail!("安卓还没启动完。先 peregrine boot --quiet --no-serial-logcat，再 peregrine wait-boot。");
     }
     let mut control = target.control()?;
     let mb = args.size_mb.max(16);
-    let note = |text: &str| {
-        if !args.json {
-            eprint!("{text}…");
+    let quiet = args.json;
+    // 每一项单独量：一项失败（比如安卓那头的某条命令不认）只是这一项没有结果，不影响别的。
+    fn step<T>(quiet: bool, name: &str, measure: impl FnOnce() -> Result<T>) -> Option<T> {
+        if !quiet {
+            eprint!("{name}…");
             let _ = std::io::stderr().flush();
         }
-    };
-    let done = || {
-        if !args.json {
-            eprintln!(" 好了");
+        match measure() {
+            Ok(value) => {
+                if !quiet {
+                    eprintln!(" 好了");
+                }
+                Some(value)
+            }
+            Err(e) => {
+                eprintln!(" 没量出来：{e:#}");
+                None
+            }
         }
-    };
-
-    note("空闲陷出（静置 10 秒）");
-    let exits = idle_exits(&mut control, Duration::from_secs(10))?;
-    done();
-
-    note("截图");
-    let shot = screenshot_ms(&mut control)?;
-    done();
-
-    note("触摸到画面");
-    let input = touch_to_frame_ms(&target, &mut control)?;
-    done();
+    }
 
     // CPU：纯计算，不碰设备。同一台电脑上它应该和原生差不多；慢了说明指令在被拦截。
-    note("CPU");
     const LOOPS: u32 = 200_000;
-    let cpu = timed_shell(&target, &format!("i=0; while [ $i -lt {LOOPS} ]; do i=$((i+1)); done"))?;
-    done();
-
-    note("内存");
-    let memory = memory_touch(&target, 256);
-    done();
+    let cpu = step(quiet, "CPU", || timed_shell(&target, &format!("i=0; while [ $i -lt {LOOPS} ]; do i=$((i+1)); done")));
+    let trap = step(quiet, "陷出往返", || exit_round_trip(&target, &mut control));
+    let memory = step(quiet, "内存", || memory_touch(&target, 256).context("没能挂上内存文件系统"));
+    let exits = step(quiet, "空闲陷出（静置 10 秒）", || idle_exits(&mut control, Duration::from_secs(10)));
+    let shot = step(quiet, "截图", || screenshot_ms(&mut control));
+    let input = step(quiet, "触摸到画面", || touch_to_frame_ms(&target, &mut control)).flatten();
 
     // 磁盘：写完要落盘（fsync）才算；读之前清掉安卓的页缓存，读的才是虚拟磁盘。
     let file = "/data/local/tmp/peregrine-bench.bin";
-    note("磁盘顺序写");
-    let write = timed_shell(&target, &format!("dd if=/dev/zero of={file} bs=1048576 count={mb} conv=fsync 2>/dev/null"))?;
-    done();
-    note("磁盘顺序读");
-    timed_shell(&target, "su 0 sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'")?;
-    let read = timed_shell(&target, &format!("dd if={file} of=/dev/null bs=1048576 2>/dev/null"))?;
-    done();
-
+    let drop_caches = "su 0 sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'";
+    let write = step(quiet, "磁盘顺序写", || {
+        timed_shell(&target, &format!("dd if=/dev/zero of={file} bs=1048576 count={mb} conv=fsync 2>/dev/null"))
+    });
+    let read = step(quiet, "磁盘顺序读", || {
+        timed_shell(&target, drop_caches)?;
+        timed_shell(&target, &format!("dd if={file} of=/dev/null bs=1048576 2>/dev/null"))
+    });
     // 零散的小读：每次都是一趟完整的「客户机 → 虚拟磁盘 → 中断回来」。同样的循环先在清过
     // 页缓存时跑一遍（每次真的读盘），再跑一遍（全在缓存里），差值就是读盘往返本身。
-    note("磁盘随机读");
     const SMALL_READS: u32 = 100;
-    let scattered = format!(
-        "i=0; while [ $i -lt {SMALL_READS} ]; do dd if={file} of=/dev/null bs=4096 count=1 skip=$((i*{})) 2>/dev/null; i=$((i+1)); done",
-        (mb << 20) / 4096 / SMALL_READS as u64
-    );
-    let _ = timed_shell(&target, "su 0 sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'");
-    let small = match (try_timed_shell(&target, &scattered), try_timed_shell(&target, &scattered)) {
-        (Some(cold), Some(warm)) => Some(((cold - warm) / SMALL_READS as f64).max(0.0)),
-        _ => None,
-    };
-    done();
+    let small = step(quiet, "磁盘随机读", || {
+        let scattered = format!(
+            "i=0; while [ $i -lt {SMALL_READS} ]; do dd if={file} of=/dev/null bs=4096 count=1 skip=$((i*{})) 2>/dev/null; i=$((i+1)); done",
+            (mb << 20) / 4096 / SMALL_READS as u64
+        );
+        timed_shell(&target, drop_caches)?;
+        let cold = timed_shell(&target, &scattered)?;
+        let warm = timed_shell(&target, &scattered)?;
+        Ok(((cold - warm) / SMALL_READS as f64).max(0.0))
+    });
     // fsync：安卓的数据库每次提交都要做。同样的循环带和不带 fsync 各跑一遍，差值就是 fsync 本身。
-    note("fsync");
     const SYNCS: u32 = 40;
-    let loop_of = |conv: &str| format!("i=0; while [ $i -lt {SYNCS} ]; do dd if=/dev/zero of={file}.s bs=4096 count=1 {conv} 2>/dev/null; i=$((i+1)); done");
-    let fsync = match (try_timed_shell(&target, &loop_of("conv=fsync")), try_timed_shell(&target, &loop_of(""))) {
-        (Some(with), Some(without)) => Some(((with - without) / SYNCS as f64 * 1e3).max(0.0)),
-        _ => None,
-    };
-    let _ = timed_shell(&target, &format!("rm -f {file}.s"));
-    done();
+    let fsync = step(quiet, "fsync", || {
+        let loop_of = |conv: &str| {
+            format!("i=0; while [ $i -lt {SYNCS} ]; do dd if=/dev/zero of={file}.s bs=4096 count=1 {conv} 2>/dev/null; i=$((i+1)); done")
+        };
+        let with = timed_shell(&target, &loop_of("conv=fsync"))?;
+        let without = timed_shell(&target, &loop_of(""))?;
+        let _ = timed_shell(&target, &format!("rm -f {file}.s"));
+        Ok(((with - without) / SYNCS as f64 * 1e3).max(0.0))
+    });
 
     // adb 通道（vsock）：主机上不落盘，量的是通道本身。
-    note("adb 取回");
-    let adb = target.adb(Duration::from_secs(5))?;
-    let started = Instant::now();
-    let pulled = adb.pull(file, &mut std::io::sink())?;
-    let pull = started.elapsed().as_secs_f64();
-    done();
-    note("adb 推送");
-    let started = Instant::now();
-    let pushed = adb.push(&mut std::io::repeat(0x5a).take(mb << 20), file, 0o644, 0)?;
-    let push = started.elapsed().as_secs_f64();
-    done();
-    let _ = adb.shell(&format!("rm -f {file}"));
+    let pull = step(quiet, "adb 取回", || {
+        let adb = target.adb(Duration::from_secs(5))?;
+        let started = Instant::now();
+        let bytes = adb.pull(file, &mut std::io::sink())?;
+        Ok(bytes as f64 / 1048576.0 / started.elapsed().as_secs_f64())
+    });
+    let push = step(quiet, "adb 推送", || {
+        let adb = target.adb(Duration::from_secs(5))?;
+        let started = Instant::now();
+        let bytes = adb.push(&mut std::io::repeat(0x5a).take(mb << 20), file, 0o644, 0)?;
+        Ok(bytes as f64 / 1048576.0 / started.elapsed().as_secs_f64())
+    });
+    let _ = timed_shell(&target, &format!("rm -f {file}"));
 
-    let mibs = |bytes: u64, secs: f64| (bytes as f64 / 1048576.0) / secs;
+    let round = |value: f64, digits: i32| (value * 10f64.powi(digits)).round() / 10f64.powi(digits);
+    let per_sec = |secs: f64| round(mb as f64 / secs, 0);
     let result = json!({
-        "idle_exits_per_sec": exits.round(),
-        "screenshot_ms": (shot * 100.0).round() / 100.0,
-        "touch_to_frame_ms": input.map(|v| (v * 10.0).round() / 10.0),
-        "cpu_loop_ms": (cpu * 1e3).round(),
-        "mem_first_touch_mib_s": memory.map(|(first, _)| first.round()),
-        "mem_rewrite_mib_s": memory.map(|(_, second)| second.round()),
-        "disk_random_read_us": small.map(|secs| (secs * 1e6).round()),
-        "fsync_ms": fsync.map(|ms| (ms * 100.0).round() / 100.0),
-        "disk_write_mib_s": mibs(mb << 20, write).round(),
-        "disk_read_mib_s": mibs(mb << 20, read).round(),
-        "adb_pull_mib_s": mibs(pulled, pull).round(),
-        "adb_push_mib_s": mibs(pushed, push).round(),
+        "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
+        "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
+        "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
+        "mem_first_touch_mib_s": memory.map(|(first, _)| round(first, 0)),
+        "mem_rewrite_mib_s": memory.map(|(_, second)| round(second, 0)),
+        "idle_exits_per_sec": exits.map(|v| round(v, 0)),
+        "screenshot_ms": shot.map(|v| round(v, 2)),
+        "touch_to_frame_ms": input.map(|v| round(v, 1)),
+        "disk_write_mib_s": write.map(per_sec),
+        "disk_read_mib_s": read.map(per_sec),
+        "disk_random_read_us": small.map(|secs| round(secs * 1e6, 0)),
+        "fsync_ms": fsync.map(|ms| round(ms, 2)),
+        "adb_pull_mib_s": pull.map(|v| round(v, 0)),
+        "adb_push_mib_s": push.map(|v| round(v, 0)),
         "size_mib": mb,
     });
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        println!("空闲陷出        每秒 {} 次", result["idle_exits_per_sec"]);
-        println!("截图（取帧）    {} 毫秒", result["screenshot_ms"]);
-        match input {
-            Some(_) => println!("触摸到新画面    {} 毫秒", result["touch_to_frame_ms"]),
-            None => println!("触摸到新画面    没量出来（触摸之后画面没有变化）"),
-        }
-        println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", result["cpu_loop_ms"]);
-        match memory {
-            Some(_) => println!(
-                "内存写入        首次 {} MiB/s，再次 {} MiB/s（256 MiB）",
-                result["mem_first_touch_mib_s"], result["mem_rewrite_mib_s"]
-            ),
-            None => println!("内存写入        没量出来"),
-        }
-        println!("磁盘顺序写      {} MiB/s（{mb} MiB，含 fsync）", result["disk_write_mib_s"]);
-        println!("磁盘顺序读      {} MiB/s（清过页缓存）", result["disk_read_mib_s"]);
-        match small {
-            Some(_) => println!("磁盘随机读      每次 {} 微秒（读盘往返）", result["disk_random_read_us"]),
-            None => println!("磁盘随机读      没量出来"),
-        }
-        match fsync {
-            Some(_) => println!("fsync           每次 {} 毫秒", result["fsync_ms"]),
-            None => println!("fsync           没量出来"),
-        }
-        println!("adb 取回        {} MiB/s", result["adb_pull_mib_s"]);
-        println!("adb 推送        {} MiB/s", result["adb_push_mib_s"]);
+        return Ok(0);
     }
+    let show = |key: &str| match &result[key] {
+        Value::Null => "没量出来".to_string(),
+        value => value.to_string(),
+    };
+    println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));
+    println!("陷出往返        {} 微秒（其中 VMM 处理 {} 微秒）", show("exit_round_trip_us"), show("exit_vmm_us"));
+    println!("内存写入        首次 {} MiB/s，再次 {} MiB/s（256 MiB）", show("mem_first_touch_mib_s"), show("mem_rewrite_mib_s"));
+    println!("空闲陷出        每秒 {} 次", show("idle_exits_per_sec"));
+    println!("截图（取帧）    {} 毫秒", show("screenshot_ms"));
+    println!("触摸到新画面    {} 毫秒", show("touch_to_frame_ms"));
+    println!("磁盘顺序写      {} MiB/s（{mb} MiB，含 fsync）", show("disk_write_mib_s"));
+    println!("磁盘顺序读      {} MiB/s（清过页缓存）", show("disk_read_mib_s"));
+    println!("磁盘随机读      每次 {} 微秒（读盘往返）", show("disk_random_read_us"));
+    println!("fsync           每次 {} 毫秒", show("fsync_ms"));
+    println!("adb 取回        {} MiB/s", show("adb_pull_mib_s"));
+    println!("adb 推送        {} MiB/s", show("adb_push_mib_s"));
     Ok(0)
 }
 

@@ -141,7 +141,13 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
                 let info = control.call(&Request::Info)?.json;
                 Ok(vec![text(format!(
                     "在运行，{}。屏幕 {}x{}，adb 地址 {}。",
-                    if info["ready"] == true { "安卓已经开机完成" } else { "安卓还在开机" },
+                    if info["ready"] == true {
+                        "安卓已经开机完成"
+                    } else if info["booted"] == true {
+                        "安卓桌面已经可用，网络还在连"
+                    } else {
+                        "安卓还在开机"
+                    },
                     info["width"],
                     info["height"],
                     info["adb"].as_str().unwrap_or("（没开）"),

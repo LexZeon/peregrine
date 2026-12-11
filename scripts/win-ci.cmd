@@ -57,11 +57,15 @@ echo FETCH_EXIT=%ERRORLEVEL%
 echo == boot
 rem A fresh instance every time, so one run cannot be affected by what an earlier one left behind.
 if exist "%INST%" rmdir /s /q "%INST%"
+set PEREGRINE_MMIO_PROFILE=1
 start "" /b cmd /c "%EXE% --instance "%INST%" boot --quiet --no-serial-logcat --timeout 900 --stats > "%TEMP%\peregrine-boot.log" 2>&1"
+set PEREGRINE_MMIO_PROFILE=
 %EXE% --instance "%INST%" wait-boot --timeout 300
 echo WAITBOOT_EXIT=%ERRORLEVEL%
 %EXE% --instance "%INST%" shell "getprop ro.build.fingerprint; getprop sys.boot_completed; cmd wifi status | grep 'Wifi is'; ping -c 2 -W 3 1.1.1.1 | tail -2"
 echo SHELL_EXIT=%ERRORLEVEL%
+echo == guest info
+%EXE% --instance "%INST%" shell "nproc; grep -m1 -E 'BogoMIPS|Features' /proc/cpuinfo | cut -c1-150; grep -E 'MemTotal|MemFree' /proc/meminfo; head -1 /proc/interrupts | cut -c1-60; grep -E 'arch_timer|IPI0|IPI1' /proc/interrupts | cut -c1-110"
 echo == boot timeline
 %EXE% --instance "%INST%" shell "cat /proc/uptime; getprop | grep -E 'boottime.(init|zygote|surfaceflinger|adbd|vold)]'; logcat -d -b events | grep -E 'boot_progress|bootanim' | cut -c1-110"
 if not exist "%OUT%" mkdir "%OUT%"

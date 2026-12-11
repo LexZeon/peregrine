@@ -5,7 +5,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use peregrine_hv::{MemPerm, Reg, VcpuExit, Vm, VmConfig};
 
@@ -152,6 +152,9 @@ pub struct Stats {
     pub hypercalls: AtomicU64,
     pub wfi: AtomicU64,
     pub other: AtomicU64,
+    /// VMM 处理陷出一共花了多少纳秒（从 hypervisor 把控制权交回来，到再次进入客户机）。
+    /// 除以陷出次数就是我们这一侧每次陷出的开销；客户机看到的往返时间减去它，是 hypervisor 那一侧的。
+    pub handler_nanos: AtomicU64,
     /// 按地址统计的 MMIO 访问次数：(地址, 是否写) → 次数。
     /// 只在环境变量 `PEREGRINE_MMIO_PROFILE` 非空时才记，用来找出陷出都花在哪个寄存器上。
     profile: Option<Mutex<HashMap<(u64, bool), u64>>>,
@@ -521,6 +524,7 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
                     return;
                 }
             };
+            let returned = Instant::now();
             match exit {
                 VcpuExit::MmioRead { addr, len } => {
                     shared.stats.record_mmio(addr, false);
@@ -580,6 +584,7 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
                     return;
                 }
             }
+            shared.stats.handler_nanos.fetch_add(returned.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     }
 }

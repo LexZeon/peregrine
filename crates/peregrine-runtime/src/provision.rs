@@ -8,7 +8,7 @@
 //!   是空闲时陷出的最大来源；日志仍然可以随时用 `logcat` 命令通过 adb 取。
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -65,26 +65,36 @@ const RETRY: Duration = Duration::from_millis(250);
 /// 整备做完以后最多再等网络多久。
 const NETWORK_WAIT: Duration = Duration::from_secs(20);
 
-/// 在后台等安卓启动完成，然后执行整备命令，做完把 `ready` 置真。虚拟机没了就不等了。
+/// 安卓开机完成、开机整备也做完了：桌面可以用了。
+pub const STAGE_BOOTED: u8 = 1;
+/// 在上一级的基础上网络也通了（没配网络，或者等了 [`NETWORK_WAIT`] 还没通，也算到这一级）。
+pub const STAGE_READY: u8 = 2;
+
+/// 在后台等安卓启动完成，然后执行整备命令，每到一级就更新 `stage`。虚拟机没了就不等了。
 ///
-/// `ready` 是给外面看的「可以用了」：安卓开机完成，而且该做的整备都做完了。
+/// 联网比桌面晚大约 4 秒，而且省不掉：安卓内核里的虚拟 Wi-Fi 驱动（virt_wifi）把「扫描」
+/// 和「连接」各模拟成固定的 2 秒。所以分成两级报告，不把这 4 秒算进开机时间。
 pub(crate) fn spawn(
     provision: Provision,
     machine: Weak<Machine>,
     adb: SocketAddr,
-    ready: Arc<AtomicBool>,
+    stage: Arc<AtomicU8>,
 ) -> std::io::Result<()> {
     let script = provision.script();
     std::thread::Builder::new().name("provision".into()).spawn(move || {
         let started = Instant::now();
         while machine.strong_count() > 0 && started.elapsed() < BOOT_TIMEOUT {
             if let Some(adb) = try_once(adb, script.as_deref()) {
-                // 「可以用了」包括能上网：不然紧跟着的第一条联网命令会失败。
-                if provision.connect_wifi && !wait_for_network(&adb) {
-                    log::warn!("等了 {} 秒安卓还没连上网", NETWORK_WAIT.as_secs());
+                log::info!("安卓桌面可用（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
+                stage.store(STAGE_BOOTED, Ordering::Release);
+                if provision.connect_wifi {
+                    if wait_for_network(&adb) {
+                        log::info!("安卓已联网（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
+                    } else {
+                        log::warn!("等了 {} 秒安卓还没连上网", NETWORK_WAIT.as_secs());
+                    }
                 }
-                log::info!("安卓已就绪（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
-                ready.store(true, Ordering::Release);
+                stage.store(STAGE_READY, Ordering::Release);
                 return;
             }
             std::thread::sleep(RETRY);

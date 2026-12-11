@@ -82,11 +82,14 @@ pub enum Ctl {
         #[arg(long)]
         force: bool,
     },
-    /// 等安卓启动完成
+    /// 等安卓启动完成：桌面可用，网络也通了
     WaitBoot {
         /// 最多等多少秒
         #[arg(long, default_value_t = 180)]
         timeout: u64,
+        /// 桌面可用就返回，不等联网（联网比桌面晚大约 4 秒）
+        #[arg(long)]
+        no_network: bool,
     },
     /// 在安卓里执行一条 shell 命令
     Shell {
@@ -159,7 +162,9 @@ pub(crate) enum State {
     NotRunning,
     /// 虚拟机在跑，安卓还在开机。
     Booting,
-    /// 安卓开机完成，开机整备（关锁屏、连 Wi-Fi……）也做完了。
+    /// 安卓开机完成，开机整备（关锁屏……）也做完了：桌面可以用了，网络还没通。
+    Booted,
+    /// 网络也通了。
     Ready,
 }
 
@@ -167,6 +172,7 @@ pub(crate) fn state(target: &Target) -> State {
     let Ok(mut control) = target.control() else { return State::NotRunning };
     match control.call(&Request::Info) {
         Ok(reply) if reply.json["ready"] == true => State::Ready,
+        Ok(reply) if reply.json["booted"] == true => State::Booted,
         Ok(_) => State::Booting,
         Err(_) => State::NotRunning,
     }
@@ -198,7 +204,7 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             target.control()?.call(&Request::Key { key, action: KeyAction::Tap })?;
         }
         Ctl::Stop { force } => stop(&target, force)?,
-        Ctl::WaitBoot { timeout } => return wait_boot(&target, Duration::from_secs(timeout)),
+        Ctl::WaitBoot { timeout, no_network } => return wait_boot(&target, Duration::from_secs(timeout), !no_network),
         Ctl::Shell { command } => {
             let adb = target.adb(Duration::from_secs(5))?;
             let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
@@ -244,20 +250,35 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
     Ok(0)
 }
 
-/// 等到安卓可以用了：开机完成，开机整备也做完了。
+/// 等到安卓可以用了：开机完成，开机整备也做完了；`network` 为真时还要等网络通。
 ///
 /// 可以紧跟在后台启动的 `peregrine boot` 后面调用：虚拟机还没来得及登记自己时接着等，
 /// 不算错；但它出现过又没了（启动失败、被停掉），就不再等。
-fn wait_boot(target: &Target, timeout: Duration) -> Result<i32> {
+fn wait_boot(target: &Target, timeout: Duration, network: bool) -> Result<i32> {
     let started = Instant::now();
     let mut seen = false;
+    let mut desktop = None;
     loop {
-        match state(target) {
+        let now = state(target);
+        if matches!(now, State::Booted | State::Ready) && desktop.is_none() {
+            desktop = Some(started.elapsed().as_secs_f64());
+        }
+        match now {
             State::Ready => {
-                println!("安卓已启动完成（等了 {:.1} 秒）", started.elapsed().as_secs_f64());
+                let total = started.elapsed().as_secs_f64();
+                match desktop {
+                    Some(desktop) if total - desktop > 0.3 => {
+                        println!("安卓已启动完成（等了 {total:.1} 秒：桌面 {desktop:.1} 秒，联网又 {:.1} 秒）", total - desktop)
+                    }
+                    _ => println!("安卓已启动完成（等了 {total:.1} 秒）"),
+                }
                 return Ok(0);
             }
-            State::Booting => seen = true,
+            State::Booted if !network => {
+                println!("安卓桌面可用（等了 {:.1} 秒，没有等联网）", started.elapsed().as_secs_f64());
+                return Ok(0);
+            }
+            State::Booting | State::Booted => seen = true,
             State::NotRunning if seen => bail!("虚拟机退出了，安卓没有启动完"),
             State::NotRunning => {}
         }
