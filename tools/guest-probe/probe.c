@@ -15,13 +15,19 @@
  *   cntvct   读 100 万次虚拟计数器（CNTVCT_EL0，取时间都靠它）：正常几纳秒；hypervisor 拦截
  *            这条指令的话要微秒级，而且我们的 VMM 看不到这种陷出
  *   wfe      100 万次 sevl + wfe（自旋锁等待用的指令）：hypervisor 拦截 WFE 的话也会很慢
- *   dc / ic  各 100 万次「dc cvau + dsb」「ic ivau + dsb」，每次换一条缓存行：内核改写自己的代码
- *            （开机时打补丁、打开 static key）每一处都要这样清一遍缓存。hypervisor 拦截缓存
- *            维护指令的话每次要微秒级，开机会因此慢上百毫秒
+ *   dc / ic  各 100 万次「dc cvau + dsb」「ic ivau + dsb」「dc civac + dsb」，每次换一条缓存行：
+ *            内核改写自己的代码时每一处都要清缓存（打开 static key 用前两条，开机打补丁用
+ *            dc civac）。hypervisor 拦截缓存维护指令的话每次要微秒级，开机会因此慢上百毫秒
+ *   icpage   像内核那样清一页（4 KiB）的指令缓存：64 条 ic ivau 再一个 dsb，每页多少纳秒
+ *   xfault   往 /data/local/tmp 写一个 64 MiB 的文件，按可执行映射、每页读一个字节：第一次
+ *            要缺页并且内核要替每页清一遍指令缓存（安卓开机时每一页第一次执行的代码都这样），
+ *            xrefault 是马上再映射一遍（这次不用清了），rfault 是只读映射；
+ *            xfault - xrefault 就是每页清指令缓存的真实代价
  *
  * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
  * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"fault_ns":…,"refault_ns":…,"pingpong_ns":…,
- *                 "cntvct_ns":…,"wfe_ns":…,"dc_ns":…,"ic_ns":…}
+ *                 "cntvct_ns":…,"wfe_ns":…,"dc_ns":…,"ic_ns":…,"civac_ns":…,"icpage_ns":…,
+ *                 "rfault_ns":…,"xfault_ns":…,"xrefault_ns":…}
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -39,7 +45,7 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 }
 
 enum {
-    SYS_pipe2 = 59, SYS_read = 63, SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113,
+    SYS_unlinkat = 35, SYS_openat = 56, SYS_close = 57, SYS_pipe2 = 59, SYS_read = 63, SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113,
     SYS_sched_setaffinity = 122, SYS_kill = 129, SYS_getppid = 173, SYS_munmap = 215, SYS_clone = 220,
     SYS_mmap = 222,
     SYS_wait4 = 260,
@@ -56,7 +62,7 @@ static u64 now_ns(void) {
     return (u64)ts[0] * 1000000000ul + (u64)ts[1];
 }
 
-static char out[512];
+static char out[1024];
 static int pos;
 static void put(const char *s) { while (*s) out[pos++] = *s++; }
 static void put_num(u64 v) {
@@ -74,6 +80,23 @@ static u64 touch_pages(void) {
     for (u64 off = 0; off < FAULT_BYTES; off += 4096) p[off] = 1;
     u64 ns = (now_ns() - t) / (FAULT_BYTES / 4096);
     sys6(SYS_munmap, (i64)p, FAULT_BYTES, 0, 0, 0, 0);
+    return ns;
+}
+
+#define EXEC_BYTES (64ul << 20)
+static const char exec_path[] = "/data/local/tmp/peregrine-probe-exec";
+static u64 sink;
+
+/* 把文件按 prot 映射进来，每页读一个字节，返回每页多少纳秒（映射失败返回 0）。 */
+static u64 map_touch(i64 fd, i64 prot) {
+    i64 p = sys6(SYS_mmap, 0, EXEC_BYTES, prot, 1 /* SHARED */, fd, 0);
+    if (p < 0 && p > -4096) return 0;
+    u64 sum = 0;
+    u64 t = now_ns();
+    for (u64 off = 0; off < EXEC_BYTES; off += 4096) sum += *(volatile char *)(p + off);
+    u64 ns = (now_ns() - t) / (EXEC_BYTES / 4096);
+    sys6(SYS_munmap, p, EXEC_BYTES, 0, 0, 0, 0);
+    sink ^= sum;
     return ns;
 }
 
@@ -139,6 +162,38 @@ void _start(void) {
     for (u64 i = 0; i < 1000000u; i++)
         __asm__ volatile("ic ivau, %0\n\tdsb ish" ::"r"(lines + (i % (1u << 20)) * 64) : "memory");
     u64 ic = (now_ns() - t0) / 1000000u;
+    t0 = now_ns();
+    for (u64 i = 0; i < 1000000u; i++)
+        __asm__ volatile("dc civac, %0\n\tdsb ish" ::"r"(lines + (i % (1u << 20)) * 64) : "memory");
+    u64 civac = (now_ns() - t0) / 1000000u;
+
+    /* icpage：和内核的 caches_clean_inval_pou 一样，一页 64 条 ic ivau 之后一个 dsb，共 16384 页。 */
+    t0 = now_ns();
+    for (u64 pg = 0; pg < 16384u; pg++) {
+        char *base = lines + pg * 4096;
+        for (u64 l = 0; l < 4096; l += 64) __asm__ volatile("ic ivau, %0" ::"r"(base + l) : "memory");
+        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+    }
+    u64 icpage = (now_ns() - t0) / 16384u;
+
+    /* xfault：新写的文件页第一次以可执行方式映射时，内核要替它清指令缓存。 */
+    u64 rfault = 0, xfault = 0, xrefault = 0;
+    i64 fd = sys6(SYS_openat, -100 /* AT_FDCWD */, (i64)exec_path, 2 | 0x40 | 0x200 /* RDWR|CREAT|TRUNC */, 0600, 0, 0);
+    if (fd >= 0) {
+        u64 done = 0;
+        while (done < EXEC_BYTES) {
+            i64 n = sys6(SYS_write, fd, (i64)lines + (i64)done, (i64)(EXEC_BYTES - done), 0, 0, 0);
+            if (n <= 0) break;
+            done += (u64)n;
+        }
+        if (done == EXEC_BYTES) {
+            rfault = map_touch(fd, 1 /* READ */);
+            xfault = map_touch(fd, 5 /* READ|EXEC */);
+            xrefault = map_touch(fd, 5);
+        }
+        sys6(SYS_close, fd, 0, 0, 0, 0, 0);
+        sys6(SYS_unlinkat, -100, (i64)exec_path, 0, 0, 0, 0);
+    }
 
     /* pingpong：父进程在 0 号核，子进程在 1 号核。 */
     int ab[2], ba[2];
@@ -189,8 +244,18 @@ void _start(void) {
     put_num(dc);
     put(",\"ic_ns\":");
     put_num(ic);
+    put(",\"civac_ns\":");
+    put_num(civac);
+    put(",\"icpage_ns\":");
+    put_num(icpage);
+    put(",\"rfault_ns\":");
+    put_num(rfault);
+    put(",\"xfault_ns\":");
+    put_num(xfault);
+    put(",\"xrefault_ns\":");
+    put_num(xrefault);
     put(",\"check\":");
-    put_num((x ^ v ^ tick) & 0xffff);
+    put_num((x ^ v ^ tick ^ sink) & 0xffff);
     put("}\n");
     sys6(SYS_write, 1, (i64)out, pos, 0, 0, 0);
     sys6(SYS_exit, 0, 0, 0, 0, 0, 0);

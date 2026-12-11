@@ -472,6 +472,11 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "guest_wfe_ns": probe.as_ref().map(|p| p["wfe_ns"].clone()),
         "guest_dc_cvau_ns": probe.as_ref().map(|p| p["dc_ns"].clone()),
         "guest_ic_ivau_ns": probe.as_ref().map(|p| p["ic_ns"].clone()),
+        "guest_dc_civac_ns": probe.as_ref().map(|p| p["civac_ns"].clone()),
+        "guest_ic_page_ns": probe.as_ref().map(|p| p["icpage_ns"].clone()),
+        "guest_read_map_fault_ns": probe.as_ref().map(|p| p["rfault_ns"].clone()),
+        "guest_exec_map_fault_ns": probe.as_ref().map(|p| p["xfault_ns"].clone()),
+        "guest_exec_map_refault_ns": probe.as_ref().map(|p| p["xrefault_ns"].clone()),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -524,9 +529,17 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         show("guest_wfe_ns")
     );
     println!(
-        "清缓存          客户机里 dc cvau 每次 {} 纳秒，ic ivau 每次 {} 纳秒（内核改写自己的代码时每处都要；被拦截的话是微秒级）",
+        "清缓存          客户机里 dc cvau 每次 {} 纳秒，ic ivau {} 纳秒，dc civac {} 纳秒（内核改写自己的代码时每处都要；被拦截的话是微秒级）",
         show("guest_dc_cvau_ns"),
-        show("guest_ic_ivau_ns")
+        show("guest_ic_ivau_ns"),
+        show("guest_dc_civac_ns")
+    );
+    println!(
+        "执行页          像内核那样清一页指令缓存 {} 纳秒；新文件页第一次按可执行映射每页 {} 纳秒（再映射一次 {}，只读映射 {}）",
+        show("guest_ic_page_ns"),
+        show("guest_exec_map_fault_ns"),
+        show("guest_exec_map_refault_ns"),
+        show("guest_read_map_fault_ns")
     );
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("主机读系统镜像  每次 {} 微秒（super.img 里随机读 128 KiB，在系统缓存里）", show("host_image_read_us"));
