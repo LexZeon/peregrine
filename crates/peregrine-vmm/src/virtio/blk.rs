@@ -12,6 +12,7 @@ use super::queue::{Chain, Queue};
 use super::{device_type, read_config_bytes, Activation, VirtioDevice, VirtioIrq};
 use crate::disk::{Disk, IoBuf};
 use crate::mem::GuestMemory;
+use crate::wake::Wake;
 
 const F_SEG_MAX: u64 = 1 << 2;
 const F_RO: u64 = 1 << 5;
@@ -105,8 +106,10 @@ pub mod profile {
 
 struct Worker {
     stop: Arc<AtomicBool>,
-    /// 客户机最近一次通知的时刻（[`profile::now`]），工作线程醒来时取走。
+    /// 客户机最近一次（经过 VMM 的）通知的时刻（[`profile::now`]），工作线程醒来时取走。
+    /// 走门铃的通知不经过 VMM，不计时。
     notified_at: Arc<AtomicU64>,
+    wake: Arc<Wake>,
     handle: JoinHandle<()>,
 }
 
@@ -165,18 +168,27 @@ impl VirtioDevice for Blk {
                 self.workers.push(None);
                 continue;
             }
+            let wake = match Wake::new() {
+                Ok(wake) => Arc::new(wake),
+                Err(e) => {
+                    log::error!("virtio-blk: 创建第 {index} 个队列的唤醒信号失败: {e}");
+                    self.workers.push(None);
+                    continue;
+                }
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let notified_at = Arc::new(AtomicU64::new(0));
             let (disk, id, mem, irq) = (self.disk.clone(), self.id, a.mem.clone(), a.irq.clone());
-            let (flag, notified) = (stop.clone(), notified_at.clone());
+            let (flag, notified, signal) = (stop.clone(), notified_at.clone(), wake.clone());
             let spawned = thread::Builder::new()
                 .name(format!("virtio-blk-{index}"))
                 .spawn(move || {
                     super::prefer_performance_for_io_thread();
-                    run(&*disk, &mem, index as u16, queue, &irq, &flag, &notified, &id)
+                    signal.bind_current_thread();
+                    run(&*disk, &mem, index as u16, queue, &irq, &flag, &notified, &signal, &id)
                 });
             match spawned {
-                Ok(handle) => self.workers.push(Some(Worker { stop, notified_at, handle })),
+                Ok(handle) => self.workers.push(Some(Worker { stop, notified_at, wake, handle })),
                 Err(e) => {
                     log::error!("virtio-blk: 启动第 {index} 个队列的工作线程失败: {e}");
                     self.workers.push(None);
@@ -189,15 +201,19 @@ impl VirtioDevice for Blk {
     fn notify(&mut self, queue: u16) {
         if let Some(Some(w)) = self.workers.get(queue as usize) {
             w.notified_at.store(profile::now(), Ordering::Relaxed);
-            w.handle.thread().unpark();
+            w.wake.signal();
         }
+    }
+
+    fn queue_wake(&self, queue: u16) -> Option<Arc<Wake>> {
+        Some(self.workers.get(queue as usize)?.as_ref()?.wake.clone())
     }
 
     fn reset(&mut self) {
         // 先让所有线程都停下再逐个等，免得一个个串着等。
         for w in self.workers.iter().flatten() {
             w.stop.store(true, Ordering::SeqCst);
-            w.handle.thread().unpark();
+            w.wake.signal();
         }
         for w in self.workers.drain(..).flatten() {
             let _ = w.handle.join();
@@ -220,6 +236,7 @@ fn run(
     irq: &VirtioIrq,
     stop: &AtomicBool,
     notified_at: &AtomicU64,
+    wake: &Wake,
     id: &[u8; 20],
 ) {
     let mut chain = Chain::default();
@@ -271,7 +288,7 @@ fn run(
         if queue.enable_notify(mem).unwrap_or(false) {
             continue;
         }
-        thread::park();
+        wake.wait();
         let at = notified_at.swap(0, Ordering::Relaxed);
         if at != 0 {
             profile::WAKEUPS.fetch_add(1, Ordering::Relaxed);

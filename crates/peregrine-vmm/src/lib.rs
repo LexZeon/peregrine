@@ -14,3 +14,4 @@ pub mod net;
 pub mod pci;
 pub mod sampler;
 pub mod virtio;
+pub mod wake;

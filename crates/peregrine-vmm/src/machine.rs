@@ -24,6 +24,9 @@ use crate::sampler::{PcSampleConfig, PcSampler};
 use crate::virtio::mmio::VirtioMmio;
 use crate::virtio::pci::VirtioPci;
 use crate::virtio::VirtioDevice;
+#[cfg(windows)]
+use crate::wake::Wake;
+use crate::wake::Doorbells;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MachineError {
@@ -389,6 +392,7 @@ impl Machine {
         bus.insert(layout::UART_BASE, layout::UART_SIZE, uart.clone())?;
         bus.insert(layout::RTC_BASE, layout::RTC_SIZE, Arc::new(Pl031::new()))?;
 
+        let doorbells = doorbells_for(&vm);
         let mut slots = Vec::new();
         let mut pci_host = None;
         for (VirtioConfig { device, .. }, pci_slot) in cfg.virtio.into_iter().zip(pci_slots) {
@@ -409,7 +413,10 @@ impl Machine {
                         PciHost::new(layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE, lines)
                     });
                     log::debug!("virtio 设备（类型 {}）挂在 PCI 00:{slot:02x}.0", device.device_type());
-                    let transport = Arc::new(VirtioPci::new(device, mem.clone(), host.intx(slot)?, msi.clone()));
+                    let transport = Arc::new(
+                        VirtioPci::new(device, mem.clone(), host.intx(slot)?, msi.clone())
+                            .with_doorbells(doorbells.clone()),
+                    );
                     host.add_device(slot, transport.config_space(), transport)?;
                 }
             }
@@ -581,6 +588,55 @@ impl Machine {
         }
         for h in handles {
             let _ = h.join();
+        }
+    }
+}
+
+/// 门铃（客户机写 virtio 通知寄存器时由 hypervisor 直接叫醒设备的工作线程，不陷出）。只有 WHPX 有；
+/// 环境变量 `PEREGRINE_DOORBELL=0` 时不用（对照试验用）。
+#[cfg(windows)]
+fn doorbells_for(vm: &Arc<Vm>) -> Option<Arc<dyn Doorbells>> {
+    if std::env::var("PEREGRINE_DOORBELL").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    Some(Arc::new(WhpxDoorbells { vm: Arc::downgrade(vm), registered: AtomicU64::new(0), failed: AtomicBool::new(false) }))
+}
+
+#[cfg(not(windows))]
+fn doorbells_for(_vm: &Arc<Vm>) -> Option<Arc<dyn Doorbells>> {
+    None
+}
+
+#[cfg(windows)]
+struct WhpxDoorbells {
+    /// 不延长虚拟机的寿命（设备活得比 `Shared` 里的那份久）。
+    vm: std::sync::Weak<Vm>,
+    registered: AtomicU64,
+    /// 失败只报一次，之后不再试（每个地址都会照旧陷出）。
+    failed: AtomicBool,
+}
+
+#[cfg(windows)]
+impl Doorbells for WhpxDoorbells {
+    fn register(&self, gpa: u64, wake: &Arc<Wake>) -> Option<Box<dyn Send>> {
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let vm = self.vm.upgrade()?;
+        match vm.doorbell(gpa, wake.raw_event()) {
+            Ok(bell) => {
+                if self.registered.fetch_add(1, Ordering::Relaxed) == 0 {
+                    log::info!("virtio 通知改走门铃（第一个在 {gpa:#x}），不再陷出");
+                }
+                // 先撤销登记（元组按顺序丢），再放开事件。
+                Some(Box::new((bell, wake.clone())))
+            }
+            Err(e) => {
+                if !self.failed.swap(true, Ordering::Relaxed) {
+                    log::info!("登记门铃失败（{e}），virtio 通知照旧陷出");
+                }
+                None
+            }
         }
     }
 }

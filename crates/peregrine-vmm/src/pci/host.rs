@@ -187,14 +187,18 @@ struct State {
 impl State {
     fn remap(&mut self, inner: &Inner) {
         self.map.clear();
+        let mut decoded = Vec::new();
         for (config, device) in self.configs.iter().zip(&inner.devices) {
             let (Some(config), Some(device)) = (config, device) else { continue };
+            decoded.clear();
             for (bar, base, size) in config.decoded_bars() {
                 // 窗口之外的地址总线不会交给我们，登记了也访问不到。
                 if base >= inner.window_base && base + size <= inner.window_base + inner.window_size {
                     self.map.push(Mapping { base, size, bar, device: device.clone() });
+                    decoded.push((bar, base));
                 }
             }
+            device.bars_decoded(&decoded);
         }
         self.map.sort_by_key(|m| m.base);
     }

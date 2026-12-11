@@ -327,6 +327,10 @@ impl Vm {
             self.partition.cancel_run(index as u32);
         }
     }
+
+    pub(crate) fn partition(&self) -> &Partition {
+        &self.partition
+    }
 }
 
 #[derive(Clone, Copy)]

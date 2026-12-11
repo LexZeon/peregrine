@@ -42,4 +42,9 @@ pub trait PciDevice: Send + Sync {
     /// 客户机写过配置空间之后，主桥把 MSI-X capability 里 Message Control 的当前值转告设备
     /// （只对声明了 MSI-X 的设备调用）。
     fn msix_control(&self, _control: u16) {}
+
+    /// 客户机写过配置空间之后，主桥告诉设备它现在有哪些 BAR 在译码、各在什么地址
+    /// （`(BAR 序号, 客户机物理地址)`；没列出的 BAR 不译码）。设备要在客户机物理地址上做点什么
+    /// （比如登记门铃）时用。
+    fn bars_decoded(&self, _bars: &[(usize, u64)]) {}
 }

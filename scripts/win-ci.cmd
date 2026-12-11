@@ -84,8 +84,6 @@ call :publish
 echo == bench
 %EXE% --instance "%INST%" bench
 echo BENCH_EXIT=%ERRORLEVEL%
-echo == bench with idle host cores kept busy
-%EXE% --instance "%INST%" bench --host-spin 16
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
 echo == boot log
@@ -96,6 +94,7 @@ rem Comparison boots, each on its own fresh instance with one experiment variabl
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
 rem Same again with the vCPU PC sampler on (1 kHz per vCPU); pc-report-pcs-*.txt say where the guest spends its time.
 call :cmpboot pcs PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
+call :cmpboot nobell PEREGRINE_DOORBELL 0 --no-serial-logcat
 exit /b 0
 
 :publish

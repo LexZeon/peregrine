@@ -233,3 +233,54 @@ pub(crate) struct WHV_ADVISE_GPA_RANGE_POPULATE {
     pub AccessType: WHV_MEMORY_ACCESS_TYPE,
 }
 const _: () = assert!(size_of::<WHV_ADVISE_GPA_RANGE_POPULATE>() == 8);
+
+// ---- 门铃（两种架构布局相同） ----
+// 新接口是通知端口（`WHvCreateNotificationPort`，类型选门铃）；旧接口 `WHvRegisterPartitionDoorbellEvent`
+// 已标为过时，但老系统只有它。ARM64 上要 Windows 11 24H2 的 26100.3915 起。
+
+/// `WHV_DOORBELL_MATCH_DATA`：客户机往 `GuestAddress` 写（可选：只认某个值 / 某个宽度）时把事件置位。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WHV_DOORBELL_MATCH_DATA {
+    pub GuestAddress: u64,
+    pub Value: u64,
+    pub Length: u32,
+    /// 位 0 `MatchOnValue`，位 1 `MatchOnLength`。
+    pub Flags: u32,
+}
+const _: () = assert!(size_of::<WHV_DOORBELL_MATCH_DATA>() == 24);
+
+pub(crate) type WHV_NOTIFICATION_PORT_TYPE = i32;
+pub(crate) const WHvNotificationPortTypeDoorbell: WHV_NOTIFICATION_PORT_TYPE = 4;
+
+/// `WHV_NOTIFICATION_PORT_PARAMETERS`：类型、保留字，再是联合体（门铃时是 `WHV_DOORBELL_MATCH_DATA`，
+/// 另一个成员只有 4 字节）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WHV_NOTIFICATION_PORT_PARAMETERS {
+    pub NotificationPortType: WHV_NOTIFICATION_PORT_TYPE,
+    pub Reserved: u32,
+    pub Doorbell: WHV_DOORBELL_MATCH_DATA,
+}
+const _: () = assert!(size_of::<WHV_NOTIFICATION_PORT_PARAMETERS>() == 32);
+
+pub(crate) type WHV_NOTIFICATION_PORT_HANDLE = *mut c_void;
+
+pub(crate) type FnWHvCreateNotificationPort = unsafe extern "system" fn(
+    Partition: WHV_PARTITION_HANDLE,
+    Parameters: *const WHV_NOTIFICATION_PORT_PARAMETERS,
+    EventHandle: *mut c_void,
+    PortHandle: *mut WHV_NOTIFICATION_PORT_HANDLE,
+) -> HRESULT;
+
+pub(crate) type FnWHvDeleteNotificationPort =
+    unsafe extern "system" fn(Partition: WHV_PARTITION_HANDLE, PortHandle: WHV_NOTIFICATION_PORT_HANDLE) -> HRESULT;
+
+pub(crate) type FnWHvRegisterPartitionDoorbellEvent = unsafe extern "system" fn(
+    Partition: WHV_PARTITION_HANDLE,
+    MatchData: *const WHV_DOORBELL_MATCH_DATA,
+    EventHandle: *mut c_void,
+) -> HRESULT;
+
+pub(crate) type FnWHvUnregisterPartitionDoorbellEvent =
+    unsafe extern "system" fn(Partition: WHV_PARTITION_HANDLE, MatchData: *const WHV_DOORBELL_MATCH_DATA) -> HRESULT;

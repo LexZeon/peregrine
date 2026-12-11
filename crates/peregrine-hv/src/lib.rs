@@ -20,7 +20,7 @@ pub use hvf::{Vcpu, Vm};
 #[cfg(windows)]
 mod whpx;
 #[cfg(windows)]
-pub use whpx::{Vcpu, Vm};
+pub use whpx::{Doorbell, Vcpu, Vm};
 
 // x86 MMIO 指令解码是纯逻辑，测试时在任何主机上都编译，方便在 macOS 上跑单元测试。
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]

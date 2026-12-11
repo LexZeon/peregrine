@@ -27,6 +27,7 @@ use crate::mem::GuestMemory;
 use crate::pci::config::CAP_ID_VENDOR;
 use crate::pci::msix::{self, Msix, MsiSink};
 use crate::pci::{ConfigSpace, Ids, PciDevice};
+use crate::wake::Doorbells;
 
 const VENDOR_ID: u16 = 0x1af4;
 /// 现代设备的设备号是这个基数加 virtio 设备类型。
@@ -96,6 +97,10 @@ struct State {
     queues: Vec<QueueRegs>,
     status: u32,
     activated: bool,
+    /// BAR0 当前的客户机物理地址（不译码时为 `None`），主桥告诉我们的。
+    bar0: Option<u64>,
+    /// 已登记的门铃（见 [`VirtioPci::with_doorbells`]），丢掉即撤销。
+    bells: Vec<Box<dyn Send>>,
 }
 
 pub struct VirtioPci {
@@ -105,6 +110,7 @@ pub struct VirtioPci {
     mem: GuestMemory,
     device_type: u32,
     queue_max: Vec<u16>,
+    doorbells: Option<Arc<dyn Doorbells>>,
 }
 
 /// 复位后的队列寄存器：长度从上限开始，驱动只能往小了改。
@@ -147,8 +153,32 @@ impl VirtioPci {
                 queues: fresh_queues(&queue_max),
                 status: 0,
                 activated: false,
+                bar0: None,
+                bells: Vec::new(),
             }),
             queue_max,
+            doorbells: None,
+        }
+    }
+
+    /// 设备激活后，把「只是拍醒工作线程」的队列（见 [`VirtioDevice::queue_wake`]）的通知地址登记成门铃：
+    /// 客户机的通知不再陷出到 VMM。
+    pub fn with_doorbells(mut self, doorbells: Option<Arc<dyn Doorbells>>) -> VirtioPci {
+        self.doorbells = doorbells;
+        self
+    }
+
+    /// 按当前的激活状态和 BAR0 地址重新登记门铃。
+    fn ring_doorbells(&self, s: &mut State) {
+        s.bells.clear();
+        let (Some(doorbells), Some(base), true) = (&self.doorbells, s.bar0, s.activated) else { return };
+        for queue in 0..self.queue_max.len() as u16 {
+            if let Some(wake) = s.device.queue_wake(queue) {
+                let gpa = base + NOTIFY_OFFSET + queue as u64 * NOTIFY_MULTIPLIER as u64;
+                if let Some(bell) = doorbells.register(gpa, &wake) {
+                    s.bells.push(bell);
+                }
+            }
         }
     }
 
@@ -194,6 +224,8 @@ impl VirtioPci {
     }
 
     fn reset(&self, s: &mut State) {
+        // 先撤销门铃，再让设备放掉工作线程和它们的唤醒信号。
+        s.bells.clear();
         if s.activated {
             s.device.reset();
         }
@@ -224,6 +256,7 @@ impl VirtioPci {
             features: s.driver_features,
         });
         s.activated = true;
+        self.ring_doorbells(s);
     }
 
     fn read_common(&self, offset: u64) -> u32 {
@@ -371,6 +404,15 @@ impl VirtioPci {
 }
 
 impl PciDevice for VirtioPci {
+    fn bars_decoded(&self, bars: &[(usize, u64)]) {
+        let base = bars.iter().find(|(bar, _)| *bar == BAR).map(|&(_, base)| base);
+        let mut s = self.state.lock().unwrap();
+        if s.bar0 != base {
+            s.bar0 = base;
+            self.ring_doorbells(&mut s);
+        }
+    }
+
     fn msix_control(&self, control: u16) {
         if let Some(m) = &self.msix {
             m.table.set_control(control);

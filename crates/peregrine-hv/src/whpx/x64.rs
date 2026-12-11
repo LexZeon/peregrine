@@ -264,6 +264,10 @@ impl Vm {
             self.partition.cancel_run(index as u32);
         }
     }
+
+    pub(crate) fn partition(&self) -> &Partition {
+        &self.partition
+    }
 }
 
 /// 一次需要 VMM 给出结果才能完成的退出。`next_rip` 是完成后要写回的 RIP。

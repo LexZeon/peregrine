@@ -5,13 +5,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::Arc;
 
 use super::queue::{Chain, Queue};
 use super::worker::Worker;
 use super::{device_type, edid, read_config_bytes, Activation, VirtioDevice, VirtioIrq};
 use crate::display::{Display, Rect};
 use crate::mem::GuestMemory;
+use crate::wake::Wake;
 
 const F_EDID: u64 = 1 << 1;
 
@@ -170,7 +171,7 @@ impl VirtioDevice for Gpu {
             response: Vec::new(),
         };
         let irq = a.irq;
-        self.worker = Worker::spawn("virtio-gpu", move |stop| run(state, control, cursor, &irq, stop));
+        self.worker = Worker::spawn("virtio-gpu", move |stop, wake| run(state, control, cursor, &irq, stop, wake));
     }
 
     #[inline]
@@ -178,6 +179,10 @@ impl VirtioDevice for Gpu {
         if let Some(w) = &self.worker {
             w.wake();
         }
+    }
+
+    fn queue_wake(&self, _queue: u16) -> Option<Arc<Wake>> {
+        self.worker.as_ref().map(|w| w.signal().clone())
     }
 
     fn reset(&mut self) {
@@ -193,7 +198,7 @@ impl Drop for Gpu {
     }
 }
 
-fn run(mut state: State, mut control: Queue, mut cursor: Queue, irq: &VirtioIrq, stop: &AtomicBool) {
+fn run(mut state: State, mut control: Queue, mut cursor: Queue, irq: &VirtioIrq, stop: &AtomicBool, wake: &Wake) {
     let mem = state.mem.clone();
     let mut chain = Chain::default();
     loop {
@@ -232,7 +237,7 @@ fn run(mut state: State, mut control: Queue, mut cursor: Queue, irq: &VirtioIrq,
         if more_control || more_cursor {
             continue;
         }
-        thread::park();
+        wake.wait();
     }
 }
 

@@ -125,6 +125,11 @@ whp_api! {
     optional {
         WHvRequestInterrupt: FnWHvRequestInterrupt,
         WHvAdviseGpaRange: FnWHvAdviseGpaRange,
+        // 门铃：新接口和过时的旧接口，有哪个用哪个。
+        WHvCreateNotificationPort: FnWHvCreateNotificationPort,
+        WHvDeleteNotificationPort: FnWHvDeleteNotificationPort,
+        WHvRegisterPartitionDoorbellEvent: FnWHvRegisterPartitionDoorbellEvent,
+        WHvUnregisterPartitionDoorbellEvent: FnWHvUnregisterPartitionDoorbellEvent,
     }
 }
 
@@ -241,6 +246,40 @@ pub(crate) fn check(op: &'static str, hr: HRESULT) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 
 /// 一个 WHP 分区。析构时删除分区。
+/// 已登记的门铃，撤销时要用。
+pub(crate) enum DoorbellToken {
+    Port(WHV_NOTIFICATION_PORT_HANDLE),
+    Match(WHV_DOORBELL_MATCH_DATA),
+}
+
+/// 门铃：丢掉时撤销登记。见 [`Vm::doorbell`]。不延长虚拟机的寿命：虚拟机先没了的话，门铃随分区一起消失。
+pub struct Doorbell {
+    vm: std::sync::Weak<Vm>,
+    token: DoorbellToken,
+}
+
+// SAFETY：端口句柄和分区句柄一样不绑定线程，撤销可以在任何线程做。
+unsafe impl Send for Doorbell {}
+unsafe impl Sync for Doorbell {}
+
+impl Drop for Doorbell {
+    fn drop(&mut self) {
+        if let Some(vm) = self.vm.upgrade() {
+            vm.partition().remove_doorbell(&self.token);
+        }
+    }
+}
+
+impl Vm {
+    /// 登记门铃：客户机往 `gpa`（没有映射内存的地址）写任何值时，hypervisor 直接把 `event`
+    /// （Win32 事件句柄）置位并跳过那条写指令，vCPU 不退出到 VMM。返回值丢掉时撤销；
+    /// 调用方要保证事件句柄活得比返回值久。
+    pub fn doorbell(self: &std::sync::Arc<Self>, gpa: u64, event: std::os::windows::io::RawHandle) -> Result<Doorbell> {
+        let token = self.partition().add_doorbell(gpa, event)?;
+        Ok(Doorbell { vm: std::sync::Arc::downgrade(self), token })
+    }
+}
+
 pub(crate) struct Partition {
     pub(crate) api: &'static Api,
     pub(crate) handle: WHV_PARTITION_HANDLE,
@@ -463,6 +502,48 @@ impl Partition {
             ONCE.call_once(|| log::info!("钉住客户机内存失败：{:#x}", pinned as u32));
         }
         Ok(true)
+    }
+
+    /// 登记一个门铃：客户机往 `gpa` 写任何值（任何宽度）时，hypervisor 自己把 `event` 置位、跳过那条
+    /// 指令，不退出到 VMM。先试通知端口，没有再用旧接口。
+    pub(crate) fn add_doorbell(&self, gpa: u64, event: *mut c_void) -> Result<DoorbellToken> {
+        let data = WHV_DOORBELL_MATCH_DATA { GuestAddress: gpa, ..Default::default() };
+        let mut first_error = None;
+        if let (Some(create), Some(_)) = (self.api.WHvCreateNotificationPort, self.api.WHvDeleteNotificationPort) {
+            let params = WHV_NOTIFICATION_PORT_PARAMETERS {
+                NotificationPortType: WHvNotificationPortTypeDoorbell,
+                Reserved: 0,
+                Doorbell: data,
+            };
+            let mut port: WHV_NOTIFICATION_PORT_HANDLE = ptr::null_mut();
+            match check("WHvCreateNotificationPort", unsafe { create(self.handle, &params, event, &mut port) }) {
+                Ok(()) => return Ok(DoorbellToken::Port(port)),
+                Err(e) => first_error = Some(e),
+            }
+        }
+        if let (Some(register), Some(_)) =
+            (self.api.WHvRegisterPartitionDoorbellEvent, self.api.WHvUnregisterPartitionDoorbellEvent)
+        {
+            check("WHvRegisterPartitionDoorbellEvent", unsafe { register(self.handle, &data, event) })?;
+            return Ok(DoorbellToken::Match(data));
+        }
+        Err(first_error.unwrap_or_else(|| Error::Unsupported("WinHvPlatform.dll 里没有门铃接口".into())))
+    }
+
+    pub(crate) fn remove_doorbell(&self, token: &DoorbellToken) {
+        let hr = match token {
+            DoorbellToken::Port(port) => match self.api.WHvDeleteNotificationPort {
+                Some(delete) => unsafe { delete(self.handle, *port) },
+                None => return,
+            },
+            DoorbellToken::Match(data) => match self.api.WHvUnregisterPartitionDoorbellEvent {
+                Some(unregister) => unsafe { unregister(self.handle, data) },
+                None => return,
+            },
+        };
+        if hr < 0 {
+            log::warn!("撤销门铃失败: {:#x}", hr as u32);
+        }
     }
 
     pub(crate) fn unmap(&self, gpa: u64, len: usize) -> Result<()> {

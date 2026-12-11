@@ -204,6 +204,13 @@ pub trait VirtioDevice: Send {
     /// 驱动往第 `queue` 个队列里放了新请求。在 vCPU 线程上调用，必须很快返回。
     fn notify(&mut self, queue: u16);
 
+    /// 第 `queue` 个队列的 [`VirtioDevice::notify`] 如果只是拍醒一个工作线程，返回那个线程的唤醒信号：
+    /// 传输层可以把它登记成门铃，客户机的通知就不经过 VMM（于是也不会调用 `notify`）。
+    /// 在 `activate` 之后、下一次 `reset` 之前调用。
+    fn queue_wake(&self, _queue: u16) -> Option<std::sync::Arc<crate::wake::Wake>> {
+        None
+    }
+
     /// 驱动复位设备。必须停掉工作线程、丢弃队列。
     fn reset(&mut self);
 }
