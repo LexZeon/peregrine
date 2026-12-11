@@ -22,6 +22,10 @@ mod whpx;
 #[cfg(windows)]
 pub use whpx::{Vcpu, Vm};
 
+// x86 MMIO 指令解码是纯逻辑，测试时在任何主机上都编译，方便在 macOS 上跑单元测试。
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod x86_mmio;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// 后端 API 返回了错误码。
@@ -65,6 +69,15 @@ pub struct VmConfig {
     pub gic_redist_base: u64,
 }
 
+/// 后端替 VMM 做掉了哪些事。
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    /// PSCI（CPU_ON / CPU_OFF / SYSTEM_OFF / SYSTEM_RESET）由 hypervisor 处理，VMM 不会看到这些调用。
+    /// 为真时：VMM 创建全部 vCPU，只给 0 号核设置启动寄存器，所有 vCPU 线程直接调 run()；
+    /// 从核由后端在创建时置为「等待启动」，客户机关机 / 重启时 run() 返回 Shutdown / Reset。
+    pub psci: bool,
+}
+
 /// 后端实际创建出的中断控制器布局，用来生成设备树。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GicInfo {
@@ -91,6 +104,123 @@ pub enum Reg {
     Pstate,
 }
 
+/// 值是单个 u64 的寄存器：通用寄存器、控制寄存器和启动 / 系统调用相关的几个 MSR。
+/// 段寄存器和描述符表寄存器不是单个 u64，分别用 [`SegReg`] / [`TableReg`] 和
+/// `Vcpu::segment` / `Vcpu::table` 一族方法读写，这样不会出现「寄存器和值的类型对不上」的运行时错误。
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reg {
+    Rax,
+    Rcx,
+    Rdx,
+    Rbx,
+    Rsp,
+    Rbp,
+    Rsi,
+    Rdi,
+    R8,
+    R9,
+    R10,
+    R11,
+    R12,
+    R13,
+    R14,
+    R15,
+    Rip,
+    Rflags,
+    Cr0,
+    Cr2,
+    Cr3,
+    Cr4,
+    Cr8,
+    /// IA32_EFER。
+    Efer,
+    /// IA32_KERNEL_GS_BASE。
+    KernelGsBase,
+    /// IA32_APIC_BASE。
+    ApicBase,
+    /// IA32_PAT。
+    Pat,
+    SysenterCs,
+    SysenterEip,
+    SysenterEsp,
+    Star,
+    Lstar,
+    Cstar,
+    Sfmask,
+    Tsc,
+}
+
+/// 段寄存器（含 LDTR / TR）。
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegReg {
+    Es,
+    Cs,
+    Ss,
+    Ds,
+    Fs,
+    Gs,
+    Ldtr,
+    Tr,
+}
+
+/// 段寄存器的值（选择子加上隐藏的描述符缓存）。
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segment {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    /// 描述符属性，位序与 GDT 描述符的 flags 相同：
+    /// Type 位 0..=3、S 位 4、DPL 位 5..=6、P 位 7、AVL 位 12、L 位 13、D/B 位 14、G 位 15。
+    /// 例如 64 位代码段是 `0xA09B`，平坦数据段是 `0xC093`。
+    pub attributes: u16,
+}
+
+/// 描述符表寄存器。
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableReg {
+    Idtr,
+    Gdtr,
+}
+
+/// 描述符表寄存器的值。
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescriptorTable {
+    pub base: u64,
+    pub limit: u16,
+}
+
+/// x86_64：交给内核态 LAPIC 投递的一次中断请求（IOAPIC 重定向表项和 MSI 都翻译成它）。
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterruptRequest {
+    pub kind: InterruptKind,
+    /// 目的地是逻辑 APIC ID（否则是物理 APIC ID）。
+    pub logical_destination: bool,
+    /// 电平触发（否则是边沿触发）。电平触发的中断在客户机 EOI 时产生 [`VcpuExit::ApicEoi`]。
+    pub level_triggered: bool,
+    /// 目的 APIC ID。vCPU 序号就是它的 APIC ID。
+    pub destination: u32,
+    pub vector: u8,
+}
+
+/// x86_64：中断投递方式（APIC delivery mode）。
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptKind {
+    Fixed,
+    LowestPriority,
+    Nmi,
+    Init,
+    Sipi,
+    /// LINT1（通常接 NMI）。
+    LocalInt1,
+}
+
 /// vCPU 从客户机退出到 VMM 的原因。
 ///
 /// 后端会在内部消化掉不需要设备模型参与的退出（例如被陷入的调试寄存器访问），
@@ -106,6 +236,21 @@ pub enum VcpuExit {
     IoIn { port: u16, len: u8 },
     /// x86：端口写。
     IoOut { port: u16, len: u8, data: u32 },
+    /// x86_64：客户机执行了 CPUID，且该叶子在 `Vm::set_cpuid_exits` 设置的列表里。
+    /// `eax..edx` 是 hypervisor 算出的默认结果；VMM 按需改写后调用 `Vcpu::complete_cpuid`。
+    #[cfg(target_arch = "x86_64")]
+    Cpuid { leaf: u32, subleaf: u32, eax: u32, ebx: u32, ecx: u32, edx: u32 },
+    /// x86_64：客户机读了 hypervisor 不认识的 MSR。完成后调用 `Vcpu::complete_msr_read`，
+    /// 或者用 `Vcpu::inject_exception` 注入 #GP。
+    #[cfg(target_arch = "x86_64")]
+    MsrRead { msr: u32 },
+    /// x86_64：客户机写了 hypervisor 不认识的 MSR。完成后调用 `Vcpu::complete_msr_write`，
+    /// 或者用 `Vcpu::inject_exception` 注入 #GP。
+    #[cfg(target_arch = "x86_64")]
+    MsrWrite { msr: u32, value: u64 },
+    /// x86_64：客户机对一个电平触发的中断做了 EOI，用户态 IOAPIC 据此重新评估中断线。
+    #[cfg(target_arch = "x86_64")]
+    ApicEoi { vector: u8 },
     /// aarch64：HVC/SMC（PSCI / SMCCC）。参数在 X0..X3，返回值写回 X0。
     Hypercall,
     /// 客户机在等中断（WFI / HLT），而后端没有在内核里替我们等。
