@@ -10,8 +10,11 @@ Peregrine 是一个用 Rust 从零写的安卓模拟器（自研 VMM），支持
 **macOS（Apple Silicon，macOS 15+）**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all
+curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all --with-image
 ```
+
+`--with-image`（Windows 是 `-WithImage`）让脚本装完顺便下载安卓系统镜像（约 1.3 GB），之后 `peregrine boot --quiet`
+或 `peregrine-player` 就能直接启动；不加的话之后单独运行 `peregrine image fetch`。
 
 **Windows 11（x64 或 ARM64），PowerShell**
 
@@ -22,11 +25,11 @@ irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1
 仓库还是私有的时候上面两个地址需要登录才能访问，这时改用已登录的 git 克隆后在仓库里运行同一个脚本：
 
 ```bash
-git clone https://github.com/LexZeon/peregrine.git && sh peregrine/scripts/install.sh --edition all
+git clone https://github.com/LexZeon/peregrine.git && sh peregrine/scripts/install.sh --edition all --with-image
 ```
 
 ```powershell
-git clone https://github.com/LexZeon/peregrine.git; powershell -ExecutionPolicy Bypass -File peregrine\scripts\install.ps1 -Edition all
+git clone https://github.com/LexZeon/peregrine.git; powershell -ExecutionPolicy Bypass -File peregrine\scripts\install.ps1 -Edition all -WithImage
 ```
 
 ### 版本
@@ -42,6 +45,7 @@ git clone https://github.com/LexZeon/peregrine.git; powershell -ExecutionPolicy 
 ### 安装脚本做什么、不做什么
 
 - 只往安装目录写东西（macOS `~/.peregrine`，Windows `%LOCALAPPDATA%\Peregrine`），**不需要管理员权限**。
+  系统镜像（`images/`）和每台安卓的数据（`instances/`）也放在这个目录下。
 - 需要本机已有 Rust 工具链（macOS 还需要 Xcode 命令行工具，Windows 还需要 MSVC 生成工具）；缺了会停下来并给出安装方法，不会擅自安装。
 - macOS 上会给二进制做本机签名并带上虚拟化授权（系统要求）。
 - 不修改 PATH（Windows 加 `-AddToPath` 才改用户 PATH）。

@@ -2,13 +2,19 @@
 
 use std::path::PathBuf;
 
-/// Peregrine 的数据根目录：环境变量 `PEREGRINE_HOME`，没设就是主目录下的 `.peregrine`。
+/// Peregrine 的数据根目录，和安装脚本的安装目录是同一个：环境变量 `PEREGRINE_HOME`；
+/// 没设的话，Windows 上是 `%LOCALAPPDATA%\Peregrine`，其它系统是主目录下的 `.peregrine`。
 pub fn home() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PEREGRINE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = var("PEREGRINE_HOME") {
+        return Some(dir);
     }
-    let base = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(base).join(".peregrine"))
+    if cfg!(windows) {
+        if let Some(local) = var("LOCALAPPDATA") {
+            return Some(local.join("Peregrine"));
+        }
+    }
+    Some(var("HOME").or_else(|| var("USERPROFILE"))?.join(".peregrine"))
 }
 
 /// 默认的系统镜像目录。

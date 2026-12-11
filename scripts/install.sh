@@ -2,7 +2,7 @@
 # Peregrine 安装脚本（macOS，Apple Silicon）。Windows 请用 scripts/install.ps1。
 #
 # 在仓库里运行：
-#   sh scripts/install.sh [--edition dev|player|all] [--prefix 目录]
+#   sh scripts/install.sh [--edition dev|player|all] [--prefix 目录] [--with-image]
 # 不先克隆仓库、一条命令安装：
 #   curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all
 #
@@ -11,6 +11,9 @@
 #   player  只装 peregrine-player（带窗口和游戏键位的播放器）
 #   all     两个都装（默认）
 #
+# --with-image：装完顺便下载安卓系统镜像（约 1.3 GB，来自 AOSP 官方的 ci.android.com），
+# 下完就能直接启动。需要装了 peregrine 命令行（dev 或 all）。
+#
 # 脚本不需要管理员权限，只往 --prefix（默认 ~/.peregrine）里写东西。
 set -eu
 
@@ -18,13 +21,15 @@ EDITION=all
 PREFIX="${PEREGRINE_HOME:-$HOME/.peregrine}"
 REPO="${PEREGRINE_REPO:-https://github.com/LexZeon/peregrine.git}"
 REF="${PEREGRINE_REF:-main}"
+WITH_IMAGE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --edition) EDITION="$2"; shift 2 ;;
         --prefix) PREFIX="$2"; shift 2 ;;
         --ref) REF="$2"; shift 2 ;;
-        -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --with-image) WITH_IMAGE=1; shift ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "未知参数: $1（--help 查看用法）" >&2; exit 2 ;;
     esac
 done
@@ -90,8 +95,19 @@ if [ "$first" = "peregrine" ]; then
     "$PREFIX/bin/peregrine" doctor || die "环境检查没通过，见上面的输出。"
 fi
 
+if [ "$WITH_IMAGE" = 1 ]; then
+    [ "$first" = "peregrine" ] || die "--with-image 需要 peregrine 命令行，请用 --edition dev 或 all。"
+    say "下载安卓系统镜像"
+    PEREGRINE_HOME="$PREFIX" "$PREFIX/bin/peregrine" image fetch
+fi
+
 case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;
     *) printf '\n装好了。把下面这行加进你的 shell 配置（比如 ~/.zshrc）就能直接用命令名：\n    export PATH="%s/bin:$PATH"\n' "$PREFIX" ;;
 esac
 say "完成：$(ls "$PREFIX/bin" | tr '\n' ' ')"
+if [ "$first" = "peregrine" ]; then
+    [ "$WITH_IMAGE" = 1 ] || printf '下一步：peregrine image fetch      下载安卓系统镜像（约 1.3 GB）\n'
+    printf '启动：  peregrine boot --quiet     无界面运行，另开终端用 peregrine shell / screenshot / tap 操作\n'
+fi
+case " $PACKAGES " in *" peregrine-player "*) printf '        peregrine-player           带窗口运行\n' ;; esac

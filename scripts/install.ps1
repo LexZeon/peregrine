@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   在仓库里运行：
-      powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Edition dev|player|all] [-Prefix 目录] [-AddToPath]
+      powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Edition dev|player|all] [-Prefix 目录] [-AddToPath] [-WithImage]
   不先克隆仓库、一条命令安装：
       irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1 | iex
 
@@ -12,6 +12,9 @@
       dev     只装 peregrine（给开发者和 agent 用的命令行）
       player  只装 peregrine-player（带窗口和游戏键位的播放器）
       all     两个都装（默认）
+
+  -WithImage：装完顺便下载安卓系统镜像（约 1.3 GB，来自 AOSP 官方的 ci.android.com），
+  下完就能直接启动。需要装了 peregrine 命令行（dev 或 all）。
 
   脚本不需要管理员权限，只往 -Prefix（默认 %LOCALAPPDATA%\Peregrine）里写东西；
   只有加了 -AddToPath 才会修改当前用户的 PATH。
@@ -22,7 +25,8 @@ param(
     [string]$Edition = 'all',
     [string]$Prefix = $(if ($env:PEREGRINE_HOME) { $env:PEREGRINE_HOME } else { Join-Path $env:LOCALAPPDATA 'Peregrine' }),
     [string]$Ref = $(if ($env:PEREGRINE_REF) { $env:PEREGRINE_REF } else { 'main' }),
-    [switch]$AddToPath
+    [switch]$AddToPath,
+    [switch]$WithImage
 )
 
 $ErrorActionPreference = 'Stop'
@@ -90,6 +94,14 @@ if ($packages -contains 'peregrine') {
     }
 }
 
+if ($WithImage) {
+    if ($packages -notcontains 'peregrine') { throw '-WithImage 需要 peregrine 命令行，请用 -Edition dev 或 all。' }
+    Say '下载安卓系统镜像'
+    $env:PEREGRINE_HOME = $Prefix
+    & (Join-Path $bin 'peregrine.exe') image fetch
+    if ($LASTEXITCODE -ne 0) { throw '镜像下载失败，见上面的输出；之后可以单独运行 peregrine image fetch 重试（会断点续传）。' }
+}
+
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';') -notcontains $bin) {
     if ($AddToPath) {
@@ -100,3 +112,8 @@ if (($userPath -split ';') -notcontains $bin) {
     }
 }
 Say ("完成：" + ((Get-ChildItem $bin -Filter *.exe | ForEach-Object Name) -join ' '))
+if ($packages -contains 'peregrine') {
+    if (-not $WithImage) { Write-Host '下一步：peregrine image fetch      下载安卓系统镜像（约 1.3 GB）' }
+    Write-Host '启动：  peregrine boot --quiet     无界面运行，另开终端用 peregrine shell / screenshot / tap 操作'
+}
+if ($packages -contains 'peregrine-player') { Write-Host '        peregrine-player           带窗口运行' }
