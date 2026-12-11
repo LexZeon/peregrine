@@ -1,0 +1,297 @@
+//! raw 镜像文件，以及各个后端共用的文件读写原语。
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::Path;
+
+use super::{Disk, IoBuf};
+
+/// 直接用一个主机文件（raw 镜像）当磁盘。
+pub struct FileDisk {
+    file: File,
+    size: u64,
+    read_only: bool,
+}
+
+impl FileDisk {
+    pub fn open(path: impl AsRef<Path>, read_only: bool) -> io::Result<FileDisk> {
+        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
+        let size = file.metadata()?.len();
+        Ok(FileDisk { file, size, read_only })
+    }
+
+    /// 打开一块可写的 raw 盘；文件不存在就先建成 `size` 字节的全零稀疏文件。
+    ///
+    /// 给 `userdata`、`metadata`、`misc` 这类「出厂是空的、由安卓自己格式化」的分区用。
+    /// 已经存在的文件原样打开、不改大小：里面是用户的数据，尺寸以文件为准。
+    pub fn open_or_create(path: impl AsRef<Path>, size: u64) -> io::Result<FileDisk> {
+        let file = open_sparse(path.as_ref(), size)?;
+        let size = file.metadata()?.len();
+        Ok(FileDisk { file, size, read_only: false })
+    }
+}
+
+/// 以读写方式打开 `path`；文件不存在（或是上次创建到一半留下的空文件）时，把它建成
+/// `size` 字节的稀疏文件——逻辑上全是零，但不占磁盘空间。
+pub(crate) fn open_sparse(path: &Path, size: u64) -> io::Result<File> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    if file.metadata()?.len() == 0 && size > 0 {
+        // 必须在撑大文件之前标记：NTFS 上没有稀疏标记的文件，撑大时会真的分配空间，
+        // 之后第一次往后面写还要把前面全部填零。不支持稀疏文件的文件系统（exFAT 等）上
+        // 盘照样能用，只是会占满空间，所以这里只警告、不报错。
+        if let Err(e) = os::mark_sparse(&file) {
+            log::warn!("{}: 无法标记为稀疏文件（{e}），它会占用全部 {size} 字节", path.display());
+        }
+        file.set_len(size)?;
+    }
+    Ok(file)
+}
+
+impl Disk for FileDisk {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    unsafe fn read_at(&self, offset: u64, bufs: &[IoBuf]) -> io::Result<()> {
+        rw_all(&self.file, bufs, offset, false)
+    }
+
+    unsafe fn write_at(&self, offset: u64, bufs: &[IoBuf]) -> io::Result<()> {
+        rw_all(&self.file, bufs, offset, true)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        flush(&self.file)
+    }
+}
+
+/// 把一段主机侧的缓冲区读满 / 写完。只给打开镜像、落盘元数据这些冷路径用。
+pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    unsafe { os::rw_all(file, &[IoBuf { ptr: buf.as_mut_ptr(), len: buf.len() }], offset, false) }
+}
+
+pub(crate) fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    unsafe { os::rw_all(file, &[IoBuf { ptr: buf.as_ptr().cast_mut(), len: buf.len() }], offset, true) }
+}
+
+pub(crate) use os::{flush, rw_all};
+
+#[cfg(unix)]
+mod os {
+    use super::IoBuf;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    /// APFS、ext4 等文件系统上，没写过的区域本来就不占空间，不需要额外标记。
+    pub fn mark_sparse(_file: &File) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn check(n: isize) -> Option<io::Result<usize>> {
+        if n >= 0 {
+            return Some(Ok(n as usize));
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            None
+        } else {
+            Some(Err(e))
+        }
+    }
+
+    pub unsafe fn rw_all(file: &File, bufs: &[IoBuf], offset: u64, write: bool) -> io::Result<()> {
+        let fd = file.as_raw_fd();
+        let total: usize = bufs.iter().map(|b| b.len).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        // 快路径：一次系统调用搞定整个请求。
+        let iov = bufs.as_ptr().cast::<libc::iovec>();
+        let first = loop {
+            let n = if write {
+                libc::pwritev(fd, iov, bufs.len() as libc::c_int, offset as libc::off_t)
+            } else {
+                libc::preadv(fd, iov, bufs.len() as libc::c_int, offset as libc::off_t)
+            };
+            if let Some(r) = check(n) {
+                break r?;
+            }
+        };
+        if first == total {
+            return Ok(());
+        }
+        // 慢路径：内核只完成了一部分，逐段补齐。
+        let mut done = first;
+        let mut skip = first;
+        for b in bufs {
+            if skip >= b.len {
+                skip -= b.len;
+                continue;
+            }
+            let mut p = b.ptr.add(skip);
+            let mut left = b.len - skip;
+            skip = 0;
+            while left > 0 {
+                let at = (offset + done as u64) as libc::off_t;
+                let n = if write {
+                    libc::pwrite(fd, p.cast(), left, at)
+                } else {
+                    libc::pread(fd, p.cast(), left, at)
+                };
+                let Some(r) = check(n) else { continue };
+                let r = r?;
+                if r == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                p = p.add(r);
+                left -= r;
+                done += r;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn flush(file: &File) -> io::Result<()> {
+        // 用 fsync 而不是 macOS 上的 F_FULLFSYNC（Rust 的 sync_data 走后者）：后者每次要等
+        // 存储设备清空自己的缓存，慢两个数量级。这里和 QEMU 的默认行为一致。
+        loop {
+            if let Some(r) = check(unsafe { libc::fsync(file.as_raw_fd()) } as isize) {
+                return r.map(|_| ());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::IoBuf;
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::AsRawHandle;
+
+    // 只用到这一个函数，自己声明比为它给 windows-sys 多开两个 feature 省事。
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            device: *mut c_void,
+            control_code: u32,
+            in_buffer: *const c_void,
+            in_size: u32,
+            out_buffer: *mut c_void,
+            out_size: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+
+    /// 让 NTFS 把这个文件当稀疏文件：没写过的区域不分配簇。
+    pub fn mark_sparse(file: &File) -> io::Result<()> {
+        let mut returned = 0u32;
+        // 输入缓冲区留空表示「设为稀疏」；句柄在 `file` 存活期间有效。
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle().cast(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub unsafe fn rw_all(file: &File, bufs: &[IoBuf], mut offset: u64, write: bool) -> io::Result<()> {
+        for b in bufs {
+            let mut done = 0usize;
+            while done < b.len {
+                // 这段内存与客户机共享；系统调用只是把它当作一段原始字节来填充或读取。
+                let n = if write {
+                    file.seek_write(std::slice::from_raw_parts(b.ptr.add(done), b.len - done), offset)?
+                } else {
+                    file.seek_read(std::slice::from_raw_parts_mut(b.ptr.add(done), b.len - done), offset)?
+                };
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                done += n;
+                offset += n as u64;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn flush(file: &File) -> io::Result<()> {
+        file.sync_data()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::testutil::{read_vec, TempDir};
+
+    #[test]
+    fn open_or_create_makes_a_zeroed_disk_and_keeps_existing_data() {
+        let dir = TempDir::new("file-create");
+        // 上级目录不存在也会一并建出来。
+        let path = dir.path().join("instance").join("userdata.img");
+        let size = 1u64 << 30;
+        {
+            let disk = FileDisk::open_or_create(&path, size).unwrap();
+            assert_eq!(disk.size(), size);
+            assert!(!disk.read_only());
+            assert!(read_vec(&disk, size - 8192, 8192).iter().all(|&b| b == 0), "新建的盘读出来全是零");
+            disk.write_all_at(size - 4096, b"tail").unwrap();
+            disk.write_all_at(512, b"head").unwrap();
+            disk.flush().unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!(meta.len(), size);
+            assert!(meta.blocks() * 512 < 1 << 20, "1 GiB 的盘只写了两处，却占了 {} 字节", meta.blocks() * 512);
+        }
+        // 再次打开：数据还在；就算这次要的大小不同，已有的文件也不会被改动。
+        let disk = FileDisk::open_or_create(&path, 4096).unwrap();
+        assert_eq!(disk.size(), size);
+        assert_eq!(read_vec(&disk, 512, 4), b"head");
+        assert_eq!(read_vec(&disk, size - 4096, 4), b"tail");
+        // 只读打开同一个文件。
+        let ro = FileDisk::open(&path, true).unwrap();
+        assert!(ro.read_only());
+        assert_eq!(read_vec(&ro, 512, 4), b"head");
+    }
+
+    #[test]
+    fn host_buffer_helpers_round_trip() {
+        let dir = TempDir::new("file-helpers");
+        let file = open_sparse(&dir.path().join("f.bin"), 8192).unwrap();
+        write_all_at(&file, b"peregrine", 4090).unwrap();
+        let mut buf = [0u8; 9];
+        read_exact_at(&file, &mut buf, 4090).unwrap();
+        assert_eq!(&buf, b"peregrine");
+        // 读到文件末尾之外要报错，而不是悄悄返回一半。
+        let mut past = [0u8; 16];
+        assert!(read_exact_at(&file, &mut past, 8190).is_err());
+        flush(&file).unwrap();
+    }
+}
