@@ -1,0 +1,18 @@
+{
+  "name": "射击游戏模板",
+  "description": "WASD 走位，按 ` 进入鼠标视角，左键开火。坐标是横屏射击手游的常见布局，请按实际游戏的按钮位置调整。",
+  "aspect": 2.2222,
+  "mappings": [
+    { "type": "joystick", "up": "W", "down": "S", "left": "A", "right": "D", "center": { "x": 0.16, "y": 0.72 }, "radius": 0.13, "walk_key": "Ctrl" },
+    { "type": "look", "toggle": "`", "origin": { "x": 0.68, "y": 0.45 }, "sensitivity": 1.0 },
+    { "type": "tap", "key": "MouseLeft", "pos": { "x": 0.88, "y": 0.62 } },
+    { "type": "tap", "key": "MouseRight", "pos": { "x": 0.93, "y": 0.45 } },
+    { "type": "tap", "key": "Space", "pos": { "x": 0.93, "y": 0.78 } },
+    { "type": "tap", "key": "C", "pos": { "x": 0.84, "y": 0.88 } },
+    { "type": "tap", "key": "R", "pos": { "x": 0.78, "y": 0.78 } },
+    { "type": "tap", "key": "F", "pos": { "x": 0.62, "y": 0.55 } },
+    { "type": "tap", "key": "1", "pos": { "x": 0.45, "y": 0.92 } },
+    { "type": "tap", "key": "2", "pos": { "x": 0.55, "y": 0.92 } },
+    { "type": "repeat_tap", "key": "E", "pos": { "x": 0.70, "y": 0.60 }, "interval_ms": 60 }
+  ]
+}

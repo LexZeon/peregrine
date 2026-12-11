@@ -1,0 +1,20 @@
+{
+  "name": "MOBA 模板",
+  "description": "WASD 走位；Q / E / R 是方向性技能：按住后用鼠标指方向，松开释放；空格普攻。坐标是横屏 MOBA 手游的常见布局，请按实际游戏调整。",
+  "aspect": 2.2222,
+  "mappings": [
+    { "type": "joystick", "up": "W", "down": "S", "left": "A", "right": "D", "center": { "x": 0.15, "y": 0.74 }, "radius": 0.12 },
+    { "type": "tap", "key": "Space", "pos": { "x": 0.90, "y": 0.82 } },
+    { "type": "skill", "key": "Q", "pos": { "x": 0.74, "y": 0.86 }, "radius": 0.09 },
+    { "type": "skill", "key": "E", "pos": { "x": 0.80, "y": 0.66 }, "radius": 0.09 },
+    { "type": "skill", "key": "R", "pos": { "x": 0.91, "y": 0.56 }, "radius": 0.09 },
+    { "type": "tap", "key": "F", "pos": { "x": 0.66, "y": 0.90 } },
+    { "type": "tap", "key": "B", "pos": { "x": 0.52, "y": 0.90 } },
+    { "type": "tap", "key": "Tab", "pos": { "x": 0.96, "y": 0.06 } },
+    { "type": "macro", "key": "G", "steps": [
+      { "do": "tap", "pos": { "x": 0.97, "y": 0.30 } },
+      { "do": "wait", "ms": 80 },
+      { "do": "tap", "pos": { "x": 0.97, "y": 0.40 } }
+    ] }
+  ]
+}

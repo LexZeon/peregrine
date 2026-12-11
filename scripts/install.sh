@@ -1,0 +1,97 @@
+#!/bin/sh
+# Peregrine 安装脚本（macOS，Apple Silicon）。Windows 请用 scripts/install.ps1。
+#
+# 在仓库里运行：
+#   sh scripts/install.sh [--edition dev|player|all] [--prefix 目录]
+# 不先克隆仓库、一条命令安装：
+#   curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all
+#
+# 版本（--edition）：
+#   dev     只装 peregrine（给开发者和 agent 用的命令行）
+#   player  只装 peregrine-player（带窗口和游戏键位的播放器）
+#   all     两个都装（默认）
+#
+# 脚本不需要管理员权限，只往 --prefix（默认 ~/.peregrine）里写东西。
+set -eu
+
+EDITION=all
+PREFIX="${PEREGRINE_HOME:-$HOME/.peregrine}"
+REPO="${PEREGRINE_REPO:-https://github.com/LexZeon/peregrine.git}"
+REF="${PEREGRINE_REF:-main}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --edition) EDITION="$2"; shift 2 ;;
+        --prefix) PREFIX="$2"; shift 2 ;;
+        --ref) REF="$2"; shift 2 ;;
+        -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "未知参数: $1（--help 查看用法）" >&2; exit 2 ;;
+    esac
+done
+
+case "$EDITION" in
+    dev) PACKAGES="peregrine" ;;
+    player) PACKAGES="peregrine-player" ;;
+    all) PACKAGES="peregrine peregrine-player" ;;
+    *) echo "--edition 只能是 dev、player 或 all" >&2; exit 2 ;;
+esac
+
+say() { printf '==> %s\n' "$*"; }
+die() { printf '错误: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = "Darwin" ] || die "这个脚本只支持 macOS；Windows 请运行 scripts/install.ps1。"
+[ "$(uname -m)" = "arm64" ] || die "只支持 Apple Silicon（arm64）的 Mac。"
+major=$(sw_vers -productVersion | cut -d. -f1)
+[ "$major" -ge 15 ] || die "需要 macOS 15 或更新版本（当前 $(sw_vers -productVersion)）：内核态中断控制器从 macOS 15 开始提供。"
+
+command -v cargo >/dev/null 2>&1 || die "没有找到 Rust 工具链。请先安装（https://rustup.rs）：
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+装好后重新运行本脚本。"
+command -v codesign >/dev/null 2>&1 || die "没有找到 codesign。请先安装 Xcode 命令行工具：xcode-select --install"
+
+# 源码从哪来：脚本就在仓库里就用这份；否则克隆（或更新）到 PREFIX/src。
+SRC=""
+if [ -f "$0" ]; then
+    here=$(cd "$(dirname "$0")" && pwd)
+    [ -f "$here/../Cargo.toml" ] && SRC=$(cd "$here/.." && pwd)
+fi
+if [ -z "$SRC" ]; then
+    command -v git >/dev/null 2>&1 || die "没有找到 git。"
+    SRC="$PREFIX/src"
+    if [ -d "$SRC/.git" ]; then
+        say "更新源码 $SRC"
+        git -C "$SRC" fetch --quiet origin "$REF"
+        git -C "$SRC" checkout --quiet FETCH_HEAD
+    else
+        say "下载源码到 $SRC"
+        mkdir -p "$PREFIX"
+        git clone --quiet --depth 1 --branch "$REF" "$REPO" "$SRC"
+    fi
+fi
+
+say "编译（$EDITION 版）"
+args=""
+for p in $PACKAGES; do args="$args -p $p"; done
+# shellcheck disable=SC2086
+(cd "$SRC" && cargo build --release --locked $args)
+
+say "安装到 $PREFIX/bin"
+mkdir -p "$PREFIX/bin" "$PREFIX/profiles"
+for p in $PACKAGES; do
+    cp "$SRC/target/release/$p" "$PREFIX/bin/$p"
+    # macOS 只允许带虚拟化授权的程序创建虚拟机；这里做本机（ad-hoc）签名。
+    codesign --sign - --force --entitlements "$SRC/scripts/hypervisor.entitlements" "$PREFIX/bin/$p" 2>/dev/null
+done
+cp "$SRC"/profiles/*.json "$PREFIX/profiles/" 2>/dev/null || true
+
+say "检查环境"
+first=$(echo "$PACKAGES" | cut -d' ' -f1)
+if [ "$first" = "peregrine" ]; then
+    "$PREFIX/bin/peregrine" doctor || die "环境检查没通过，见上面的输出。"
+fi
+
+case ":$PATH:" in
+    *":$PREFIX/bin:"*) ;;
+    *) printf '\n装好了。把下面这行加进你的 shell 配置（比如 ~/.zshrc）就能直接用命令名：\n    export PATH="%s/bin:$PATH"\n' "$PREFIX" ;;
+esac
+say "完成：$(ls "$PREFIX/bin" | tr '\n' ' ')"
