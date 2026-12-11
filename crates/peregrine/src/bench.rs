@@ -379,6 +379,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "guest_compute_ms": probe.as_ref().map(|p| p["compute_ms"].clone()),
         "guest_chase_ns": probe.as_ref().map(|p| p["chase_ns"].clone()),
         "guest_syscall_ns": probe.as_ref().map(|p| p["syscall_ns"].clone()),
+        "guest_fault_ns": probe.as_ref().map(|p| p["fault_ns"].clone()),
+        "guest_refault_ns": probe.as_ref().map(|p| p["refault_ns"].clone()),
         "guest_pingpong_us": probe.as_ref().and_then(|p| p["pingpong_ns"].as_f64()).map(|ns| round(ns / 1e3, 1)),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
@@ -420,6 +422,11 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         show("guest_chase_ns")
     );
     println!("系统调用        客户机里每次 {} 纳秒（进出客户机内核一次）", show("guest_syscall_ns"));
+    println!(
+        "客户机缺页      每页 {} 纳秒；同样的页再来一遍 {} 纳秒（差值是 hypervisor 那层补映射）",
+        show("guest_fault_ns"),
+        show("guest_refault_ns")
+    );
     println!("跨核唤醒        客户机里一来一回 {} 微秒（两个核之间用管道传一个字节）", show("guest_pingpong_us"));
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));

@@ -7,11 +7,14 @@
  *            量的是地址翻译和内存延迟（虚拟机里多一层页表，这里会看出差别）
  *   syscall  100 万次 getppid：进出客户机内核一次的代价。正常不经过 hypervisor；
  *            如果内核每次进出都要调固件（某些 Spectre 缓解），这里会很慢
+ *   fault    新映射 256 MiB、每页写一个字节，每页多少纳秒：客户机缺页一次的代价；
+ *            refault 是释放后马上再来一遍（这次用到的客户机物理页之前一定被碰过，
+ *            hypervisor 那层不会再缺页），两者之差就是 hypervisor 那层补映射的代价
  *   pingpong 两个进程钉在不同的核上，用两根管道来回传一个字节 2 万次：跨核唤醒一次的代价
  *            （发 IPI、对方从 WFI 里醒来），虚拟机里这要经过 hypervisor
  *
  * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
- * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"pingpong_ns":…}
+ * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"fault_ns":…,"refault_ns":…,"pingpong_ns":…}
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -30,7 +33,8 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 
 enum {
     SYS_pipe2 = 59, SYS_read = 63, SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113,
-    SYS_sched_setaffinity = 122, SYS_kill = 129, SYS_getppid = 173, SYS_clone = 220, SYS_mmap = 222,
+    SYS_sched_setaffinity = 122, SYS_kill = 129, SYS_getppid = 173, SYS_munmap = 215, SYS_clone = 220,
+    SYS_mmap = 222,
     SYS_wait4 = 260,
 };
 
@@ -53,6 +57,17 @@ static void put_num(u64 v) {
     int n = 0;
     do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
     while (n) out[pos++] = tmp[--n];
+}
+
+#define FAULT_BYTES (256ul << 20)
+
+static u64 touch_pages(void) {
+    char *p = (char *)sys6(SYS_mmap, 0, FAULT_BYTES, 3, 0x22, -1, 0);
+    u64 t = now_ns();
+    for (u64 off = 0; off < FAULT_BYTES; off += 4096) p[off] = 1;
+    u64 ns = (now_ns() - t) / (FAULT_BYTES / 4096);
+    sys6(SYS_munmap, (i64)p, FAULT_BYTES, 0, 0, 0, 0);
+    return ns;
 }
 
 #define CHASE_BYTES (512ul << 20)
@@ -83,6 +98,9 @@ void _start(void) {
         v ^= v << 17;
     }
     u64 chase = (now_ns() - t0) / CHASE_STEPS;
+
+    u64 fault = touch_pages();
+    u64 refault = touch_pages();
 
     /* syscall */
     t0 = now_ns();
@@ -124,6 +142,10 @@ void _start(void) {
     put_num(chase);
     put(",\"syscall_ns\":");
     put_num(syscall);
+    put(",\"fault_ns\":");
+    put_num(fault);
+    put(",\"refault_ns\":");
+    put_num(refault);
     put(",\"pingpong_ns\":");
     put_num(pingpong);
     put(",\"check\":");
