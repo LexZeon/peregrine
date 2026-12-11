@@ -5,6 +5,12 @@ use std::sync::Arc;
 /// 能接收中断线电平变化的东西（真实环境下是虚拟化后端里的中断控制器）。
 pub trait IrqSink: Send + Sync {
     fn set_level(&self, intid: u32, level: bool);
+
+    /// 给一条配成边沿触发的中断线送一个沿（MSI 落到 SPI 上就是这样）。
+    fn trigger_edge(&self, intid: u32) {
+        self.set_level(intid, true);
+        self.set_level(intid, false);
+    }
 }
 
 // x86 的中断走 IOAPIC / MSI，不是「拉一条 SPI 线」，那边的机器模型有自己的实现。
@@ -14,6 +20,13 @@ impl IrqSink for peregrine_hv::Vm {
     fn set_level(&self, intid: u32, level: bool) {
         if let Err(e) = self.set_spi(intid, level) {
             log::error!("设置中断 {intid} 电平失败: {e}");
+        }
+    }
+
+    #[inline]
+    fn trigger_edge(&self, intid: u32) {
+        if let Err(e) = self.trigger_edge_spi(intid) {
+            log::error!("触发中断 {intid} 失败: {e}");
         }
     }
 }

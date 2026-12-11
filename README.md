@@ -12,7 +12,7 @@
 - **自研 VMM，只做同架构虚拟化**：arm64 主机跑 arm64 安卓，x64 主机跑 x86_64 安卓，不做指令翻译。
   - macOS：Hypervisor.framework + 内核态 GICv3（中断、定时器、WFI 都不陷出到用户态）。
   - Windows：Windows Hypervisor Platform（WHPX）。
-- **性能优先的设备模型**：virtio 设备直接读写客户机内存（零拷贝）；支持间接描述符和 EVENT_IDX 以减少陷出和中断；块设备一次向量化系统调用完成一个请求，并在连续 IO 时短暂轮询以省掉通知。
+- **性能优先的设备模型**：virtio 设备直接读写客户机内存（零拷贝）；支持间接描述符和 EVENT_IDX 以减少陷出和中断；virtio-pci 用 MSI-X，每个队列一个中断向量，客户机收中断不用再陷出来读状态寄存器；块设备多队列，一次向量化系统调用完成一个请求，并在连续 IO 时短暂轮询以省掉通知。
 - **两个可以分别或一起安装的组件**，共用同一个内核：
   - `peregrine`：给开发者和 agent 用的命令行（无头运行、截图 / 点击 / 装包 / 日志、MCP 服务）。
   - `peregrine-player`：给普通用户的图形界面（安卓画面 + 游戏键位映射）。
@@ -36,7 +36,7 @@
 在 macOS（Apple Silicon）上实际跑通的：
 
 - [x] HVF 后端、arm64 机器模型，启动 Linux 到串口 shell（多核、正常关机）
-- [x] PCI 主桥 + virtio-pci，每个槽位独占一条中断线
+- [x] PCI 主桥 + virtio-pci：MSI-X（每个队列一个向量，经 GICv2m 帧落到 SPI 上），不支持 MSI 时每个槽位独占一条 INTx 线
 - [x] virtio-blk / console / rng / gpu（2D）/ input（多点触摸、键盘）/ vsock
 - [x] 磁盘后端：安卓稀疏镜像、写时复制、GPT 组合盘（原始镜像只读，改动落在实例目录）
 - [x] 启动安卓 17（AOSP Cuttlefish arm64）到桌面：`peregrine boot --image <镜像目录> --instance <实例目录>`

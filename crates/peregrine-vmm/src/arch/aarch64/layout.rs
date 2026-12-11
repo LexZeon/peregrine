@@ -5,8 +5,9 @@
 //! 0x0401_0000  PL031 时钟
 //! 0x0500_0000  virtio-mmio 插槽 ×64  SPI 16..80（每槽 0x200）
 //! 0x0800_0000  GICv3 distributor
+//! 0x0802_0000  GICv2m MSI 帧（PCI 设备的 MSI-X 落在 SPI 128..256）
 //! 0x080A_0000  GICv3 redistributor（每 vCPU 0x20000，后端可能保留更大一段）
-//! 0x1000_0000  PCI 32 位内存窗口     SPI 96..128（每个槽位一条）
+//! 0x1000_0000  PCI 32 位内存窗口     SPI 96..128（每个槽位一条 INTx）
 //! 0x3EFF_0000  PCI 端口窗口
 //! 0x3F00_0000  PCI ECAM（只有 bus 0）
 //! 0x4000_0000  内存
@@ -31,6 +32,9 @@ pub const VIRTIO_SLOTS: u32 = 64;
 pub const VIRTIO_FIRST_SPI: u32 = 16;
 
 pub const GIC_DIST_BASE: u64 = 0x0800_0000;
+/// GICv2m 帧：位置和 QEMU virt 机型一样，在 distributor（64K）之后、WHP 的 ITS 帧（0x0808_0000）之前。
+pub const GIC_V2M_BASE: u64 = 0x0802_0000;
+pub const GIC_V2M_SIZE: u64 = 0x1000;
 pub const GIC_REDIST_BASE: u64 = 0x080A_0000;
 
 pub const PCI_MMIO_BASE: u64 = 0x1000_0000;
@@ -42,6 +46,10 @@ pub const PCI_ECAM_BASE: u64 = 0x3f00_0000;
 pub const PCI_ECAM_SIZE: u64 = 0x10_0000;
 /// PCI 各槽位的中断线依次占用的第一个 SPI（共 32 条，排在 virtio-mmio 的 16..80 之后）。
 pub const PCI_FIRST_SPI: u32 = 96;
+/// PCI 设备的 MSI-X 消息落在这段 SPI 上（经 GICv2m 帧），紧跟在 INTx 的 32 条之后。
+/// 中断控制器的 SPI 不够时相应缩短。
+pub const PCI_MSI_FIRST_SPI: u32 = PCI_FIRST_SPI + 32;
+pub const PCI_MSI_SPIS: u32 = 128;
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 

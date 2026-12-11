@@ -118,6 +118,8 @@ pub struct Vm {
     /// 下标是 vCPU 序号，值表示这个 vCPU 当前是否存在。
     /// `kick` 和 vCPU 的创建 / 销毁都在这把锁里进行，所以不会去取消一个已经删除的 vCPU。
     created: Mutex<Vec<bool>>,
+    /// 见 [`Vm::trigger_edge_spi`]。
+    edge: Mutex<()>,
 }
 
 // `Vm` 要在 vCPU 线程和设备线程之间共享。
@@ -185,6 +187,7 @@ impl Vm {
             },
             vcpu_count: cfg.vcpu_count,
             created: Mutex::new(vec![false; cfg.vcpu_count as usize]),
+            edge: Mutex::new(()),
         }))
     }
 
@@ -291,6 +294,16 @@ impl Vm {
         check("WHvRequestInterrupt", unsafe {
             (self.request_interrupt)(self.partition.handle, &control, size_of::<WHV_INTERRUPT_CONTROL>() as u32)
         })
+    }
+
+    /// 给一条客户机配成边沿触发的 SPI 送一个沿（MSI 落到 SPI 上就是这样）。任意线程可调用。
+    pub fn trigger_edge_spi(&self, intid: u32) -> Result<()> {
+        // WHP 把 Asserted 当作线上的电平，边沿触发的中断在线拉高的那一下挂起，所以拉高后要马上拉低，
+        // 下一次才有新的沿（QEMU 在 WHPX 上发 GICv2m 的 MSI 也是这样一拉一放）。两个线程同时对
+        // 同一条线做这一对动作，可能只留下一个沿、丢掉后一次中断，所以整个一对动作串行化。
+        let _edge = self.edge.lock().unwrap();
+        self.set_spi(intid, true)?;
+        self.set_spi(intid, false)
     }
 
     /// 把某个 vCPU 从客户机里踢出来（它的 `run` 会返回 [`VcpuExit::Canceled`]）。

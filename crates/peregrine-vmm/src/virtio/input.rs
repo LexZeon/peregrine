@@ -45,6 +45,9 @@ const CFG_ABS_INFO: u8 = 0x12;
 /// 客户机来不及收时最多积压这么多事件，再多就丢最旧的（输入宁可丢也不能无限延迟）。
 const MAX_PENDING: usize = 4096;
 
+const EVENT_QUEUE: u16 = 0;
+const STATUS_QUEUE: u16 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputEvent {
     pub kind: u16,
@@ -200,7 +203,7 @@ impl Shared {
             delivered = true;
         }
         if delivered && a.events.needs_interrupt(&a.mem).unwrap_or(true) {
-            a.irq.signal_used();
+            a.irq.signal_used(EVENT_QUEUE);
         }
     }
 }
@@ -273,8 +276,8 @@ impl VirtioDevice for Input {
     }
 
     fn activate(&mut self, mut a: Activation) {
-        let status = a.queues.remove(1);
-        let events = a.queues.remove(0);
+        let status = a.queues.remove(STATUS_QUEUE as usize);
+        let events = a.queues.remove(EVENT_QUEUE as usize);
         let mut s = self.shared.lock().unwrap();
         // 开机前积压的事件对刚启动的系统没有意义。
         s.pending.clear();
@@ -283,7 +286,7 @@ impl VirtioDevice for Input {
 
     fn notify(&mut self, queue: u16) {
         let mut s = self.shared.lock().unwrap();
-        if queue == 0 {
+        if queue == EVENT_QUEUE {
             // 驱动补充了事件缓冲区。
             s.flush();
             return;
@@ -295,7 +298,7 @@ impl VirtioDevice for Input {
             let _ = a.status.push_used(&a.mem, s.chain.head, 0);
         }
         if a.status.needs_interrupt(&a.mem).unwrap_or(true) {
-            a.irq.signal_used();
+            a.irq.signal_used(STATUS_QUEUE);
         }
     }
 

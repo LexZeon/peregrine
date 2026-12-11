@@ -53,6 +53,8 @@ pub struct ConfigSpace {
     /// capability 链尾的偏移，0 表示链还是空的。
     last_cap: usize,
     next_cap: usize,
+    /// MSI-X capability 的偏移。
+    msix_cap: Option<usize>,
 }
 
 impl ConfigSpace {
@@ -63,6 +65,7 @@ impl ConfigSpace {
             bar_sizes: [0; NUM_BARS],
             last_cap: 0,
             next_cap: FIRST_CAP,
+            msix_cap: None,
         };
         c.set16(VENDOR_ID, ids.vendor);
         c.set16(DEVICE_ID, ids.device);
@@ -106,6 +109,25 @@ impl ConfigSpace {
         // 规范要求每项按 4 字节对齐。
         self.next_cap = end.next_multiple_of(4);
         at
+    }
+
+    /// 声明 MSI-X：`vectors` 个向量，向量表和挂起位图都在 BAR `bar` 里的给定偏移处。
+    pub fn add_msix_capability(&mut self, vectors: u16, bar: u8, table_offset: u32, pba_offset: u32) {
+        assert!(self.msix_cap.is_none(), "MSI-X capability 只能有一个");
+        assert!(table_offset.is_multiple_of(8) && pba_offset.is_multiple_of(8) && bar < NUM_BARS as u8);
+        // Message Control（表大小减一，使能和全局屏蔽两位可写）、Table Offset/BIR、PBA Offset/BIR。
+        let mut body = Vec::with_capacity(10);
+        body.extend_from_slice(&(vectors - 1).to_le_bytes());
+        body.extend_from_slice(&(table_offset | bar as u32).to_le_bytes());
+        body.extend_from_slice(&(pba_offset | bar as u32).to_le_bytes());
+        let at = self.add_capability(super::msix::CAP_ID_MSIX, &body);
+        self.writable[at + 3] = ((super::msix::CONTROL_ENABLE | super::msix::CONTROL_FUNCTION_MASK) >> 8) as u8;
+        self.msix_cap = Some(at);
+    }
+
+    /// MSI-X 的 Message Control 当前值。没有声明 MSI-X 时是 `None`。
+    pub fn msix_control(&self) -> Option<u16> {
+        self.msix_cap.map(|at| self.get16(at + 2))
     }
 
     /// 声明设备用哪根中断引脚：1 = INTA … 4 = INTD，0 = 不用中断。
@@ -222,5 +244,21 @@ mod tests {
         assert_eq!(c.read(first + 1, 1) as usize, second);
         assert_eq!(c.read(first + 3, 1), 1);
         assert_eq!(c.read(second + 1, 1), 0, "链尾的 next 是 0");
+    }
+
+    #[test]
+    fn msix_capability_exposes_only_enable_and_mask() {
+        let mut c = sample();
+        assert_eq!(c.msix_control(), None);
+        c.add_msix_capability(5, 0, 0x1800, 0x1c00);
+        let at = c.read(CAP_POINTER, 1) as usize;
+        assert_eq!(c.read(at, 1), 0x11);
+        assert_eq!(c.read(at + 2, 2), 4, "表大小字段是向量数减一");
+        assert_eq!(c.read(at + 4, 4), 0x1800);
+        assert_eq!(c.read(at + 8, 4), 0x1c00);
+        c.write(at + 2, 2, 0xffff);
+        assert_eq!(c.msix_control(), Some(0xc004), "只有使能和全局屏蔽可写");
+        c.write(at + 4, 4, 0);
+        assert_eq!(c.read(at + 4, 4), 0x1800, "表的位置只读");
     }
 }

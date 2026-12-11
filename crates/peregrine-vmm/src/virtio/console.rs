@@ -10,6 +10,9 @@ use super::queue::{Chain, Queue};
 use super::{device_type, read_config_bytes, Activation, VirtioDevice, VirtioIrq};
 use crate::mem::GuestMemory;
 
+const RX_QUEUE: u16 = 0;
+const TX_QUEUE: u16 = 1;
+
 struct Active {
     mem: GuestMemory,
     rx: Queue,
@@ -48,7 +51,7 @@ impl Shared {
             let _ = a.rx.push_used(&a.mem, chain.head, written);
         }
         if a.rx.needs_interrupt(&a.mem).unwrap_or(true) {
-            a.irq.signal_used();
+            a.irq.signal_used(RX_QUEUE);
         }
     }
 }
@@ -110,8 +113,8 @@ impl VirtioDevice for Console {
     }
 
     fn activate(&mut self, mut a: Activation) {
-        let tx = a.queues.remove(1);
-        let rx = a.queues.remove(0);
+        let tx = a.queues.remove(TX_QUEUE as usize);
+        let rx = a.queues.remove(RX_QUEUE as usize);
         self.shared.lock().unwrap().active = Some(Active { mem: a.mem, rx, tx, irq: a.irq });
     }
 

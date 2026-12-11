@@ -9,13 +9,15 @@ use std::time::{Duration, Instant};
 
 use peregrine_hv::{MemPerm, Reg, VcpuExit, Vm, VmConfig};
 
-use crate::arch::aarch64::fdt::{self, FdtConfig, VirtioSlot};
+use crate::arch::aarch64::fdt::{self, FdtConfig, MsiFrame, VirtioSlot};
 use crate::arch::aarch64::layout::{self, mpidr, spi_intid};
 use crate::arch::aarch64::{loader, psci};
 use crate::bus::Bus;
 use crate::devices::pl011::Pl011;
 use crate::devices::pl031::Pl031;
+use crate::devices::gicv2m::GicV2m;
 use crate::irq::{IrqLine, IrqSink};
+use crate::pci::msix::MsiSink;
 use crate::mem::GuestMemory;
 use crate::pci::{self, PciHost};
 use crate::virtio::mmio::VirtioMmio;
@@ -346,6 +348,25 @@ impl Machine {
 
         let sink: Arc<dyn IrqSink> = vm.clone();
         let mut bus = Bus::new();
+        // PCI 设备的 MSI-X 经 GICv2m 帧落到一段 SPI 上。中断控制器的 SPI 不够、帧的位置和 distributor
+        // 冲突，或者 PEREGRINE_MSIX=0（对照用）时不提供，设备只用 INTx。
+        let msi_spis = gic.spi_count.saturating_sub(layout::PCI_MSI_FIRST_SPI).min(layout::PCI_MSI_SPIS);
+        let msix_wanted = std::env::var("PEREGRINE_MSIX").map_or(true, |v| v != "0");
+        let frame_fits = gic.dist_base + gic.dist_size <= layout::GIC_V2M_BASE;
+        let msi_frame = (has_pci && msix_wanted && frame_fits && msi_spis >= 16).then_some(MsiFrame {
+            base: layout::GIC_V2M_BASE,
+            size: layout::GIC_V2M_SIZE,
+            first_intid: spi_intid(layout::PCI_MSI_FIRST_SPI),
+            count: msi_spis,
+        });
+        let msi: Option<Arc<dyn MsiSink>> = match msi_frame {
+            Some(f) => {
+                let v2m = Arc::new(GicV2m::new(f.base, f.first_intid..f.first_intid + f.count, sink.clone()));
+                bus.insert(f.base, f.size, v2m.clone())?;
+                Some(v2m)
+            }
+            None => None,
+        };
 
         let uart = Arc::new(Pl011::new(
             IrqLine::new(sink.clone(), spi_intid(layout::UART_SPI)),
@@ -374,7 +395,7 @@ impl Machine {
                         PciHost::new(layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE, lines)
                     });
                     log::debug!("virtio 设备（类型 {}）挂在 PCI 00:{slot:02x}.0", device.device_type());
-                    let transport = Arc::new(VirtioPci::new(device, mem.clone(), host.intx(slot)?));
+                    let transport = Arc::new(VirtioPci::new(device, mem.clone(), host.intx(slot)?, msi.clone()));
                     host.add_device(slot, transport.config_space(), transport)?;
                 }
             }
@@ -408,6 +429,7 @@ impl Machine {
             gic,
             virtio: &slots,
             pci: has_pci,
+            msi: msi_frame,
             rng_seed,
             kaslr_seed: u64::from_le_bytes(kaslr),
         })?;

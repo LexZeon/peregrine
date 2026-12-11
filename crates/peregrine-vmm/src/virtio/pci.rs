@@ -1,24 +1,31 @@
 //! virtio-pci 传输层（virtio 1.x「现代」设备，不兼容 legacy 驱动）。
 //!
 //! 和 [`super::mmio`] 并列，包的是同一个 [`VirtioDevice`]；特性协商、队列配置、状态机、
-//! 复位的语义与它保持一致。中断只有 INTx：驱动读 ISR 寄存器即确认并撤销中断线。
+//! 复位的语义与它保持一致。
 //!
-//! 四个结构都放在 BAR0 里，各占一页：
+//! 中断有两种。INTx：驱动读 ISR 寄存器即确认并撤销中断线，每次中断都要陷出来读一次。
+//! MSI-X（创建时给了 [`MsiSink`] 才有）：配置变化一个向量、每个队列一个向量，
+//! 驱动不用再读 ISR，各队列的中断也可以送到不同的核上。
+//!
+//! 所有结构都放在 BAR0 里：
 //!
 //! ```text
 //! 0x0000  common cfg
 //! 0x1000  ISR
+//! 0x1800  MSI-X 向量表（最多 64 项）
+//! 0x1c00  MSI-X 挂起位图
 //! 0x2000  设备配置空间
 //! 0x3000  notify（每个队列 4 字节）
 //! ```
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::queue::Queue;
-use super::{device_type, feature, Activation, VirtioDevice, VirtioIrq};
+use super::{device_type, feature, Activation, VirtioDevice, VirtioIrq, VirtioMsix, MSIX_NO_VECTOR};
 use crate::irq::IrqLine;
 use crate::mem::GuestMemory;
 use crate::pci::config::CAP_ID_VENDOR;
+use crate::pci::msix::{self, Msix, MsiSink};
 use crate::pci::{ConfigSpace, Ids, PciDevice};
 
 const VENDOR_ID: u16 = 0x1af4;
@@ -30,6 +37,10 @@ const BAR_SIZE: u32 = 0x4000;
 const REGION_SIZE: u32 = 0x1000;
 const COMMON_OFFSET: u64 = 0x0000;
 const ISR_OFFSET: u64 = 0x1000;
+/// ISR 只有一个字节，那一页的后半段留给 MSI-X。
+const ISR_REGION_SIZE: u32 = 0x800;
+const MSIX_TABLE_OFFSET: u64 = 0x1800;
+const MSIX_PBA_OFFSET: u64 = 0x1c00;
 const DEVICE_OFFSET: u64 = 0x2000;
 /// notify 放在 BAR 的最后一段，热路径上一次比较就能认出来。
 const NOTIFY_OFFSET: u64 = 0x3000;
@@ -67,9 +78,6 @@ const STATUS_DRIVER_OK: u32 = 4;
 const STATUS_FEATURES_OK: u32 = 8;
 const STATUS_FAILED: u32 = 0x80;
 
-/// 没有 MSI-X 时两个向量寄存器恒为「未分配」。
-const MSIX_NO_VECTOR: u32 = 0xffff;
-
 struct QueueRegs {
     num: u16,
     ready: bool,
@@ -93,6 +101,7 @@ struct State {
 pub struct VirtioPci {
     state: Mutex<State>,
     irq: VirtioIrq,
+    msix: Option<Arc<VirtioMsix>>,
     mem: GuestMemory,
     device_type: u32,
     queue_max: Vec<u16>,
@@ -105,13 +114,28 @@ fn fresh_queues(queue_max: &[u16]) -> Vec<QueueRegs> {
 
 impl VirtioPci {
     /// `line` 是设备所在槽位的 INTA（见 [`crate::pci::PciHost::intx`]）。
-    pub fn new(device: Box<dyn VirtioDevice>, mem: GuestMemory, line: IrqLine) -> VirtioPci {
+    /// `msi` 给了就声明 MSI-X：每个队列一个向量，再加一个给配置变化。
+    pub fn new(
+        device: Box<dyn VirtioDevice>,
+        mem: GuestMemory,
+        line: IrqLine,
+        msi: Option<Arc<dyn MsiSink>>,
+    ) -> VirtioPci {
         let queue_max = device.queue_sizes().to_vec();
         let device_features =
             device.features() | feature::VERSION_1 | feature::RING_INDIRECT_DESC | feature::RING_EVENT_IDX;
+        let msix = msi.map(|sink| {
+            let vectors = (queue_max.len() + 1).min(msix::MAX_VECTORS);
+            Arc::new(VirtioMsix::new(Msix::new(vectors, sink), queue_max.len()))
+        });
+        let irq = match &msix {
+            Some(m) => VirtioIrq::with_msix(line, m.clone()),
+            None => VirtioIrq::new(line),
+        };
         VirtioPci {
             device_type: device.device_type(),
-            irq: VirtioIrq::new(line),
+            irq,
+            msix,
             mem,
             state: Mutex::new(State {
                 device,
@@ -141,18 +165,30 @@ impl VirtioPci {
         });
         config.add_memory_bar(BAR, BAR_SIZE);
         config.set_interrupt_pin(1);
-        let regions =
-            [(CAP_COMMON, COMMON_OFFSET), (CAP_NOTIFY, NOTIFY_OFFSET), (CAP_ISR, ISR_OFFSET), (CAP_DEVICE, DEVICE_OFFSET)];
-        for (cfg_type, offset) in regions {
+        let regions = [
+            (CAP_COMMON, COMMON_OFFSET, REGION_SIZE),
+            (CAP_NOTIFY, NOTIFY_OFFSET, REGION_SIZE),
+            (CAP_ISR, ISR_OFFSET, ISR_REGION_SIZE),
+            (CAP_DEVICE, DEVICE_OFFSET, REGION_SIZE),
+        ];
+        for (cfg_type, offset, size) in regions {
             // struct virtio_pci_cap 去掉开头的 ID 和 next：cap_len、cfg_type、bar、id、padding[2]、offset、length。
             let mut body = vec![0, cfg_type, BAR as u8, 0, 0, 0];
             body.extend_from_slice(&(offset as u32).to_le_bytes());
-            body.extend_from_slice(&REGION_SIZE.to_le_bytes());
+            body.extend_from_slice(&size.to_le_bytes());
             if cfg_type == CAP_NOTIFY {
                 body.extend_from_slice(&NOTIFY_MULTIPLIER.to_le_bytes());
             }
             body[0] = body.len() as u8 + 2;
             config.add_capability(CAP_ID_VENDOR, &body);
+        }
+        if let Some(m) = &self.msix {
+            config.add_msix_capability(
+                m.table.vectors() as u16,
+                BAR as u8,
+                MSIX_TABLE_OFFSET as u32,
+                MSIX_PBA_OFFSET as u32,
+            );
         }
         config
     }
@@ -168,6 +204,9 @@ impl VirtioPci {
         s.driver_features_sel = 0;
         s.queue_sel = 0;
         s.queues = fresh_queues(&self.queue_max);
+        if let Some(m) = &self.msix {
+            m.reset();
+        }
         self.irq.reset();
     }
 
@@ -203,7 +242,11 @@ impl VirtioPci {
                 1 => (s.driver_features >> 32) as u32,
                 _ => 0,
             },
-            REG_CONFIG_MSIX_VECTOR | REG_QUEUE_MSIX_VECTOR => MSIX_NO_VECTOR,
+            REG_CONFIG_MSIX_VECTOR => self.msix.as_ref().map_or(MSIX_NO_VECTOR, |m| m.config_vector()) as u32,
+            REG_QUEUE_MSIX_VECTOR => match (&self.msix, queue) {
+                (Some(m), Some(_)) => m.queue_vector(s.queue_sel as u16) as u32,
+                _ => MSIX_NO_VECTOR as u32,
+            },
             REG_NUM_QUEUES => self.queue_max.len() as u32,
             REG_DEVICE_STATUS => s.status,
             REG_CONFIG_GENERATION => 0,
@@ -235,6 +278,11 @@ impl VirtioPci {
                 _ => {}
             },
             REG_QUEUE_SELECT => s.queue_sel = v,
+            REG_CONFIG_MSIX_VECTOR => {
+                if let Some(m) = &self.msix {
+                    m.set_config_vector(v as u16);
+                }
+            }
             REG_DEVICE_STATUS => {
                 if v == 0 {
                     self.reset(&mut s);
@@ -255,6 +303,11 @@ impl VirtioPci {
                 }
             }
             _ if locked => {} // 设备运行后队列配置只读
+            REG_QUEUE_MSIX_VECTOR => {
+                if let (Some(m), true) = (&self.msix, sel < self.queue_max.len()) {
+                    m.set_queue_vector(sel as u16, v as u16);
+                }
+            }
             REG_QUEUE_SIZE => {
                 let max = self.queue_max.get(sel).copied().unwrap_or(0);
                 if let Some(q) = s.queues.get_mut(sel) {
@@ -308,7 +361,22 @@ fn class_code(device_type: u32) -> u32 {
     }
 }
 
+impl VirtioPci {
+    /// 落在 MSI-X 向量表或挂起位图里的访问。
+    fn msix_at(&self, offset: u64) -> Option<&VirtioMsix> {
+        let m = self.msix.as_deref()?;
+        let in_table = (MSIX_TABLE_OFFSET..MSIX_TABLE_OFFSET + m.table.table_size()).contains(&offset);
+        (in_table || (MSIX_PBA_OFFSET..MSIX_PBA_OFFSET + 8).contains(&offset)).then_some(m)
+    }
+}
+
 impl PciDevice for VirtioPci {
+    fn msix_control(&self, control: u16) {
+        if let Some(m) = &self.msix {
+            m.table.set_control(control);
+        }
+    }
+
     fn read_bar(&self, _bar: usize, offset: u64, len: u8) -> u64 {
         // ISR 是最热的读（每次中断读一次），不需要拿锁。读即确认：清掉读到的位并撤销中断线。
         // 读到 0 也照样确认一遍，和 Linux 的 virtio-mmio 驱动无条件写 ACK 是一个效果：
@@ -320,6 +388,12 @@ impl PciDevice for VirtioPci {
         }
         if offset < ISR_OFFSET {
             return self.read_common(offset) as u64;
+        }
+        if let Some(m) = self.msix_at(offset) {
+            return match offset {
+                MSIX_PBA_OFFSET.. => m.table.read_pba(offset - MSIX_PBA_OFFSET, len),
+                _ => m.table.read_table(offset - MSIX_TABLE_OFFSET, len),
+            };
         }
         if (DEVICE_OFFSET..NOTIFY_OFFSET).contains(&offset) {
             let mut buf = [0u8; 8];
@@ -341,6 +415,11 @@ impl PciDevice for VirtioPci {
         }
         if offset < ISR_OFFSET {
             self.write_common(offset, value as u32);
+        } else if let Some(m) = self.msix_at(offset) {
+            // 挂起位图只读。
+            if offset < MSIX_PBA_OFFSET {
+                m.table.write_table(offset - MSIX_TABLE_OFFSET, len, value);
+            }
         } else if offset >= DEVICE_OFFSET {
             let bytes = value.to_le_bytes();
             self.state.lock().unwrap().device.write_config(offset - DEVICE_OFFSET, &bytes[..len as usize]);
@@ -461,10 +540,15 @@ mod tests {
         let mut host = pci::host(&sink);
         // Cuttlefish 把 GPU 固定在 00:02.0，这里也用 2 号槽。
         let slot = 2;
-        let transport = Arc::new(VirtioPci::new(Box::new(Rng::new()), mem.clone(), host.intx(slot).unwrap()));
+        let transport =
+            Arc::new(VirtioPci::new(Box::new(Rng::new()), mem.clone(), host.intx(slot).unwrap(), None));
         host.add_device(slot, transport.config_space(), transport).unwrap();
         let bus = pci::bus(host);
         let intid = pci::intx_intid(crate::pci::intx_line(slot, 0));
+        assert!(
+            pci::capabilities(&bus, slot).iter().all(|&(_, id)| id != msix::CAP_ID_MSIX),
+            "没给 MsiSink 就不声明 MSI-X"
+        );
 
         // —— PCI 枚举 ——
         let found: Vec<u8> = (0..crate::pci::SLOTS).filter(|s| pci::config_read(&bus, *s, 0, 2) != 0xffff).collect();
@@ -557,7 +641,7 @@ mod tests {
     fn transport_semantics_match_mmio() {
         let mem = GuestMemory::new(RAM, 1 << 20).unwrap();
         let sink = Arc::new(RecordingSink::default());
-        let dev = VirtioPci::new(Box::new(Rng::new()), mem.clone(), sink.line(40));
+        let dev = VirtioPci::new(Box::new(Rng::new()), mem.clone(), sink.line(40), None);
         let common = |reg: u64, len: u8| dev.read_bar(BAR, COMMON_OFFSET + reg, len);
         let set = |reg: u64, len: u8, v: u64| dev.write_bar(BAR, COMMON_OFFSET + reg, len, v);
 
@@ -613,5 +697,118 @@ mod tests {
         assert!(sink.level(40));
         assert_eq!(t::read_isr(&dev), 0);
         assert!(!sink.level(40));
+    }
+
+    #[test]
+    fn msix_delivers_per_queue_messages_without_isr() {
+        use crate::pci::msix::testing::RecordingMsi;
+        const DOORBELL: u64 = 0x0800_0040;
+
+        let mem = GuestMemory::new(RAM, 1 << 20).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let msi = Arc::new(RecordingMsi::default());
+        let mut host = pci::host(&sink);
+        let slot = 3;
+        let transport =
+            Arc::new(VirtioPci::new(Box::new(Rng::new()), mem.clone(), host.intx(slot).unwrap(), Some(msi.clone())));
+        host.add_device(slot, transport.config_space(), transport.clone()).unwrap();
+        let bus = pci::bus(host);
+        let intid = pci::intx_intid(crate::pci::intx_line(slot, 0));
+
+        // —— 像 Linux 的 PCI 核心那样找到 MSI-X capability，算出表的位置 ——
+        let (cap, _) = pci::capabilities(&bus, slot).into_iter().find(|&(_, id)| id == msix::CAP_ID_MSIX).unwrap();
+        let control = pci::config_read(&bus, slot, cap + 2, 2);
+        assert_eq!(control & 0x7ff, 1, "rng 一个队列：配置变化和队列各一个向量");
+        let table = pci::config_read(&bus, slot, cap + 4, 4);
+        let pba = pci::config_read(&bus, slot, cap + 8, 4);
+        assert_eq!((table & 7, pba & 7), (0, 0), "都在 BAR0 里");
+        let ([common, notify, isr, device], multiplier) = find_regions(&bus, slot);
+        let bar_size = pci::probe_bar(&bus, slot, 0);
+        let (table, pba) = (table & !7, pba & !7);
+        assert!(pba + 8 <= bar_size);
+        for r in [common, notify, isr, device] {
+            let overlaps = |at: u64, len: u64| r.offset < at + len && at < r.offset + r.length;
+            assert!(!overlaps(table, 2 * msix::ENTRY_SIZE) && !overlaps(pba, 8), "{r:?} 和 MSI-X 结构重叠");
+        }
+        let bar = 0x1000_0000;
+        pci::assign_bar(&bus, slot, 0, bar);
+
+        // 先全局屏蔽、打开 MSI-X，写好表项再解除屏蔽（Linux 的顺序），同时关掉 INTx。
+        pci::config_write(&bus, slot, cap + 2, 2, (msix::CONTROL_ENABLE | msix::CONTROL_FUNCTION_MASK) as u64);
+        for v in 0..2u64 {
+            let entry = bar + table + v * msix::ENTRY_SIZE;
+            assert!(bus.write(entry, 4, DOORBELL));
+            assert!(bus.write(entry + 4, 4, 0));
+            assert!(bus.write(entry + 8, 4, 160 + v));
+            assert!(bus.write(entry + 12, 4, 0));
+        }
+        pci::config_write(&bus, slot, cap + 2, 2, msix::CONTROL_ENABLE as u64);
+        let command = pci::config_read(&bus, slot, 0x04, 2);
+        pci::config_write(&bus, slot, 0x04, 2, command | 1 << 10);
+
+        // —— virtio 初始化，按队列分配向量 ——
+        let r = |reg: u64, len: u8| bus.read(bar + common.offset + reg, len).unwrap();
+        let w = |reg: u64, len: u8, v: u64| assert!(bus.write(bar + common.offset + reg, len, v));
+        w(REG_DEVICE_STATUS, 1, 0);
+        w(REG_DEVICE_STATUS, 1, 3);
+        w(REG_DRIVER_FEATURE_SELECT, 4, 1);
+        w(REG_DRIVER_FEATURE, 4, 1);
+        w(REG_DEVICE_STATUS, 1, 3 | STATUS_FEATURES_OK as u64);
+        w(REG_CONFIG_MSIX_VECTOR, 2, 0);
+        assert_eq!(r(REG_CONFIG_MSIX_VECTOR, 2), 0);
+        let mut drv = Driver::new(&mem, RAM, 16);
+        w(REG_QUEUE_SELECT, 2, 0);
+        w(REG_QUEUE_SIZE, 2, drv.size as u64);
+        for (reg, addr) in [(REG_QUEUE_DESC_LOW, drv.desc), (REG_QUEUE_AVAIL_LOW, drv.avail), (REG_QUEUE_USED_LOW, drv.used)] {
+            w(reg, 4, addr & 0xffff_ffff);
+            w(reg + 4, 4, addr >> 32);
+        }
+        w(REG_QUEUE_MSIX_VECTOR, 2, 9);
+        assert_eq!(r(REG_QUEUE_MSIX_VECTOR, 2), 0xffff, "超出表大小的向量号读回「没有向量」");
+        w(REG_QUEUE_MSIX_VECTOR, 2, 1);
+        assert_eq!(r(REG_QUEUE_MSIX_VECTOR, 2), 1);
+        let notify_off = r(REG_QUEUE_NOTIFY_OFF, 2);
+        w(REG_QUEUE_ENABLE, 2, 1);
+        w(REG_DEVICE_STATUS, 1, 0xf);
+
+        // —— 请求完成：发队列 0 的向量，不碰 INTx 和 ISR ——
+        let kick = || assert!(bus.write(bar + notify.offset + notify_off * multiplier, 2, 0));
+        let head = drv.submit(&[Buf { addr: RAM + 0x1_0000, len: 32, writable: true }]);
+        kick();
+        assert_eq!(drv.take_used(), Some((head, 32)));
+        assert_eq!(msi.take(), vec![(DOORBELL, 161)]);
+        assert!(!sink.level(intid), "MSI-X 打开后不用 INTx");
+        assert_eq!(bus.read(bar + isr.offset, 1), Some(0));
+
+        // 屏蔽这个向量：中断挂起，解除屏蔽时补发。
+        let entry = bar + table + msix::ENTRY_SIZE;
+        assert!(bus.write(entry + 12, 4, 1));
+        let head = drv.submit(&[Buf { addr: RAM + 0x1_0000, len: 8, writable: true }]);
+        kick();
+        assert_eq!(drv.take_used(), Some((head, 8)));
+        assert!(msi.take().is_empty());
+        assert_eq!(bus.read(bar + pba, 8), Some(0b10));
+        assert!(bus.write(entry + 12, 4, 0));
+        assert_eq!(msi.take(), vec![(DOORBELL, 161)]);
+        assert_eq!(bus.read(bar + pba, 8), Some(0));
+
+        // virtio 复位：向量分配清掉，向量表还在。
+        w(REG_DEVICE_STATUS, 1, 0);
+        assert_eq!(r(REG_CONFIG_MSIX_VECTOR, 2), 0xffff);
+        assert_eq!(r(REG_QUEUE_MSIX_VECTOR, 2), 0xffff);
+        assert_eq!(bus.read(entry + 8, 4), Some(161));
+
+        // 驱动关掉 MSI-X 后回到 INTx。
+        pci::config_write(&bus, slot, cap + 2, 2, 0);
+        pci::config_write(&bus, slot, 0x04, 2, command & !(1 << 10));
+        let mut drv = Driver::new(&mem, RAM, 16);
+        t::init(&transport, &[&drv], 0);
+        let head = drv.submit(&[Buf { addr: RAM + 0x1_0000, len: 8, writable: true }]);
+        t::notify(&transport, 0);
+        assert_eq!(drv.take_used(), Some((head, 8)));
+        assert!(msi.take().is_empty());
+        assert!(sink.level(intid));
+        assert_eq!(t::read_isr(&transport), 1);
+        assert!(!sink.level(intid));
     }
 }

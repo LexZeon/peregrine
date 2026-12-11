@@ -58,7 +58,7 @@ impl VirtioDevice for Rng {
             }
         }
         if queue.needs_interrupt(mem).unwrap_or(true) {
-            irq.signal_used();
+            irq.signal_used(0);
         }
     }
 

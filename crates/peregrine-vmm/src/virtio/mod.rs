@@ -13,11 +13,12 @@ pub mod rng;
 pub mod vsock;
 mod worker;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::irq::IrqLine;
 use crate::mem::GuestMemory;
+use crate::pci::msix::Msix;
 use queue::Queue;
 
 /// 设备类型号（virtio 规范 5 节）。
@@ -41,29 +42,99 @@ pub mod feature {
 const INT_USED_RING: u32 = 1;
 const INT_CONFIG: u32 = 2;
 
+/// 「没有分配向量」。
+pub(crate) const MSIX_NO_VECTOR: u16 = 0xffff;
+
+/// virtio-pci 在 MSI-X 下的向量分配：配置变化用一个向量，每个队列各用一个，
+/// 都由驱动写进 common cfg。设备线程发中断时无锁读取。
+pub(crate) struct VirtioMsix {
+    pub(crate) table: Msix,
+    config_vector: AtomicU16,
+    queue_vectors: Box<[AtomicU16]>,
+}
+
+impl VirtioMsix {
+    pub(crate) fn new(table: Msix, queues: usize) -> VirtioMsix {
+        VirtioMsix {
+            table,
+            config_vector: AtomicU16::new(MSIX_NO_VECTOR),
+            queue_vectors: (0..queues).map(|_| AtomicU16::new(MSIX_NO_VECTOR)).collect(),
+        }
+    }
+
+    /// 驱动写进来的向量号超出表的大小时记成「没有向量」，驱动读回来就知道分配失败了。
+    fn checked(&self, vector: u16) -> u16 {
+        if (vector as usize) < self.table.vectors() {
+            vector
+        } else {
+            MSIX_NO_VECTOR
+        }
+    }
+
+    pub(crate) fn config_vector(&self) -> u16 {
+        self.config_vector.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_config_vector(&self, vector: u16) {
+        self.config_vector.store(self.checked(vector), Ordering::SeqCst);
+    }
+
+    pub(crate) fn queue_vector(&self, queue: u16) -> u16 {
+        self.queue_vectors.get(queue as usize).map_or(MSIX_NO_VECTOR, |v| v.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn set_queue_vector(&self, queue: u16, vector: u16) {
+        if let Some(v) = self.queue_vectors.get(queue as usize) {
+            v.store(self.checked(vector), Ordering::SeqCst);
+        }
+    }
+
+    /// virtio 复位：向量分配回到初始状态。向量表本身属于 PCI 功能，不受影响。
+    pub(crate) fn reset(&self) {
+        self.config_vector.store(MSIX_NO_VECTOR, Ordering::SeqCst);
+        for v in self.queue_vectors.iter() {
+            v.store(MSIX_NO_VECTOR, Ordering::SeqCst);
+        }
+    }
+}
+
 /// 设备通知驱动用的中断。可以克隆、跨线程使用。
 ///
-/// 中断线是电平触发的：状态寄存器非零时拉高，驱动把所有位都确认后拉低。
+/// 默认是一条电平触发的中断线：状态寄存器非零时拉高，驱动把所有位都确认后拉低。
+/// virtio-pci 设备的驱动打开 MSI-X 后，改为按队列各自发 MSI 消息，状态寄存器不再使用。
 #[derive(Clone)]
 pub struct VirtioIrq {
     status: Arc<AtomicU32>,
     line: IrqLine,
+    msix: Option<Arc<VirtioMsix>>,
 }
 
 impl VirtioIrq {
     pub fn new(line: IrqLine) -> VirtioIrq {
-        VirtioIrq { status: Arc::new(AtomicU32::new(0)), line }
+        VirtioIrq { status: Arc::new(AtomicU32::new(0)), line, msix: None }
     }
 
-    /// used ring 里有新完成的请求。
+    pub(crate) fn with_msix(line: IrqLine, msix: Arc<VirtioMsix>) -> VirtioIrq {
+        VirtioIrq { msix: Some(msix), ..VirtioIrq::new(line) }
+    }
+
+    /// 第 `queue` 个队列的 used ring 里有新完成的请求。
     #[inline]
-    pub fn signal_used(&self) {
+    pub fn signal_used(&self, queue: u16) {
+        if let Some(m) = self.msix.as_deref().filter(|m| m.table.enabled()) {
+            m.table.signal(m.queue_vector(queue));
+            return;
+        }
         self.status.fetch_or(INT_USED_RING, Ordering::SeqCst);
         self.sync();
     }
 
     /// 设备配置空间变了。
     pub fn signal_config(&self) {
+        if let Some(m) = self.msix.as_deref().filter(|m| m.table.enabled()) {
+            m.table.signal(m.config_vector());
+            return;
+        }
         self.status.fetch_or(INT_CONFIG, Ordering::SeqCst);
         self.sync();
     }
@@ -147,6 +218,13 @@ pub(crate) fn read_config_bytes(config: &[u8], offset: u64, data: &mut [u8]) {
     data[..n].copy_from_slice(&config[offset..offset + n]);
 }
 
+/// 设备工作线程开头调用：让主机把它当作要速度的工作（见
+/// `peregrine_hv::prefer_performance_for_io_thread`）。
+pub(crate) fn prefer_performance_for_io_thread() {
+    #[cfg(target_arch = "aarch64")]
+    peregrine_hv::prefer_performance_for_io_thread();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,21 +257,14 @@ mod tests {
         let irq = VirtioIrq::new(IrqLine::new(sink.clone(), 40));
         let _ = sink.irq.set(irq.clone());
 
-        irq.signal_used();
+        irq.signal_used(0);
         assert_eq!(irq.status(), 0, "驱动已经把这次中断确认掉了");
         assert!(!sink.level.load(Ordering::SeqCst), "状态是 0，线上不能还留着高电平");
 
         // 没有竞争时的正常路径不受影响。
-        irq.signal_used();
+        irq.signal_used(0);
         assert!(sink.level.load(Ordering::SeqCst));
         irq.ack(irq.status());
         assert!(!sink.level.load(Ordering::SeqCst));
     }
-}
-
-/// 设备工作线程开头调用：让主机把它当作要速度的工作（见
-/// `peregrine_hv::prefer_performance_for_io_thread`）。
-pub(crate) fn prefer_performance_for_io_thread() {
-    #[cfg(target_arch = "aarch64")]
-    peregrine_hv::prefer_performance_for_io_thread();
 }

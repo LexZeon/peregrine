@@ -1,10 +1,11 @@
 //! PCI：配置空间和 generic ECAM 主桥。
 //!
 //! 只做安卓 Cuttlefish 镜像用得到的那部分：一条总线（bus 0）、每个槽位一个功能、
-//! 32 位内存 BAR、INTx 中断。
+//! 32 位内存 BAR、INTx 和 MSI-X 中断。
 
 pub mod config;
 pub mod host;
+pub mod msix;
 
 pub use config::{ConfigSpace, Ids};
 pub use host::{PciError, PciHost, Regions};
@@ -32,4 +33,8 @@ pub trait PciDevice: Send + Sync {
     /// `bar` 是 BAR 序号，`offset` 相对 BAR 基址，`len` 是 1/2/4/8。
     fn read_bar(&self, bar: usize, offset: u64, len: u8) -> u64;
     fn write_bar(&self, bar: usize, offset: u64, len: u8, value: u64);
+
+    /// 客户机写过配置空间之后，主桥把 MSI-X capability 里 Message Control 的当前值转告设备
+    /// （只对声明了 MSI-X 的设备调用）。
+    fn msix_control(&self, _control: u16) {}
 }

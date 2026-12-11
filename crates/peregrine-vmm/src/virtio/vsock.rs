@@ -19,6 +19,9 @@ use crate::mem::GuestMemory;
 /// 主机在 vsock 里的地址。
 pub const HOST_CID: u64 = 2;
 
+const RX_QUEUE: u16 = 0;
+const TX_QUEUE: u16 = 1;
+
 const HDR: usize = 44;
 const TYPE_STREAM: u16 = 1;
 
@@ -226,7 +229,7 @@ impl Core {
         if delivered {
             if let Some(a) = &mut state.active {
                 if a.rx.needs_interrupt(&a.mem).unwrap_or(true) {
-                    a.irq.signal_used();
+                    a.irq.signal_used(RX_QUEUE);
                 }
             }
         }
@@ -513,8 +516,8 @@ impl VirtioDevice for Vsock {
 
     fn activate(&mut self, mut a: Activation) {
         self.drop_everything();
-        let tx = a.queues.remove(1);
-        let rx = a.queues.remove(0);
+        let tx = a.queues.remove(TX_QUEUE as usize);
+        let rx = a.queues.remove(RX_QUEUE as usize);
         self.core.lock().active = Some(Active { mem: a.mem, rx, tx, irq: a.irq });
     }
 
@@ -562,7 +565,7 @@ impl VirtioDevice for Vsock {
                 }
                 if let Some(a) = &mut state.active {
                     if a.tx.needs_interrupt(&a.mem).unwrap_or(true) {
-                        a.irq.signal_used();
+                        a.irq.signal_used(TX_QUEUE);
                     }
                 }
             }

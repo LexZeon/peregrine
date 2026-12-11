@@ -258,6 +258,9 @@ impl MmioDevice for Ecam {
         if let Some(pin) = &self.0.pins[slot] {
             pin.set_disabled(config.intx_disabled());
         }
+        if let (Some(control), Some(device)) = (config.msix_control(), &self.0.devices[slot]) {
+            device.msix_control(control);
+        }
         // 写的可能是命令寄存器或 BAR。配置访问很少，不去分辨，每次都重算译码表。
         state.remap(&self.0);
     }

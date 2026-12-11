@@ -173,7 +173,7 @@ impl VirtioDevice for Blk {
                 .name(format!("virtio-blk-{index}"))
                 .spawn(move || {
                     super::prefer_performance_for_io_thread();
-                    run(&*disk, &mem, queue, &irq, &flag, &notified, &id)
+                    run(&*disk, &mem, index as u16, queue, &irq, &flag, &notified, &id)
                 });
             match spawned {
                 Ok(handle) => self.workers.push(Some(Worker { stop, notified_at, handle })),
@@ -211,9 +211,11 @@ impl Drop for Blk {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     disk: &dyn Disk,
     mem: &GuestMemory,
+    index: u16,
     mut queue: Queue,
     irq: &VirtioIrq,
     stop: &AtomicBool,
@@ -249,7 +251,7 @@ fn run(
             // 每完成一个请求就让客户机决定要不要中断（EVENT_IDX 下它自己会合并）。
             if queue.needs_interrupt(mem).unwrap_or(true) {
                 let started = profile::now();
-                irq.signal_used();
+                irq.signal_used(index);
                 profile::IRQS.fetch_add(1, Ordering::Relaxed);
                 profile::IRQ_NANOS.fetch_add(profile::now() - started, Ordering::Relaxed);
             }

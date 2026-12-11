@@ -8,10 +8,21 @@ use crate::pci;
 
 const GIC_PHANDLE: u32 = 1;
 const CLOCK_PHANDLE: u32 = 2;
+const V2M_PHANDLE: u32 = 3;
 
 const GIC_SPI: u32 = 0;
 const GIC_PPI: u32 = 1;
 const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
+
+/// GICv2m MSI 帧。
+#[derive(Clone, Copy, Debug)]
+pub struct MsiFrame {
+    pub base: u64,
+    pub size: u64,
+    /// 它管的 SPI：第一个 INTID 和条数。
+    pub first_intid: u32,
+    pub count: u32,
+}
 
 /// 一个已经占用插槽的 virtio-mmio 设备。
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +42,8 @@ pub struct FdtConfig<'a> {
     pub virtio: &'a [VirtioSlot],
     /// 是否有 PCI 主桥（地址和中断见 [`layout`]）。
     pub pci: bool,
+    /// PCI 设备的 MSI 交给这个帧。`None` 表示不支持 MSI，PCI 设备只能用 INTx。
+    pub msi: Option<MsiFrame>,
     /// 给内核熵池的种子。
     pub rng_seed: [u8; 32],
     pub kaslr_seed: u64,
@@ -97,6 +110,18 @@ pub fn build(cfg: &FdtConfig) -> Result<Vec<u8>, FdtError> {
         ],
     )?;
     fdt.property_phandle(GIC_PHANDLE)?;
+    if let Some(frame) = cfg.msi {
+        // GICv3 驱动在没有 LPI 时会找 GIC 节点下的 GICv2m 帧。SPI 范围直接写在设备树里，
+        // 驱动就不用依赖帧里的 MSI_TYPER（我们也照样实现了）。
+        let v2m = fdt.begin_node(&format!("v2m@{:x}", frame.base))?;
+        fdt.property_string("compatible", "arm,gic-v2m-frame")?;
+        fdt.property_null("msi-controller")?;
+        fdt.property_array_u64("reg", &[frame.base, frame.size])?;
+        fdt.property_u32("arm,msi-base-spi", frame.first_intid)?;
+        fdt.property_u32("arm,msi-num-spis", frame.count)?;
+        fdt.property_phandle(V2M_PHANDLE)?;
+        fdt.end_node(v2m)?;
+    }
     fdt.end_node(intc)?;
 
     // 通用定时器：安全物理、非安全物理、虚拟、hyp 四个 PPI。
@@ -148,7 +173,7 @@ pub fn build(cfg: &FdtConfig) -> Result<Vec<u8>, FdtError> {
     }
 
     if cfg.pci {
-        pci_host(&mut fdt)?;
+        pci_host(&mut fdt, cfg.msi.is_some())?;
     }
 
     fdt.end_node(root)?;
@@ -156,7 +181,7 @@ pub fn build(cfg: &FdtConfig) -> Result<Vec<u8>, FdtError> {
 }
 
 /// generic ECAM 主桥。节点名和各段地址照 QEMU virt 机型，见 [`layout`] 里的说明。
-fn pci_host(fdt: &mut FdtWriter) -> Result<(), FdtError> {
+fn pci_host(fdt: &mut FdtWriter, msi: bool) -> Result<(), FdtError> {
     // PCI 地址第一个 cell 的高位：地址空间类型。
     const SPACE_IO: u32 = 0x0100_0000;
     const SPACE_MEM32: u32 = 0x0200_0000;
@@ -199,6 +224,9 @@ fn pci_host(fdt: &mut FdtWriter) -> Result<(), FdtError> {
         }
     }
     fdt.property_array_u32("interrupt-map", &map)?;
+    if msi {
+        fdt.property_u32("msi-parent", V2M_PHANDLE)?;
+    }
     fdt.end_node(node)
 }
 
@@ -225,6 +253,7 @@ mod tests {
             gic,
             virtio: &[VirtioSlot { base: layout::VIRTIO_BASE, spi: 16 }],
             pci,
+            msi: pci.then_some(MsiFrame { base: layout::GIC_V2M_BASE, size: 0x1000, first_intid: 160, count: 128 }),
             rng_seed: [7; 32],
             kaslr_seed: 42,
         })
@@ -250,6 +279,7 @@ mod tests {
             assert!(text.contains(needle), "设备树里缺少 {needle}");
         }
         assert!(!text.contains("pci-host-ecam-generic"), "没有 PCI 设备时不应出现主桥");
+        assert!(!text.contains("gic-v2m-frame"));
         assert!(blob.len() < 2 << 20, "arm64 要求设备树不超过 2MB");
     }
 
@@ -269,5 +299,10 @@ mod tests {
         assert!(contains(&blob, &be(&[1 << 11, 0, 0, 1, GIC_PHANDLE, 0, 0, GIC_SPI, 97, IRQ_TYPE_LEVEL_HIGH])));
         assert!(contains(&blob, &be(&[2 << 11, 0, 0, 1, GIC_PHANDLE, 0, 0, GIC_SPI, 98, IRQ_TYPE_LEVEL_HIGH])));
         assert!(contains(&blob, &be(&[31 << 11, 0, 0, 7])));
+        // MSI：GIC 节点下挂一个 GICv2m 帧，主桥的 MSI 交给它。
+        for needle in ["v2m@8020000", "arm,gic-v2m-frame", "msi-controller", "arm,msi-base-spi", "msi-parent"] {
+            assert!(text.contains(needle), "设备树里缺少 {needle}");
+        }
+        assert!(contains(&blob, &be(&[0, 0x0802_0000, 0, 0x1000])));
     }
 }

@@ -417,7 +417,7 @@ impl Io {
             backend.send(TxFrame { data: &self.frame[..len], csum });
         }
         if count > 0 && tx.needs_interrupt(&self.mem)? {
-            self.irq.signal_used();
+            self.irq.signal_used(TX as u16);
             self.stats.tx_irqs += 1;
         }
         Ok(count)
@@ -482,7 +482,7 @@ impl Io {
             self.stats.rx_frames += 1;
             // 每送达一帧就让客户机决定要不要中断：它正在收包时会自己屏蔽，没在收时越早叫它越好。
             if rx.needs_interrupt(&self.mem)? {
-                self.irq.signal_used();
+                self.irq.signal_used(RX as u16);
                 self.stats.rx_irqs += 1;
             }
         }

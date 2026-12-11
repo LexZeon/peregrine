@@ -15,6 +15,9 @@ use crate::mem::GuestMemory;
 
 const F_EDID: u64 = 1 << 1;
 
+const CONTROL_QUEUE: u16 = 0;
+const CURSOR_QUEUE: u16 = 1;
+
 const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
 const CMD_RESOURCE_UNREF: u32 = 0x0102;
@@ -155,8 +158,8 @@ impl VirtioDevice for Gpu {
 
     fn activate(&mut self, mut a: Activation) {
         self.reset();
-        let cursor = a.queues.remove(1);
-        let control = a.queues.remove(0);
+        let cursor = a.queues.remove(CURSOR_QUEUE as usize);
+        let control = a.queues.remove(CONTROL_QUEUE as usize);
         let state = State {
             mem: a.mem,
             display: self.display.clone(),
@@ -212,7 +215,7 @@ fn run(mut state: State, mut control: Queue, mut cursor: Queue, irq: &VirtioIrq,
                 return;
             }
             if control.needs_interrupt(&mem).unwrap_or(true) {
-                irq.signal_used();
+                irq.signal_used(CONTROL_QUEUE);
             }
         }
         // 光标命令不需要回应内容。安卓不用硬件光标，这里只把缓冲区还回去。
@@ -222,7 +225,7 @@ fn run(mut state: State, mut control: Queue, mut cursor: Queue, irq: &VirtioIrq,
             }
         }
         if cursor.needs_interrupt(&mem).unwrap_or(true) {
-            irq.signal_used();
+            irq.signal_used(CURSOR_QUEUE);
         }
         let more_control = control.enable_notify(&mem).unwrap_or(false);
         let more_cursor = cursor.enable_notify(&mem).unwrap_or(false);

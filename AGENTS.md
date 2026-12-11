@@ -111,7 +111,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 三百次左右；日志改用 `peregrine -i <实例> shell logcat -d` 取。
 
 排查性能问题：`boot --stats` 结束时打印各类陷出的次数；再设环境变量 `PEREGRINE_MMIO_PROFILE=1`
-会按寄存器地址列出陷出最多的 30 个。
+会按寄存器地址列出陷出最多的 30 个。`PEREGRINE_MSIX=0` 让 PCI 设备退回 INTx 中断（对照 MSI-X 用）。
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见

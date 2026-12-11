@@ -280,6 +280,14 @@ impl Vm {
         check("hv_gic_set_spi", unsafe { hv_gic_set_spi(intid, level) })
     }
 
+    /// 给一条客户机配成边沿触发的 SPI 送一个沿（MSI 落到 SPI 上就是这样）。任意线程可调用。
+    #[inline]
+    pub fn trigger_edge_spi(&self, intid: u32) -> Result<()> {
+        // HVF 的约定：边沿触发的中断每次 level = true 都产生一个沿，level = false 被忽略，
+        // 所以一次调用就够，不用再拉低。
+        check("hv_gic_set_spi", unsafe { hv_gic_set_spi(intid, true) })
+    }
+
     /// 把某个 vCPU 从客户机里踢出来（它的 `run` 会返回 [`VcpuExit::Canceled`]）。
     pub fn kick(&self, index: u32) {
         if let Some(Some(id)) = self.vcpu_ids.lock().unwrap().get(index as usize) {
