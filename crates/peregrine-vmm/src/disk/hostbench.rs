@@ -93,6 +93,36 @@ pub fn run(dir: &Path) -> io::Result<Vec<Row>> {
     }));
     drop(sparse);
 
+    // 直写：每次写都等数据落到盘上（Windows 的 FILE_FLAG_WRITE_THROUGH，unix 的 O_DSYNC）。
+    // 这样 FLUSH 时几乎没有要刷的，几个工作线程的写也能同时落盘，而不是刷盘时一段段串行写。
+    let through = open_flagged(&sparse_path, WRITE_THROUGH)?;
+    rows.push(measure("直写 覆盖 1 页", |i| raw_write(&through, page(i), &data)));
+    rows.push(measure("直写 覆盖分散的 16 页", |i| {
+        for k in 0..16 {
+            raw_write(&through, page(i * 16 + k), &data)?;
+        }
+        Ok(())
+    }));
+    drop(through);
+    rows.push(parallel("直写 4 线程共写分散的 16 页", &sparse_path, WRITE_THROUGH, &data, page));
+    #[cfg(windows)]
+    {
+        // 不经过系统缓存：缓冲区和偏移都要按扇区对齐。
+        let mut raw = vec![0x6bu8; 2 * BLOCK];
+        let at = raw.as_mut_ptr().align_offset(BLOCK);
+        let aligned = &raw[at..at + BLOCK];
+        let unbuffered = open_flagged(&sparse_path, WRITE_THROUGH | NO_BUFFERING)?;
+        rows.push(measure("无缓存直写 覆盖 1 页", |i| raw_write(&unbuffered, page(i), aligned)));
+        drop(unbuffered);
+        rows.push(parallel(
+            "无缓存直写 4 线程共写分散的 16 页",
+            &sparse_path,
+            WRITE_THROUGH | NO_BUFFERING,
+            aligned,
+            page,
+        ));
+    }
+
     // 普通（非稀疏）文件：在末尾追加，每次都刷盘。
     let plain =
         HostFile::new(OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&plain_path)?, true);
@@ -118,6 +148,75 @@ fn measure(name: &str, mut step: impl FnMut(u64) -> Result<(), String>) -> Row {
         }
     }
     (name.into(), Ok(started.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64))
+}
+
+/// 4 个线程各用自己的句柄，每轮一共写 16 页（每个线程 4 页），返回平均每轮多久。
+fn parallel(name: &str, path: &Path, flags: Flags, data: &[u8], page: impl Fn(u64) -> u64 + Sync) -> Row {
+    const THREADS: u64 = 4;
+    let files = match (0..THREADS).map(|_| open_flagged(path, flags)).collect::<io::Result<Vec<File>>>() {
+        Ok(files) => files,
+        Err(e) => return (name.into(), Err(e.to_string())),
+    };
+    let page = &page;
+    let started = Instant::now();
+    let result: Result<(), String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .iter()
+            .zip(0..THREADS)
+            .map(|(file, t)| {
+                scope.spawn(move || {
+                    for i in 0..ROUNDS {
+                        for k in 0..4 {
+                            raw_write(file, page(i * 16 + t * 4 + k), data)?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        workers.into_iter().try_for_each(|w| w.join().unwrap_or_else(|_| Err("线程崩溃".into())))
+    });
+    match result {
+        Ok(()) => (name.into(), Ok(started.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64)),
+        Err(e) => (name.into(), Err(e)),
+    }
+}
+
+#[cfg(windows)]
+type Flags = u32;
+#[cfg(windows)]
+const WRITE_THROUGH: Flags = 0x8000_0000;
+#[cfg(windows)]
+const NO_BUFFERING: Flags = 0x2000_0000;
+#[cfg(unix)]
+type Flags = i32;
+#[cfg(unix)]
+const WRITE_THROUGH: Flags = libc::O_DSYNC;
+
+/// 用额外的打开标志再开一个独立的句柄（不经过 [`HostFile`]：它给每个线程重开的句柄不带这些标志）。
+fn open_flagged(path: &Path, flags: Flags) -> io::Result<File> {
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new().read(true).write(true).custom_flags(flags).open(path)
+}
+
+fn raw_write(file: &File, offset: u64, data: &[u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        match file.seek_write(data, offset) {
+            Ok(n) if n == data.len() => Ok(()),
+            Ok(n) => Err(format!("只写进 {n} 字节")),
+            Err(e) => Err(io_error(e)),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset).map_err(io_error)
+    }
 }
 
 fn io_error(e: io::Error) -> String {
