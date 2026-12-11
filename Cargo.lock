@@ -222,6 +222,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "peregrine-image"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "log",
+ "peregrine-vmm",
+ "thiserror",
+]
+
+[[package]]
 name = "peregrine-keymap"
 version = "0.1.0"
 dependencies = [

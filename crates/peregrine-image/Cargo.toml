@@ -1,0 +1,18 @@
+[package]
+name = "peregrine-image"
+description = "Peregrine 的安卓镜像处理：启动镜像解析、bootconfig、Cuttlefish 启动计划"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+peregrine-vmm.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+# 只给示例程序里那份独立的 GPT 校验用，好让它的 CRC 和被检查的代码不是同一份实现。
+# flate2 已经把它带进了锁文件，不增加新的下载。
+crc32fast = "1"
