@@ -256,6 +256,85 @@ unsafe impl Sync for Partition {}
 /// 没有可见窗口的进程（命令行启动的模拟器就是）会被 Windows 归到低一档的调度等级：用电池时
 /// 它的线程被排到能效核上、压在低频率。虚拟机的 vCPU 是我们的线程在跑，跟着一起变慢。
 /// 这里明确退出这种节流（官方叫 HighQoS）。失败了不要紧，只是没有这层保证。
+/// 见 [`crate::prefer_performance_for_vcpu_thread`]。
+pub(crate) fn prefer_performance_for_thread(vcpus: u32) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, SetThreadPriority, SetThreadSelectedCpuSets, ThreadPowerThrottling,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    let thread = unsafe { GetCurrentThread() };
+    // 线程级的「不要节流」（HighQoS）。进程级的已经在创建分区时设过，这里再明确一次。
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    unsafe {
+        SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+        SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    let sets = performance_cpu_sets();
+    if !sets.is_empty() && sets.len() >= vcpus as usize {
+        if unsafe { SetThreadSelectedCpuSets(thread, sets.as_ptr(), sets.len() as u32) } == 0 {
+            log::debug!("限定 vCPU 线程到性能核失败：Win32 错误 {}", unsafe { GetLastError() });
+        }
+    }
+}
+
+/// 大小核混合时，性能最高的那一档逻辑处理器的 CPU 集编号；不混合时为空。
+fn performance_cpu_sets() -> &'static [u32] {
+    use windows_sys::Win32::System::SystemInformation::{
+        CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static SETS: OnceLock<Vec<u32>> = OnceLock::new();
+    SETS.get_or_init(|| {
+        let process = unsafe { GetCurrentProcess() };
+        let mut len = 0u32;
+        unsafe { GetSystemCpuSetInformation(ptr::null_mut(), 0, &mut len, process, 0) };
+        if len == 0 {
+            return Vec::new();
+        }
+        // 条目里有 u64，缓冲区按 8 字节对齐。
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        if unsafe { GetSystemCpuSetInformation(buf.as_mut_ptr().cast(), len, &mut len, process, 0) } == 0 {
+            return Vec::new();
+        }
+        let bytes = buf.as_ptr().cast::<u8>();
+        let mut cpus = Vec::new();
+        let mut offset = 0usize;
+        while offset + size_of::<u32>() * 2 <= len as usize {
+            // SAFETY：系统按 `Size` 依次排好条目，每个都在 `len` 之内，且 8 字节对齐。
+            let info = unsafe { &*bytes.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>() };
+            if info.Size == 0 {
+                break;
+            }
+            if info.Type == CpuSetInformation {
+                let cpu = unsafe { info.Anonymous.CpuSet };
+                cpus.push((cpu.Id, cpu.EfficiencyClass));
+            }
+            offset += info.Size as usize;
+        }
+        let (Some(best), Some(worst)) =
+            (cpus.iter().map(|c| c.1).max(), cpus.iter().map(|c| c.1).min())
+        else {
+            return Vec::new();
+        };
+        if best == worst {
+            return Vec::new();
+        }
+        let fast: Vec<u32> = cpus.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
+        log::info!("大小核混合：vCPU 线程限定在 {} 个性能核逻辑处理器上（共 {} 个）", fast.len(), cpus.len());
+        fast
+    })
+}
+
 /// 主机可用物理内存在备好 `len` 字节之后还剩至少 2 GiB。
 pub(crate) fn memory_to_spare(len: u64) -> bool {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

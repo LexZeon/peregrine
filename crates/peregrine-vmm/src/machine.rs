@@ -534,6 +534,7 @@ impl Drop for Machine {
 }
 
 fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), peregrine_hv::Error>>) {
+    peregrine_hv::prefer_performance_for_vcpu_thread(shared.cpus.len() as u32);
     let mut vcpu = match shared.vm.create_vcpu(index) {
         Ok(v) => {
             let _ = ready.send(Ok(()));

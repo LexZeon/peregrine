@@ -295,6 +295,20 @@ impl Vm {
     }
 }
 
+/// 见 [`crate::prefer_performance_for_vcpu_thread`]。macOS 上按线程的服务等级（QoS）选核：
+/// 「用户交互」这一档优先放性能核、不降频。
+pub(crate) fn prefer_performance_for_thread() {
+    // <pthread/qos.h>
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    let result = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if result != 0 {
+        log::debug!("设置 vCPU 线程的服务等级失败：{result}");
+    }
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         // 所有 Vcpu 都持有 Arc<Vm>，走到这里说明它们已经销毁。

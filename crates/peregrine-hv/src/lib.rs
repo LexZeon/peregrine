@@ -286,6 +286,23 @@ pub fn prefer_performance() {
     whpx::prefer_performance();
 }
 
+/// 在 vCPU 线程开头调用：让系统把这个线程当作要速度的前台工作，放到性能核上跑。
+///
+/// 大小核混合的机器（Apple M 系列、高通 / 英伟达的 Windows on Arm、Intel 12 代以后）上，
+/// 系统默认会把没有窗口的后台程序的线程放到能效核。`vcpus` 是虚拟机的 vCPU 数：性能核比它少时
+/// 不限定核，只提高等级。
+pub fn prefer_performance_for_vcpu_thread(vcpus: u32) {
+    #[cfg(windows)]
+    whpx::prefer_performance_for_thread(vcpus);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let _ = vcpus;
+        hvf::prefer_performance_for_thread();
+    }
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
+    let _ = vcpus;
+}
+
 pub fn check_host() -> HostCheck {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
