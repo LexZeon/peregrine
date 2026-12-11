@@ -380,6 +380,7 @@ mod server {
                     json!({
                         "width": t.display.width(),
                         "height": t.display.height(),
+                        "refresh_hz": t.display.refresh_hz(),
                         "frames": t.display.generation(),
                         "adb": t.adb.map(|a| a.to_string()),
                         "gpu": t.gpu,

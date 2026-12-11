@@ -7,6 +7,8 @@ mod keys;
 #[cfg(target_arch = "aarch64")]
 mod scale;
 #[cfg(target_arch = "aarch64")]
+mod screen;
+#[cfg(target_arch = "aarch64")]
 mod window;
 
 #[cfg(target_arch = "aarch64")]

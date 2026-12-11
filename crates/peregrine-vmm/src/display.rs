@@ -100,11 +100,12 @@ pub struct Display {
 }
 
 impl Display {
-    /// `width` × `height` 是告诉客户机的屏幕分辨率，`refresh_hz` 是刷新率。
+    /// `width` × `height` 是告诉客户机的屏幕分辨率，`refresh_hz` 是想要的刷新率（这个分辨率下 EDID
+    /// 放不下时会降，见 [`crate::virtio::edid::achievable_refresh`]；[`Display::refresh_hz`] 是实际的）。
     pub fn new(width: u32, height: u32, refresh_hz: u32) -> Display {
         Display {
             inner: Arc::new(Inner {
-                mode: (width, height, refresh_hz.max(1)),
+                mode: (width, height, crate::virtio::edid::achievable_refresh(width, height, refresh_hz)),
                 frame: Mutex::new(Frame::default()),
                 generation: AtomicU64::new(0),
                 listener: Mutex::new(None),

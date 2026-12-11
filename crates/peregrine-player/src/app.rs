@@ -46,9 +46,9 @@ struct Args {
     #[arg(long, default_value_t = 240)]
     density: u32,
 
-    /// 屏幕刷新率
-    #[arg(long, default_value_t = 60)]
-    refresh: u32,
+    /// 屏幕刷新率（Hz）；默认和主显示器一样（读不到时 60）。越高触摸到画面越快，动画时也越费电
+    #[arg(long)]
+    refresh: Option<u32>,
 
     /// 键位方案（JSON 文件）
     #[arg(long)]
@@ -186,7 +186,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     config.width = width;
     config.height = height;
     config.density = args.density;
-    config.refresh_hz = args.refresh;
+    config.refresh_hz = refresh_hz(args);
     // 普通用户用不上串口里的 logcat，省下的陷出留给游戏。
     config.provision.serial_logcat = false;
     config.gpu_window = !args.copy_frames;
@@ -221,7 +221,7 @@ fn start_linux(args: &Args, kernel: &Path, width: u32, height: u32) -> Result<Ru
         None => None,
     };
 
-    let display = Display::new(width, height, args.refresh);
+    let display = Display::new(width, height, refresh_hz(args));
     let (touch_device, touch) = TouchScreen::new(width, height);
     let (keyboard_device, keyboard) = Keyboard::new();
     let mut virtio: Vec<Box<dyn VirtioDevice>> = vec![
@@ -272,6 +272,14 @@ fn start_linux(args: &Args, kernel: &Path, width: u32, height: u32) -> Result<Ru
     })
 }
 
+/// 给安卓的刷新率：命令行指定的，否则跟主显示器一样。安卓只在开机时读一次，窗口挪到别的显示器上不跟着变。
+fn refresh_hz(args: &Args) -> u32 {
+    if let Some(hz) = args.refresh {
+        return hz.clamp(1, 480);
+    }
+    crate::screen::main_display_refresh_hz().map_or(60, |hz| hz.clamp(30, 240))
+}
+
 fn run(args: Args) -> Result<()> {
     let check = peregrine_hv::check_host();
     if !check.available {
@@ -302,6 +310,7 @@ fn run(args: Args) -> Result<()> {
         None => start_android(&args, width, height)?,
     };
     let Running { machine, display, touch, keyboard, title, _android } = running;
+    log::info!("安卓屏幕刷新率 {} Hz（--refresh 可以改）", display.refresh_hz());
 
     let closer = machine.clone();
     let adb = _android.as_ref().and_then(|vm| vm.adb);

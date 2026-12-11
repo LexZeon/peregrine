@@ -1,6 +1,42 @@
 //! 生成显示器的 EDID（客户机靠它得知屏幕的原生分辨率和刷新率）。
 
-/// 生成一个 128 字节的 EDID 1.4 基本块。
+/// EDID 详细时序里像素时钟的上限：16 位，以 10 kHz 为单位。
+const MAX_CLOCK_HZ: u64 = u16::MAX as u64 * 10_000;
+
+/// 消隐（行、场各自的总宽度、前肩、同步宽度）。
+#[derive(Clone, Copy)]
+struct Blanking {
+    h: u32,
+    h_front: u32,
+    h_sync: u32,
+    v: u32,
+    v_front: u32,
+    v_sync: u32,
+}
+
+/// 平常用的，和 crosvm 一样宽。
+const NORMAL: Blanking = Blanking { h: 160, h_front: 48, h_sync: 32, v: 50, v_front: 3, v_sync: 10 };
+/// 高分辨率 + 高刷新率时用最窄的（行消隐同 CVT-RB v2），让像素时钟放得下。客户机是虚拟屏，
+/// 消隐只影响它算出来的刷新率。
+const NARROW: Blanking = Blanking { h: 80, h_front: 8, h_sync: 32, v: 6, v_front: 1, v_sync: 2 };
+
+fn clock_hz(width: u32, height: u32, b: Blanking, refresh_hz: u32) -> u64 {
+    (width.min(4095) + b.h) as u64 * (height.min(4095) + b.v) as u64 * refresh_hz as u64
+}
+
+fn blanking_for(width: u32, height: u32, refresh_hz: u32) -> Option<Blanking> {
+    [NORMAL, NARROW].into_iter().find(|&b| clock_hz(width, height, b, refresh_hz) <= MAX_CLOCK_HZ)
+}
+
+/// 这个分辨率下实际能告诉客户机的刷新率：要的那个放得下就用它；放不下时用它的二分之一、三分之一……
+/// 里放得下的最高一个（1080×2400 要 240 Hz 时给 120）。这样客户机的帧和主机显示器的帧还能对齐；
+/// 降到「放得下的最高刷新率」（216 Hz）的话，240 Hz 的显示器上每秒要重复二十多帧，看着一顿一顿的。
+pub fn achievable_refresh(width: u32, height: u32, wanted: u32) -> u32 {
+    let wanted = wanted.max(1);
+    (1..=wanted).map(|d| wanted / d).find(|&hz| blanking_for(width, height, hz).is_some()).unwrap_or(1)
+}
+
+/// 生成一个 128 字节的 EDID 1.4 基本块。刷新率放不下时按 [`achievable_refresh`] 降。
 ///
 /// 厂商、型号和显示器名称照搬 crosvm 的取值：安卓 Cuttlefish 镜像里触摸屏的配置文件
 /// 是按「由这几个字段算出来的显示器 ID」把触摸屏绑到显示器上的，换了名字触摸就对不上屏。
@@ -34,11 +70,11 @@ pub fn build(width: u32, height: u32, refresh_hz: u32) -> [u8; 128] {
 
     // 详细时序：唯一的、也是原生的显示模式。
     let (h, v) = (width.min(4095), height.min(4095));
-    let (h_blank, h_front, h_sync) = (160u32, 48u32, 32u32);
-    let (v_blank, v_front, v_sync) = (50u32, 3u32, 10u32);
-    let total = (h + h_blank) as u64 * (v + v_blank) as u64;
-    // 像素时钟以 10 kHz 为单位、只有 16 位；超大分辨率 + 高刷新率放不下时降到放得下的最高刷新率。
-    let clock = (total * refresh_hz as u64 / 10_000).clamp(1, u16::MAX as u64) as u16;
+    let refresh_hz = achievable_refresh(width, height, refresh_hz);
+    let b = blanking_for(width, height, refresh_hz).unwrap_or(NARROW);
+    let (h_blank, h_front, h_sync) = (b.h, b.h_front, b.h_sync);
+    let (v_blank, v_front, v_sync) = (b.v, b.v_front, b.v_sync);
+    let clock = (clock_hz(width, height, b, refresh_hz).div_ceil(10_000)).clamp(1, u16::MAX as u64) as u16;
     let d = &mut e[54..72];
     d[0..2].copy_from_slice(&clock.to_le_bytes());
     d[2] = h as u8;
@@ -90,6 +126,36 @@ mod tests {
         let refresh = clock as f64 / ((h + h_blank) as f64 * (v + v_blank) as f64);
         assert!((refresh - 60.0).abs() < 0.1, "刷新率 {refresh}");
         assert_eq!(&e[77..90], b"CrosvmDisplay");
+    }
+
+    /// 从 EDID 里读回分辨率和刷新率（和 Linux 的 drm_mode_vrefresh 一样用像素时钟除以总像素数）。
+    fn mode_of(e: &[u8; 128]) -> (u32, u32, f64) {
+        let d = &e[54..72];
+        let h = d[2] as u32 | ((d[4] as u32) >> 4) << 8;
+        let v = d[5] as u32 | ((d[7] as u32) >> 4) << 8;
+        let h_blank = d[3] as u32 | (d[4] as u32 & 0xf) << 8;
+        let v_blank = d[6] as u32 | (d[7] as u32 & 0xf) << 8;
+        let clock = u16::from_le_bytes([d[0], d[1]]) as f64 * 10_000.0;
+        (h, v, clock / ((h + h_blank) as f64 * (v + v_blank) as f64))
+    }
+
+    #[test]
+    fn narrow_blanking_keeps_a_high_rate_that_almost_fits() {
+        // 1080×2400：平常的消隐下 234 Hz 放不下，换最窄的就放得下。
+        assert_eq!(achievable_refresh(1080, 2400, 234), 234);
+        let (h, v, refresh) = mode_of(&build(1080, 2400, 234));
+        assert_eq!((h, v), (1080, 2400));
+        assert!((refresh - 234.0).abs() < 0.1, "刷新率 {refresh}");
+    }
+
+    #[test]
+    fn rates_that_cannot_fit_fall_back_to_a_divisor() {
+        assert_eq!(achievable_refresh(1080, 2400, 240), 120);
+        assert_eq!(achievable_refresh(1080, 2400, 120), 120);
+        assert_eq!(achievable_refresh(720, 1280, 240), 240);
+        assert_eq!(achievable_refresh(1440, 3200, 240), 120);
+        let (_, _, refresh) = mode_of(&build(1080, 2400, 240));
+        assert!((refresh - 120.0).abs() < 0.1, "刷新率 {refresh}");
     }
 
     #[test]

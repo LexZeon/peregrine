@@ -28,6 +28,9 @@ pub struct BootArgs {
     /// 屏幕密度（dpi）
     #[arg(long, default_value_t = 320)]
     density: u32,
+    /// 屏幕刷新率（Hz）
+    #[arg(long, default_value_t = 60)]
+    refresh: u32,
     /// 追加或覆盖 bootconfig 参数，形如 键=值；可重复
     #[arg(long = "bootconfig", value_name = "键=值")]
     bootconfig: Vec<String>,
@@ -111,6 +114,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     config.width = width;
     config.height = height;
     config.density = args.density;
+    config.refresh_hz = args.refresh;
     config.extra_cmdline = args.cmdline;
     config.network = !args.no_net;
     config.net_host_loopback = args.net_host_loopback;

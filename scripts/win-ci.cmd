@@ -99,21 +99,19 @@ echo == guest busy before
 %EXE% --instance "%INST%" shell "for i in 1 2 3 4; do timeout 5 sh -c 'while :; do :; done' & done; wait"
 echo == guest busy after
 %EXE% --instance "%INST%" info
+call :swipecost "%INST%" 60
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
-rem Same bench on a second fresh instance with the boost off: what the boost buys.
-echo == bench boost off
-set "INSTO=%LOCALAPPDATA%\Peregrine\instances\ci-boostoff"
-if exist "%INSTO%" rmdir /s /q "%INSTO%"
-start "" /b cmd /c "set PEREGRINE_HOST_BOOST=off&& %EXE% --instance "%INSTO%" boot --quiet --no-serial-logcat --timeout 900 > "%TEMP%\peregrine-boot-off.log" 2>&1"
-%EXE% --instance "%INSTO%" wait-boot --timeout 300
-%EXE% --instance "%INSTO%" bench
-rem The boost runs one spinner; two spinners were the smallest count tried before. Does one do as well?
-for %%n in (1 2) do (
-  echo == bench boost off host-spin %%n
-  %EXE% --instance "%INSTO%" bench --host-spin %%n
-)
-%EXE% --instance "%INSTO%" stop
+rem The same on a second fresh instance whose screen runs at 120 Hz: how much touch-to-frame latency it saves
+rem and how much more guest CPU the same swipes cost (software rendering doubles its work).
+echo == bench refresh 120
+set "INSTR=%LOCALAPPDATA%\Peregrine\instances\ci-120hz"
+if exist "%INSTR%" rmdir /s /q "%INSTR%"
+start "" /b cmd /c "%EXE% --instance "%INSTR%" boot --quiet --no-serial-logcat --refresh 120 --timeout 900 > "%TEMP%\peregrine-boot-120.log" 2>&1"
+%EXE% --instance "%INSTR%" wait-boot --timeout 300
+%EXE% --instance "%INSTR%" bench
+call :swipecost "%INSTR%" 120
+%EXE% --instance "%INSTR%" stop
 echo == boot log
 ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
@@ -121,8 +119,20 @@ copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
 rem (Earlier runs settled the others: write-through made a fresh boot 31 s instead of 8 s, skipping host flushes
 rem and pinning device threads changed nothing, a guest that never WFIs boots 0.5 s faster but burns every core.)
+rem The host boost was settled the same way: off, a fresh boot took 13.5-14.7 s instead of 7.8 s.
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
-call :cmpboot boostoff PEREGRINE_HOST_BOOST off --no-serial-logcat
+exit /b 0
+
+rem call :swipecost "INSTANCE" NAME  -- 40 swipes; info before and after (frames, host_cpu_ms, vcpu_runtime_ms).
+:swipecost
+echo == swipe cost %2 before
+%EXE% --instance %1 info
+for /l %%i in (1,1,20) do (
+  %EXE% --instance %1 swipe 360 1100 360 300 --ms 250 >nul
+  %EXE% --instance %1 swipe 360 300 360 1100 --ms 250 >nul
+)
+echo == swipe cost %2 after
+%EXE% --instance %1 info
 exit /b 0
 
 :publish

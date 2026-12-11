@@ -23,3 +23,6 @@ clap = { version = "4", features = ["derive"] }
 winit = "0.30"
 softbuffer = "0.4"
 png = "0.18"
+
+[target.'cfg(all(target_arch = "aarch64", windows))'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
