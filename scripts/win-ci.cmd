@@ -60,7 +60,7 @@ echo == boot
 rem A fresh instance every time, so one run cannot be affected by what an earlier one left behind.
 if exist "%INST%" rmdir /s /q "%INST%"
 set PEREGRINE_MMIO_PROFILE=1
-start "" /b cmd /c "%EXE% --instance "%INST%" boot --quiet --no-serial-logcat --timeout 900 --stats > "%TEMP%\peregrine-boot.log" 2>&1"
+start "" /b cmd /c "%EXE% -v --instance "%INST%" boot --quiet --no-serial-logcat --timeout 900 --stats > "%TEMP%\peregrine-boot.log" 2>&1"
 set PEREGRINE_MMIO_PROFILE=
 %EXE% --instance "%INST%" wait-boot --timeout 300
 echo WAITBOOT_EXIT=%ERRORLEVEL%

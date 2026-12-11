@@ -78,38 +78,66 @@ impl VirtioConfig {
 /// 在后台让 hypervisor 把客户机内存提前备好，和开机同时进行。
 ///
 /// Windows 上客户机第一次碰到每一页内存要多花几微秒（实测首次写入只有再次写入的四分之一速度），
-/// 开机要碰几十万页，这是开机比 Mac 慢的主要原因之一。从高地址往低地址备：Linux 的页分配器
-/// 先发高地址的页。客户机已经碰过的页再备一次没有代价。后端不需要或做不到时第一块就会停下。
+/// 开机要碰几十万页，这是开机比 Mac 慢的主要原因之一（真机上做了以后桌面从 16.5 秒提前到 10.9 秒）。
+/// 几个线程一起从高地址往低地址备：Linux 的页分配器先发高地址的页。客户机已经碰过的页再备一次
+/// 没有代价。后端不需要或做不到时第一块就会停下。
 fn prefault_in_background(vm: std::sync::Weak<Vm>, mem: GuestMemory) {
-    const CHUNK: usize = 64 << 20;
-    let spawned = std::thread::Builder::new().name("prefault".into()).spawn(move || {
-        let started = Instant::now();
-        let mut end = mem.len();
-        while end > 0 {
-            let start = end.saturating_sub(CHUNK);
-            // 虚拟机没了就停；`mem` 由本线程持有，备的过程中内存不会被释放。
-            let Some(vm) = vm.upgrade() else { return };
-            match vm.prefault_memory(mem.base() + start as u64, end - start) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    log::debug!("提前备好客户机内存：{e}");
+    const CHUNK: usize = 32 << 20;
+    const THREADS: usize = 4;
+    let chunks = mem.len().div_ceil(CHUNK);
+    let next = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicU64::new(0));
+    // 还在干活的线程数；最后一个收尾的报告结果。
+    let running = Arc::new(AtomicU64::new(THREADS as u64));
+    let started = Instant::now();
+    for index in 0..THREADS {
+        let (vm, mem, next, stop, done) = (vm.clone(), mem.clone(), next.clone(), stop.clone(), done.clone());
+        let running_here = running.clone();
+        let spawned = std::thread::Builder::new().name(format!("prefault-{index}")).spawn(move || {
+            loop {
+                let chunk = next.fetch_add(1, Ordering::Relaxed) as usize;
+                if chunk >= chunks || stop.load(Ordering::Relaxed) {
                     break;
                 }
+                // 第 0 块是最高的那块。
+                let end = mem.len() - chunk * CHUNK;
+                let start = end.saturating_sub(CHUNK);
+                // 虚拟机没了就停；`mem` 由本线程持有，备的过程中内存不会被释放。
+                let Some(vm) = vm.upgrade() else { break };
+                match vm.prefault_memory(mem.base() + start as u64, end - start) {
+                    Ok(true) => {
+                        done.fetch_add((end - start) as u64, Ordering::Relaxed);
+                    }
+                    Ok(false) => {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(e) => {
+                        if !stop.swap(true, Ordering::Relaxed) {
+                            log::warn!("提前备好客户机内存失败：{e}");
+                        }
+                        break;
+                    }
+                }
             }
-            end = start;
+            if running_here.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let bytes = done.load(Ordering::Relaxed);
+                if bytes > 0 {
+                    log::info!(
+                        "提前备好客户机内存 {} MiB，用了 {:.2} 秒",
+                        bytes >> 20,
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            log::debug!("没能启动备内存的线程：{e}");
+            // 没起来的线程不会来减计数，替它们减掉。已经起来的线程会把剩下的块做完。
+            running.fetch_sub((THREADS - index) as u64, Ordering::AcqRel);
+            break;
         }
-        let done = mem.len() - end;
-        if done > 0 {
-            log::info!(
-                "提前备好客户机内存 {} MiB，用了 {:.2} 秒",
-                done >> 20,
-                started.elapsed().as_secs_f64()
-            );
-        }
-    });
-    if let Err(e) = spawned {
-        log::debug!("没能启动备内存的线程：{e}");
     }
 }
 
