@@ -5,6 +5,7 @@ pub mod arch;
 pub mod bus;
 pub mod devices;
 pub mod disk;
+pub mod display;
 pub mod irq;
 #[cfg(target_arch = "aarch64")]
 pub mod machine;

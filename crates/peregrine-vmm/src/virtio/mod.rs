@@ -2,9 +2,13 @@
 
 pub mod blk;
 pub mod console;
+pub mod edid;
+pub mod gpu;
+pub mod input;
 pub mod mmio;
 pub mod queue;
 pub mod rng;
+mod worker;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
