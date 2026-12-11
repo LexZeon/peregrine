@@ -15,7 +15,7 @@
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::cursor::Cursor;
 use super::{align_up, check_range, crc32, invalid, total_len, write_denied, Disk, IoBuf};
@@ -146,6 +146,9 @@ struct Member {
     /// 上次 flush 之后被写过。一次 FLUSH 因此只落盘真正写过的成员，
     /// 而不是把十几个分区背后的文件挨个 fsync 一遍。
     dirty: AtomicBool,
+    /// 同一成员的 flush 排队做。没有它的话，两个队列同时来 FLUSH 时，后一个看到标记已经被前一个
+    /// 清掉就直接返回成功了，而前一个的 fsync 还没做完：客户机以为落盘了的数据其实还没落。
+    flushing: Mutex<()>,
 }
 
 pub struct CompositeDisk {
@@ -223,7 +226,12 @@ impl CompositeDisk {
 
         let members: Box<[Member]> = partitions
             .into_iter()
-            .map(|part| Member { writable: !part.disk.read_only(), disk: part.disk, dirty: AtomicBool::new(false) })
+            .map(|part| Member {
+                writable: !part.disk.read_only(),
+                disk: part.disk,
+                dirty: AtomicBool::new(false),
+                flushing: Mutex::new(()),
+            })
             .collect();
         Ok(CompositeDisk {
             size,
@@ -391,6 +399,9 @@ impl Disk for CompositeDisk {
     fn flush(&self) -> io::Result<()> {
         let mut result = Ok(());
         for member in self.members.iter().filter(|m| m.writable) {
+            // 标记是 flush 开始时清的，所以不拿锁看到「没写过」并不说明落盘了：可能有一个
+            // flush 正在刷它。必须排在它后面。没有争用时加一次锁只要几十纳秒。
+            let _turn = member.flushing.lock().unwrap_or_else(PoisonError::into_inner);
             if !member.dirty.swap(false, Ordering::AcqRel) {
                 continue;
             }
@@ -408,6 +419,7 @@ impl Disk for CompositeDisk {
 mod tests {
     use super::*;
     use crate::disk::testutil::{noise, read_split, read_vec, write_split, MemDisk};
+    use crate::disk::IoBuf;
 
     const MIB: usize = 1 << 20;
 
@@ -697,6 +709,64 @@ mod tests {
         f.disk.write_all_at(f.disk.partitions()[4].offset, &[1u8; 512]).unwrap();
         f.disk.flush().unwrap();
         assert_eq!(flushes(&f), [0, 1, 1, 0, 1]);
+    }
+
+    /// flush 会停住、直到放行的盘：看并发的第二个 flush 会不会抢在第一个完成之前返回。
+    struct GatedDisk {
+        inner: MemDisk,
+        entered: std::sync::mpsc::SyncSender<()>,
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Disk for GatedDisk {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+        unsafe fn read_at(&self, offset: u64, bufs: &[IoBuf]) -> io::Result<()> {
+            self.inner.read_at(offset, bufs)
+        }
+        unsafe fn write_at(&self, offset: u64, bufs: &[IoBuf]) -> io::Result<()> {
+            self.inner.write_at(offset, bufs)
+        }
+        fn flush(&self) -> io::Result<()> {
+            let _ = self.entered.send(());
+            let _ = self.gate.lock().unwrap().recv();
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn a_concurrent_flush_waits_for_the_one_in_progress() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (entered_tx, entered) = mpsc::sync_channel(4);
+        let (open, gate) = mpsc::channel();
+        let member =
+            Arc::new(GatedDisk { inner: MemDisk::new(vec![0u8; MIB], false), entered: entered_tx, gate: Mutex::new(gate) });
+        let disk = Arc::new(CompositeDisk::new("gated", vec![Partition::new("userdata", member.clone())]).unwrap());
+        disk.write_all_at(disk.partitions()[0].offset, &[1u8; 512]).unwrap();
+
+        let first = std::thread::spawn({
+            let disk = disk.clone();
+            move || disk.flush().unwrap()
+        });
+        entered.recv().unwrap();
+        // 第一个 flush 停在成员盘里；这时第二个 flush 不能先返回。
+        let (done_tx, done) = mpsc::channel();
+        let second = std::thread::spawn({
+            let disk = disk.clone();
+            move || {
+                disk.flush().unwrap();
+                done_tx.send(()).unwrap();
+            }
+        });
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "第二个 flush 抢在第一个落盘之前返回了");
+        open.send(()).unwrap();
+        first.join().unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        second.join().unwrap();
+        // 第二个排到时写入已经落盘，不用再刷一次。
+        assert_eq!(member.inner.flushes.load(Ordering::Relaxed), 1);
     }
 
     #[test]

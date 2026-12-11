@@ -62,6 +62,35 @@ pub fn run(dir: &Path) -> io::Result<Vec<Row>> {
             flush(&sparse, mode)
         }));
     }
+    // 客户机的一次 FLUSH 前面通常不只一页：开机时平均每次 FLUSH 前写了十来页，分散在各处。
+    // 先把一块 16 MiB 的区域写满（空间分配好），再量一次刷盘要落多少页时花多久。
+    let dense = SPARSE_LEN - (16 << 20);
+    let chunk = vec![0x3cu8; 1 << 20];
+    for m in 0..16u64 {
+        write(&sparse, dense + (m << 20), &chunk).map_err(io::Error::other)?;
+    }
+    flush(&sparse, default).map_err(io::Error::other)?;
+    let page = |n: u64| dense + (n * 7919 % 4096) * BLOCK as u64;
+    rows.push(measure("覆盖 1 页+刷盘", |i| {
+        write(&sparse, page(i), &data)?;
+        flush(&sparse, default)
+    }));
+    rows.push(measure("覆盖分散的 16 页+刷盘", |i| {
+        for k in 0..16 {
+            write(&sparse, page(i * 16 + k), &data)?;
+        }
+        flush(&sparse, default)
+    }));
+    rows.push(measure("覆盖连续的 16 页+刷盘", |i| {
+        write(&sparse, dense + (i % 256) * (64 << 10), &chunk[..64 << 10])?;
+        flush(&sparse, default)
+    }));
+    rows.push(measure("覆盖分散的 16 页不刷", |i| {
+        for k in 0..16 {
+            write(&sparse, page(i * 16 + k), &data)?;
+        }
+        Ok(())
+    }));
     drop(sparse);
 
     // 普通（非稀疏）文件：在末尾追加，每次都刷盘。

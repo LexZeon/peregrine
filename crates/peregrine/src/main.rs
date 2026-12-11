@@ -9,6 +9,8 @@ mod ctl;
 mod doctor;
 #[cfg(target_arch = "aarch64")]
 mod hvbench;
+// 采样文件的格式在 peregrine-vmm 里，而这个 crate 只在 aarch64 上依赖它（采样器也只接在 aarch64 的机器模型上）。
+#[cfg(target_arch = "aarch64")]
 mod pcreport;
 mod image;
 mod logger;
@@ -63,6 +65,7 @@ enum Command {
     #[command(hide = true)]
     HvBench,
     /// 把开机时的 PC 采样（环境变量 PEREGRINE_PC_SAMPLE_US）对到内核函数名，按阶段列出最热的（开发用）
+    #[cfg(target_arch = "aarch64")]
     #[command(hide = true)]
     PcReport(pcreport::PcReportArgs),
     #[command(flatten)]
@@ -83,6 +86,7 @@ fn main() {
         Command::Mcp => mcp::run(cli.target),
         #[cfg(target_arch = "aarch64")]
         Command::HvBench => hvbench::run(),
+        #[cfg(target_arch = "aarch64")]
         Command::PcReport(args) => pcreport::run(&cli.target, args),
         Command::Ctl(command) => ctl::run(cli.target, command),
     };

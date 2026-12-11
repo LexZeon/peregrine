@@ -127,6 +127,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `PEREGRINE_MSIX` | 1 | 0 让 PCI 设备退回 INTx 中断 |
 | `PEREGRINE_DOORBELL` | 0 | 1 让磁盘和 GPU 的 virtio 通知走 WHPX 门铃、不陷出（只有 Windows 有；实测送达慢约 150 微秒，所以默认不用） |
 | `PEREGRINE_BLK_QUEUES` | 4 | 磁盘请求队列数（每个队列一个工作线程），1..16 |
+| `PEREGRINE_BLK_FLUSH` | 1 | 0 让客户机的 FLUSH 不落盘、直接完成。**不安全**（主机崩溃或断电时安卓的文件系统可能损坏），只用来量刷盘占了多少时间 |
 | `PEREGRINE_BLK_POLL_US` | 200 | 磁盘工作线程处理完一批请求后原地等多少微秒再睡 |
 | `PEREGRINE_IO_HANDLES` | 8 | 仅 Windows：每个镜像文件多开几个句柄，让几个线程同时读写时不在同一个文件对象上排队，1..32 |
 | `PEREGRINE_IO_PERF` | — | 0 不提升设备线程的调度等级，1 只提等级、不限定在性能核上 |

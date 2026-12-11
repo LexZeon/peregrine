@@ -57,6 +57,19 @@ fn poll_window() -> Duration {
     })
 }
 
+/// 环境变量 `PEREGRINE_BLK_FLUSH=0`：客户机的 FLUSH 直接回成功、不让主机落盘。只给对照试验用——
+/// 主机系统崩溃或断电时客户机的文件系统可能损坏——用来量刷盘在开机等场景的关键路径上占多少。
+fn host_flush_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("PEREGRINE_BLK_FLUSH").map_or(true, |v| v != "0");
+        if !enabled {
+            log::warn!("PEREGRINE_BLK_FLUSH=0：客户机的 FLUSH 不落盘（只用于对照试验，主机崩溃时数据可能损坏）");
+        }
+        enabled
+    })
+}
+
 /// 进程里所有 virtio-blk 设备的累计耗时，用来把「客户机看到的一次读盘要多久」拆开：
 /// 读写主机文件花了多少、工作线程被叫醒花了多少、发中断花了多少。常开，开销是每个请求
 /// 几次读时钟。
@@ -71,6 +84,10 @@ pub mod profile {
     pub(super) static WAKE_NANOS: AtomicU64 = AtomicU64::new(0);
     pub(super) static IRQS: AtomicU64 = AtomicU64::new(0);
     pub(super) static IRQ_NANOS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WRITES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WRITE_NANOS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static FLUSHES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static FLUSH_NANOS: AtomicU64 = AtomicU64::new(0);
 
     /// 进程内单调时钟，纳秒。0 留给「没有记录」。
     pub(super) fn now() -> u64 {
@@ -89,6 +106,11 @@ pub mod profile {
         /// 发出的中断数，和发中断一共花的纳秒。
         pub irqs: u64,
         pub irq_nanos: u64,
+        /// 其中写请求、FLUSH 请求各自的个数和主机侧耗时（已经算在 `requests` / `io_nanos` 里）。
+        pub writes: u64,
+        pub write_nanos: u64,
+        pub flushes: u64,
+        pub flush_nanos: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -100,6 +122,10 @@ pub mod profile {
             wake_nanos: load(&WAKE_NANOS),
             irqs: load(&IRQS),
             irq_nanos: load(&IRQ_NANOS),
+            writes: load(&WRITES),
+            write_nanos: load(&WRITE_NANOS),
+            flushes: load(&FLUSHES),
+            flush_nanos: load(&FLUSH_NANOS),
         }
     }
 }
@@ -352,17 +378,29 @@ fn handle(disk: &dyn Disk, mem: &GuestMemory, chain: &Chain, s: &mut Scratch, id
                 Err(()) => (S_IOERR, 0),
             },
             T_OUT if disk.read_only() => (S_IOERR, 0),
-            T_OUT => match transfer(disk, mem, sector, &s.out, &mut s.iov, true) {
-                Ok(_) => (S_OK, 0),
-                Err(()) => (S_IOERR, 0),
-            },
-            T_FLUSH => match disk.flush() {
-                Ok(()) => (S_OK, 0),
-                Err(e) => {
-                    log::warn!("virtio-blk: flush 失败: {e}");
-                    (S_IOERR, 0)
+            T_OUT => {
+                let started = profile::now();
+                let result = transfer(disk, mem, sector, &s.out, &mut s.iov, true);
+                profile::WRITES.fetch_add(1, Ordering::Relaxed);
+                profile::WRITE_NANOS.fetch_add(profile::now() - started, Ordering::Relaxed);
+                match result {
+                    Ok(_) => (S_OK, 0),
+                    Err(()) => (S_IOERR, 0),
                 }
-            },
+            }
+            T_FLUSH => {
+                let started = profile::now();
+                let result = if host_flush_enabled() { disk.flush() } else { Ok(()) };
+                profile::FLUSHES.fetch_add(1, Ordering::Relaxed);
+                profile::FLUSH_NANOS.fetch_add(profile::now() - started, Ordering::Relaxed);
+                match result {
+                    Ok(()) => (S_OK, 0),
+                    Err(e) => {
+                        log::warn!("virtio-blk: flush 失败: {e}");
+                        (S_IOERR, 0)
+                    }
+                }
+            }
             T_GET_ID => match s.inn.first() {
                 Some(&(addr, len)) => {
                     let n = len.min(id.len());

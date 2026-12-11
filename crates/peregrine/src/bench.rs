@@ -476,10 +476,26 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         let loop_of = |conv: &str| {
             format!("i=0; while [ $i -lt {SYNCS} ]; do dd if=/dev/zero of={file}.s bs=4096 count=1 {conv} 2>/dev/null; i=$((i+1)); done")
         };
+        let host_before = info(&mut control)?["blk"].clone();
         let with = timed_shell(&target, &loop_of("conv=fsync"))?;
+        let host_after = info(&mut control)?["blk"].clone();
         let without = timed_shell(&target, &loop_of(""))?;
         let _ = timed_shell(&target, &format!("rm -f {file}.s"));
-        Ok(((with - without) / SYNCS as f64 * 1e3).max(0.0))
+        // 这段时间里主机上每个 FLUSH、每个写请求各花多久：客户机的一次 fsync 通常是几个写加一两个 FLUSH。
+        let delta = |key: &str| {
+            host_after[key].as_u64().unwrap_or(0).saturating_sub(host_before[key].as_u64().unwrap_or(0)) as f64
+        };
+        let per = |nanos: &str, count: &str| {
+            let n = delta(count);
+            (n > 0.0).then(|| (delta(nanos) / n / 100.0).round() / 10.0)
+        };
+        let breakdown = json!({
+            "flushes": delta("flushes"),
+            "host_flush_us": per("flush_ns", "flushes"),
+            "writes": delta("writes"),
+            "host_write_us": per("write_ns", "writes"),
+        });
+        Ok((((with - without) / SYNCS as f64 * 1e3).max(0.0), breakdown))
     });
 
     // adb 通道（vsock）：主机上不落盘，量的是通道本身。
@@ -539,7 +555,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "disk_read_mib_s": read.map(per_sec),
         "disk_random_read_us": small.as_ref().map(|(secs, _)| round(secs * 1e6, 0)),
         "disk_random_read_breakdown": small.as_ref().map(|(_, breakdown)| breakdown.clone()),
-        "fsync_ms": fsync.map(|ms| round(ms, 2)),
+        "fsync_ms": fsync.as_ref().map(|(ms, _)| round(*ms, 2)),
+        "fsync_breakdown": fsync.as_ref().map(|(_, breakdown)| breakdown.clone()),
         "adb_pull_mib_s": pull.map(|v| round(v, 0)),
         "adb_push_mib_s": push.map(|v| round(v, 0)),
         "size_mib": mb,
@@ -633,6 +650,19 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         );
     }
     println!("fsync           每次 {} 毫秒", show("fsync_ms"));
+    if let Some(b) = result["fsync_breakdown"].as_object() {
+        let field = |key: &str| match &b[key] {
+            Value::Null => "?".to_string(),
+            value => value.to_string(),
+        };
+        println!(
+            "                其中主机 FLUSH 每个 {} 微秒（{} 个）、写请求每个 {} 微秒（{} 个）",
+            field("host_flush_us"),
+            field("flushes"),
+            field("host_write_us"),
+            field("writes")
+        );
+    }
     println!("adb 取回        {} MiB/s", show("adb_pull_mib_s"));
     println!("adb 推送        {} MiB/s", show("adb_push_mib_s"));
     Ok(0)

@@ -349,6 +349,8 @@ mod server {
                     "requests": p.requests, "io_ns": p.io_nanos,
                     "wakeups": p.wakeups, "wake_ns": p.wake_nanos,
                     "irqs": p.irqs, "irq_ns": p.irq_nanos,
+                    "writes": p.writes, "write_ns": p.write_nanos,
+                    "flushes": p.flushes, "flush_ns": p.flush_nanos,
                 });
                 Ok((
                     json!({

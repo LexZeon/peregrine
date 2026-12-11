@@ -96,6 +96,8 @@ rem Same again with the vCPU PC sampler on (1 kHz per vCPU); pc-report-pcs-*.txt
 call :cmpboot pcs PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
 rem A second sampled set: the occasional ~10 s boot stall shows up in maybe one boot in six.
 call :cmpboot pcs2 PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
+rem Guest FLUSH completes without a host flush (experiment only): how much of the boot waits on flushing.
+call :cmpboot noflush PEREGRINE_BLK_FLUSH 0 --no-serial-logcat
 exit /b 0
 
 :publish
@@ -130,7 +132,7 @@ start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_|sf_stop_bootanim' | cut -c19-110; getprop | grep -E 'ro.boottime.(init|vold|zygote|adbd)]'; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
 rem Full kernel log with timestamps (the big buffer keeps it from wrapping), one file per boot.
 %EXE% --instance "%INSTX%" shell dmesg > "%OUT%\dmesg-%1-%ITER%.txt"
-%EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
+%EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits" /c:"writes" /c:"flushes"
 if "%2"=="PEREGRINE_PC_SAMPLE_US" %EXE% --instance "%INSTX%" pc-report --top 25 > "%OUT%\pc-report-%1-%ITER%.txt" 2>&1
 %EXE% --instance "%INSTX%" stop
 ping -n 2 127.0.0.1 >nul
