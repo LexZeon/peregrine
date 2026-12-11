@@ -113,8 +113,8 @@ impl WHV_CAPABILITY {
 // ---- 分区属性（两种架构共有的） ----
 
 pub(crate) const WHvPartitionPropertyCodeExtendedVmExits: u32 = 0x0000_0001;
-/// 值是 `BOOL`。默认 TRUE：虚拟机和创建它的进程不在同一个安全域，进出虚拟机时 hypervisor
-/// 要做防侧信道的清理。
+/// 值是 `BOOL`。默认 TRUE（虚拟机和创建它的进程不在同一个安全域）。在 Windows ARM64 真机上
+/// 试过设成 FALSE：陷出往返、跨核唤醒、开机时间都没有变化，所以保持默认。
 pub(crate) const WHvPartitionPropertyCodeSeparateSecurityDomain: u32 = 0x0000_0003;
 pub(crate) const WHvPartitionPropertyCodeProcessorCount: u32 = 0x0000_1fff;
 

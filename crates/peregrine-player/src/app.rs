@@ -147,11 +147,6 @@ struct Running {
     _android: Option<peregrine_runtime::AndroidVm>,
 }
 
-fn default_cpus() -> u32 {
-    // 给主机留一半核：界面、显卡线程和用户自己的其它程序都要用。
-    (std::thread::available_parallelism().map_or(2, |n| n.get() as u32) / 2).clamp(2, 8)
-}
-
 fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     let image = match &args.image {
         Some(dir) => dir.clone(),
@@ -170,7 +165,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
         );
     }
     let mut config = peregrine_runtime::AndroidConfig::new(&image, &instance);
-    config.cpus = args.cpus.unwrap_or_else(default_cpus);
+    config.cpus = args.cpus.unwrap_or_else(peregrine_runtime::default_cpus);
     config.memory_mb = args.mem;
     config.width = width;
     config.height = height;
@@ -222,7 +217,7 @@ fn start_linux(args: &Args, kernel: &Path, width: u32, height: u32) -> Result<Ru
     }
 
     let machine = Arc::new(Machine::new(MachineConfig {
-        cpus: args.cpus.unwrap_or_else(default_cpus),
+        cpus: args.cpus.unwrap_or_else(peregrine_runtime::default_cpus),
         mem_size: args.mem << 20,
         kernel,
         initrd,

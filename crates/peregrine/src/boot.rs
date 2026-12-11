@@ -16,9 +16,9 @@ pub struct BootArgs {
     /// 默认 ~/.peregrine/images/default（用 peregrine image fetch 下载）
     #[arg(long)]
     image: Option<PathBuf>,
-    /// vCPU 个数
-    #[arg(long, default_value_t = 4)]
-    cpus: u32,
+    /// vCPU 个数；默认主机逻辑核的一半（2 到 8 个）
+    #[arg(long)]
+    cpus: Option<u32>,
     /// 内存，MiB
     #[arg(long, default_value_t = 4096)]
     mem: u64,
@@ -96,7 +96,9 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     }
     let instance = target.dir()?;
     let mut config = AndroidConfig::new(&image, &instance);
-    config.cpus = args.cpus;
+    if let Some(cpus) = args.cpus {
+        config.cpus = cpus;
+    }
     config.memory_mb = args.mem;
     config.width = width;
     config.height = height;
