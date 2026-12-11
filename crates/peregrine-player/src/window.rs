@@ -282,14 +282,14 @@ impl App {
                     match file_drop::action_for(one) {
                         _ if self.dropper.is_none() => "这台虚拟机没开 adb，不能拖入文件".to_string(),
                         Action::Install => format!("松开鼠标安装 {name}"),
-                        Action::Push { dir } if dir.starts_with("/sdcard/Android/obb/") => {
+                        Action::Push { dir, .. } if dir.starts_with("/sdcard/Android/obb/") => {
                             format!("松开鼠标把游戏数据包 {name} 放进 {}", dir.trim_start_matches("/sdcard/"))
                         }
                         Action::Push { .. } => format!("松开鼠标把 {name} 放进安卓的「下载」"),
                         Action::Unsupported(why) => why,
                     }
                 }
-                many => format!("松开鼠标处理这 {} 个文件（APK 安装，其他放进安卓的「下载」）", many.len()),
+                many => format!("松开鼠标处理这 {} 个文件（安装包安装，其他放进安卓的「下载」）", many.len()),
             })
         } else {
             self.status.as_ref().map(|(text, _)| text.clone())

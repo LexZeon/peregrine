@@ -1303,6 +1303,8 @@ dependencies = [
 name = "peregrine-adb"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "thiserror 2.0.21",
 ]
 

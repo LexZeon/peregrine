@@ -1,4 +1,5 @@
-//! 把文件拖进窗口：APK 直接装进安卓，游戏的 OBB 数据包放到它该在的 `Android/obb/<包名>/` 下，
+//! 把文件拖进窗口：APK 和分包（.xapk、.apks、.apkm）直接装进安卓（分包里的 OBB 一起放好），
+//! 游戏的 OBB 数据包放到它该在的 `Android/obb/<包名>/` 下（同名的覆盖：游戏只认这个名字），
 //! 别的文件放进安卓的「下载」目录（安卓会自动把它收进媒体库，相册、文件管理里马上能看到）。
 //!
 //! 全部在一个后台线程里按拖进来的顺序一个个做，窗口不会卡；安卓还没启动完时先等它。
@@ -10,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use peregrine_adb::package::{self, obb_package};
 use peregrine_adb::Adb;
 
 /// 安卓的「下载」目录。
@@ -30,9 +32,10 @@ const INSTALL_OPTIONS: &[&str] = &["-r", "-t", "--bypass-low-target-sdk-block"];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Install,
-    /// 放进安卓的这个目录（不存在就建）。
+    /// 放进安卓的这个目录（不存在就建）。`replace`：同名文件覆盖；否则另起一个名字。
     Push {
         dir: String,
+        replace: bool,
     },
     /// 处理不了，附带原因。
     Unsupported(String),
@@ -43,29 +46,14 @@ pub fn action_for(path: &Path) -> Action {
     if path.is_dir() {
         return Action::Unsupported("不支持拖入文件夹，请拖文件".into());
     }
-    let name = file_name(path);
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".apk") {
+    if package::is_package(path) {
         return Action::Install;
     }
+    let name = file_name(path);
     if let Some(package) = obb_package(&name) {
-        return Action::Push { dir: format!("/sdcard/Android/obb/{package}") };
+        return Action::Push { dir: format!("/sdcard/Android/obb/{package}"), replace: true };
     }
-    Action::Push { dir: DOWNLOADS.into() }
-}
-
-/// 游戏数据包的文件名是 `main.<版本号>.<包名>.obb` 或 `patch.<版本号>.<包名>.obb`，游戏只在
-/// `Android/obb/<包名>/` 下找它。
-fn obb_package(name: &str) -> Option<&str> {
-    let rest = name.strip_suffix(".obb")?;
-    let rest = rest.strip_prefix("main.").or_else(|| rest.strip_prefix("patch."))?;
-    let (version, package) = rest.split_once('.')?;
-    let valid = !version.is_empty()
-        && version.bytes().all(|b| b.is_ascii_digit())
-        && package.contains('.')
-        && package.split('.').all(|part| !part.is_empty())
-        && package.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
-    valid.then_some(package)
+    Action::Push { dir: DOWNLOADS.into(), replace: false }
 }
 
 fn file_name(path: &Path) -> String {
@@ -168,8 +156,8 @@ impl Worker {
             .map_or(0, |d| d.as_secs() as u32);
         self.connect(name)?;
         let result = match action {
-            Action::Install => self.install(&mut file, size, name),
-            Action::Push { dir } => self.push(&mut file, size, mtime, name, &dir),
+            Action::Install => self.install(path, size, name),
+            Action::Push { dir, replace } => self.push(&mut file, size, mtime, name, &dir, replace),
             Action::Unsupported(_) => unreachable!(),
         };
         if result.is_err() {
@@ -204,22 +192,44 @@ impl Worker {
         }
     }
 
-    fn install(&self, file: &mut std::fs::File, size: u64, name: &str) -> Result<String, String> {
+    fn install(&self, path: &Path, size: u64, name: &str) -> Result<String, String> {
         let adb = self.adb.as_ref().expect("connect 之后才调用");
         let label = format!("正在安装 {name}（{}）", human_size(size));
+        let report = &*self.report;
+        report(Status::Busy(format!("{label}…")));
         let started = Instant::now();
-        let mut reader = Progress::new(file, size, &label, &*self.report);
-        adb.install(&mut reader, size, INSTALL_OPTIONS).map_err(|e| match e {
+        let mut last = Instant::now();
+        let mut progress = |done: u64, total: u64| {
+            if last.elapsed() >= PROGRESS_EVERY && total > 0 {
+                last = Instant::now();
+                report(Status::Busy(format!("{label} {}%", (done * 100 / total).min(100))));
+            }
+        };
+        let installed = package::install_file(adb, path, INSTALL_OPTIONS, &mut progress).map_err(|e| match e {
             peregrine_adb::Error::InstallFailed(reply) => explain_install_failure(&reply),
             other => other.to_string(),
         })?;
-        Ok(format!("已安装 {name}（{:.1} 秒）", started.elapsed().as_secs_f64()))
+        let obbs = match installed.obbs {
+            0 => String::new(),
+            n => format!("，{n} 个数据包已放好"),
+        };
+        Ok(format!("已安装 {name}（{:.1} 秒{obbs}）", started.elapsed().as_secs_f64()))
     }
 
-    fn push(&self, file: &mut std::fs::File, size: u64, mtime: u32, name: &str, dir: &str) -> Result<String, String> {
+    fn push(
+        &self,
+        file: &mut std::fs::File,
+        size: u64,
+        mtime: u32,
+        name: &str,
+        dir: &str,
+        replace: bool,
+    ) -> Result<String, String> {
         let adb = self.adb.as_ref().expect("connect 之后才调用");
-        // 同名文件已经在了就另起一个名字（照桌面系统的习惯加「 (1)」），不覆盖安卓里已有的东西。
-        let probe = format!("mkdir -p {dir} && cd {dir} && {}", free_name_script(name), dir = quote(dir));
+        // 同名文件已经在了就另起一个名字（照桌面系统的习惯加「 (1)」），不覆盖安卓里已有的东西；
+        // 要覆盖的（游戏数据包）就用原名。
+        let name_script = if replace { format!("echo {}", quote(name)) } else { free_name_script(name) };
+        let probe = format!("mkdir -p {dir} && cd {dir} && {name_script}", dir = quote(dir));
         let output = adb.shell(&probe).map_err(|e| e.to_string())?;
         let target = output.stdout_text().trim().to_string();
         if output.exit_code.is_some_and(|code| code != 0) || target.is_empty() {
@@ -266,7 +276,7 @@ fn explain_install_failure(reply: &str) -> String {
         ("INSTALL_FAILED_UPDATE_INCOMPATIBLE", "已经装了一个签名不同的同名应用，先把它卸载"),
         ("INSTALL_FAILED_VERSION_DOWNGRADE", "已经装了更新的版本"),
         ("INSTALL_FAILED_OLDER_SDK", "这个应用要求更新的安卓版本"),
-        ("INSTALL_FAILED_MISSING_SPLIT", "这个应用拆成了好几个安装包，只拖进来一个装不了"),
+        ("INSTALL_FAILED_MISSING_SPLIT", "这个应用拆成了好几个安装包，只拖进来一个装不了：请拖整个 .xapk / .apks"),
         ("INSTALL_PARSE_FAILED_NO_CERTIFICATES", "安装包没有签名"),
         ("INSTALL_PARSE_FAILED_NOT_APK", "不是有效的安装包"),
         ("INSTALL_FAILED_INVALID_APK", "不是有效的安装包"),
@@ -329,27 +339,18 @@ mod tests {
     #[test]
     fn files_are_routed_by_name() {
         assert_eq!(action_for(Path::new("/x/Game.APK")), Action::Install);
-        assert_eq!(
-            action_for(Path::new("/x/main.1042.com.example.game.obb")),
-            Action::Push { dir: "/sdcard/Android/obb/com.example.game".into() }
-        );
-        assert_eq!(
-            action_for(Path::new("/x/patch.7.com.example.game.obb")),
-            Action::Push { dir: "/sdcard/Android/obb/com.example.game".into() }
-        );
-        // 不是游戏数据包命名规则的 obb、普通文件：都放进下载目录。
-        assert_eq!(action_for(Path::new("/x/data.obb")), Action::Push { dir: DOWNLOADS.into() });
-        assert_eq!(action_for(Path::new("/x/main.v1.com.example.obb")), Action::Push { dir: DOWNLOADS.into() });
-        assert_eq!(action_for(Path::new("/x/照片 1.png")), Action::Push { dir: DOWNLOADS.into() });
+        for bundle in ["/x/game.xapk", "/x/backup.APKS", "/x/app.apkm"] {
+            assert_eq!(action_for(Path::new(bundle)), Action::Install, "{bundle}");
+        }
+        let obb_dir = Action::Push { dir: "/sdcard/Android/obb/com.example.game".into(), replace: true };
+        assert_eq!(action_for(Path::new("/x/main.1042.com.example.game.obb")), obb_dir);
+        assert_eq!(action_for(Path::new("/x/patch.7.com.example.game.obb")), obb_dir);
+        // 不是游戏数据包命名规则的 obb、普通文件：都放进下载目录，不覆盖同名的。
+        let downloads = Action::Push { dir: DOWNLOADS.into(), replace: false };
+        assert_eq!(action_for(Path::new("/x/data.obb")), downloads);
+        assert_eq!(action_for(Path::new("/x/main.v1.com.example.obb")), downloads);
+        assert_eq!(action_for(Path::new("/x/照片 1.png")), downloads);
         assert!(matches!(action_for(&std::env::temp_dir()), Action::Unsupported(_)));
-    }
-
-    #[test]
-    fn obb_package_names_must_look_like_packages() {
-        assert_eq!(obb_package("main.1.com.a.b.obb"), Some("com.a.b"));
-        assert_eq!(obb_package("main.1.com..b.obb"), None);
-        assert_eq!(obb_package("main.1.single.obb"), None);
-        assert_eq!(obb_package("main.1.com.a;rm -rf.obb"), None);
     }
 
     #[test]

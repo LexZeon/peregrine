@@ -6,10 +6,12 @@
 //! 目前不支持需要密钥认证的设备（userdebug / eng 系统镜像默认不要求认证）。
 
 mod conn;
+pub mod package;
 mod services;
+mod zip;
 
 pub use conn::{Adb, AdbStream, DeviceInfo};
-pub use services::{ShellChunk, ShellOutput};
+pub use services::{InstallSession, ShellChunk, ShellOutput};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -25,6 +27,8 @@ pub enum Error {
     InstallFailed(String),
     #[error("文件传输失败：{0}")]
     Sync(String),
+    #[error("安装包有问题：{0}")]
+    BadPackage(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

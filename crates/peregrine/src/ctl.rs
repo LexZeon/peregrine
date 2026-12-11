@@ -96,7 +96,7 @@ pub enum Ctl {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// 安装一个 APK
+    /// 安装一个 APK，或者分包（.xapk / .apks / .apkm，里面的 OBB 数据包一起放好）
     Install {
         apk: PathBuf,
         /// 覆盖安装
@@ -217,8 +217,6 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             return Ok(code.unwrap_or(0));
         }
         Ctl::Install { apk, replace, grant } => {
-            let mut file = std::fs::File::open(&apk).with_context(|| format!("打开 {}", apk.display()))?;
-            let size = file.metadata()?.len();
             let mut options = Vec::new();
             if replace {
                 options.push("-r");
@@ -227,8 +225,14 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
                 options.push("-g");
             }
             let started = Instant::now();
-            target.adb(Duration::from_secs(5))?.install(&mut file, size, &options)?;
-            println!("已安装 {}（{:.1} MiB，{:.1} 秒）", apk.display(), size as f64 / 1048576.0, started.elapsed().as_secs_f64());
+            let adb = target.adb(Duration::from_secs(5))?;
+            let done = peregrine_adb::package::install_file(&adb, &apk, &options, &mut |_, _| {})?;
+            println!(
+                "已安装 {}（{}，{:.1} 秒）",
+                apk.display(),
+                describe_installed(&done),
+                started.elapsed().as_secs_f64()
+            );
         }
         Ctl::Push { local, remote } => {
             let mut file = std::fs::File::open(&local).with_context(|| format!("打开 {}", local.display()))?;
@@ -291,5 +295,15 @@ fn wait_boot(target: &Target, timeout: Duration, network: bool) -> Result<i32> {
             return Ok(1);
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 「12.3 MiB」或「3 个 APK、1 个数据包，812.0 MiB」。
+pub fn describe_installed(done: &peregrine_adb::package::Installed) -> String {
+    let size = format!("{:.1} MiB", done.bytes as f64 / 1048576.0);
+    match (done.apks, done.obbs) {
+        (1, 0) => size,
+        (apks, 0) => format!("{apks} 个 APK，{size}"),
+        (apks, obbs) => format!("{apks} 个 APK、{obbs} 个数据包，{size}"),
     }
 }

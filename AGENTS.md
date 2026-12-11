@@ -107,7 +107,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> tap X Y` / `swipe X1 Y1 X2 Y2 [--ms N]` | 触摸。直接进虚拟触摸屏，坐标是屏幕像素 |
 | `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
 | `peregrine -i <实例> shell <命令…>` | 在安卓里执行命令，退出码原样带回 |
-| `peregrine -i <实例> install [-r] [-g] app.apk` | 装包 |
+| `peregrine -i <实例> install [-r] [-g] app.apk` | 装包；也可以是分包 `.xapk` / `.apks` / `.apkm`（几个 APK 一起装，里面的 OBB 放好） |
 | `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件 |
 | `peregrine -i <实例> info` | 屏幕大小、adb 地址等（JSON） |
 | `peregrine -i <实例> stop [--force]` | 停机：先让安卓把数据写到磁盘再断电，等进程退出才返回（不到一秒）。`--force` 是直接拔电源，刚写的数据可能丢 |
@@ -186,9 +186,10 @@ peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x7
 （软件渲染提高刷新率不更快，只更费 CPU）；`--refresh <Hz>` 可以指定。`boot` 默认 60，也有 `--refresh`。
 分辨率太高、EDID 放不下时降到一半（比如 1080×2400 要 240 时给 120）。实际用的刷新率看 `info` 的 `refresh_hz`。
 
-把文件拖进播放器窗口：`.apk` 直接安装（`pm install -r -t --bypass-low-target-sdk-block`，覆盖安装保留数据），
-`main|patch.<版本>.<包名>.obb` 放到 `/sdcard/Android/obb/<包名>/`，其他文件放进 `/sdcard/Download/`（同名时另起
-「名字 (1)」）。安卓还没启动完时先等它；进度和结果在标题栏上。自动化测试可以用隐藏参数 `--drop <文件>`（可重复），
+把文件拖进播放器窗口：`.apk` 直接安装（`pm install -r -t --bypass-low-target-sdk-block`，覆盖安装保留数据）；
+分包 `.xapk` / `.apks` / `.apkm`（zip，APKPure、SAI、APKMirror、bundletool 生成的都行）里的 APK 在一个安装会话里一起装，
+包里的 OBB 放到 `/sdcard/Android/obb/<包名>/`；`main|patch.<版本>.<包名>.obb` 放到 `/sdcard/Android/obb/<包名>/`
+（同名覆盖），其他文件放进 `/sdcard/Download/`（同名时另起「名字 (1)」）。安卓还没启动完时先等它；进度和结果在标题栏上。自动化测试可以用隐藏参数 `--drop <文件>`（可重复），
 效果和拖进窗口一样。
 
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`

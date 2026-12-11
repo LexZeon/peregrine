@@ -48,9 +48,9 @@ fn tools() -> Value {
           "inputSchema": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" } } } },
         { "name": "launch_app", "description": "按包名启动一个应用（相当于在桌面上点它的图标）。",
           "inputSchema": { "type": "object", "required": ["package"], "properties": { "package": { "type": "string", "description": "例如 com.android.settings" } } } },
-        { "name": "install_apk", "description": "安装这台电脑上的一个 APK 文件。",
+        { "name": "install_apk", "description": "安装这台电脑上的一个 APK 文件，或者分包（.xapk / .apks / .apkm，里面的 OBB 数据包一起放好）。",
           "inputSchema": { "type": "object", "required": ["path"], "properties": {
-              "path": { "type": "string", "description": "APK 在这台电脑上的路径" },
+              "path": { "type": "string", "description": "安装包在这台电脑上的路径" },
               "replace": { "type": "boolean", "description": "已经装过就覆盖，默认 true" },
               "grant_permissions": { "type": "boolean", "description": "直接授予清单里声明的全部运行时权限，默认 false" } } } },
         { "name": "push_file", "description": "把这台电脑上的一个文件传到安卓里。",
@@ -229,8 +229,6 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
         }
         "install_apk" => {
             let path = string(args, "path")?;
-            let mut file = std::fs::File::open(path).with_context(|| format!("打开 {path}"))?;
-            let size = file.metadata()?.len();
             let mut options = Vec::new();
             if args["replace"].as_bool().unwrap_or(true) {
                 options.push("-r");
@@ -238,8 +236,10 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
             if args["grant_permissions"].as_bool().unwrap_or(false) {
                 options.push("-g");
             }
-            target.adb(ADB_TIMEOUT)?.install(&mut file, size, &options)?;
-            Ok(vec![text(format!("已安装（{:.1} MiB）。", size as f64 / 1048576.0))])
+            let adb = target.adb(ADB_TIMEOUT)?;
+            let done =
+                peregrine_adb::package::install_file(&adb, std::path::Path::new(path), &options, &mut |_, _| {})?;
+            Ok(vec![text(format!("已安装（{}）。", crate::ctl::describe_installed(&done)))])
         }
         "push_file" => {
             let (local, remote) = (string(args, "local")?, string(args, "remote")?);

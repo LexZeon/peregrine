@@ -42,8 +42,77 @@ fn read_full(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
+/// 把 `src` 里恰好 `size` 字节写进流（`pm install` 一类从标准输入读包的命令），再读回它的回答（去掉首尾空白）。
+fn send_sized(stream: &mut AdbStream, src: &mut dyn Read, size: u64) -> Result<String> {
+    // 每次写满一个数据包再发：每个包都要等一次确认，包越大往返越少。
+    let mut buf = vec![0u8; stream.max_payload()];
+    let mut left = size;
+    while left > 0 {
+        let want = buf.len().min(left.min(usize::MAX as u64) as usize);
+        let n = read_full(src, &mut buf[..want])?;
+        if n == 0 {
+            return Err(Error::InstallFailed(format!("安装包比声明的 {size} 字节短")));
+        }
+        // 设备可能读到一半就报错并关闭（比如空间不够）；这时去读它的错误信息，而不是报「管道断了」。
+        if stream.write_all(&buf[..n]).is_err() {
+            break;
+        }
+        left -= n as u64;
+    }
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply)?;
+    let reply = String::from_utf8_lossy(&reply).trim().to_string();
+    if reply.is_empty() {
+        return Err(Error::InstallFailed("设备没有给出结果就断开了".into()));
+    }
+    Ok(reply)
+}
+
+/// 见 [`Adb::install_session`]。没提交就丢掉时放弃这个会话（安卓删掉已经写进去的部分）。
+pub struct InstallSession<'a> {
+    adb: &'a Adb,
+    id: u32,
+    finished: bool,
+}
+
+impl InstallSession<'_> {
+    /// 写进一个 APK。`name` 只用来在会话里区分各个文件；`size` 必须是 `apk` 能读出的确切字节数。
+    pub fn write(&mut self, name: &str, apk: &mut dyn Read, size: u64) -> Result<()> {
+        let command = format!("exec:cmd package install-write -S {size} {} {} -", self.id, quote(name));
+        let mut stream = self.adb.open(&command)?;
+        let reply = send_sized(&mut stream, apk, size)?;
+        if reply.starts_with("Success") {
+            Ok(())
+        } else {
+            Err(Error::InstallFailed(reply))
+        }
+    }
+
+    /// 一起安装写进去的全部 APK。
+    pub fn commit(mut self) -> Result<()> {
+        // 提交失败时安卓自己会删掉会话，不用再放弃。
+        self.finished = true;
+        let reply = self.adb.exec_reply(&format!("cmd package install-commit {}", self.id))?;
+        if reply.starts_with("Success") {
+            Ok(())
+        } else if reply.is_empty() {
+            Err(Error::InstallFailed("设备没有给出结果就断开了".into()))
+        } else {
+            Err(Error::InstallFailed(reply))
+        }
+    }
+}
+
+impl Drop for InstallSession<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.adb.exec_reply(&format!("cmd package install-abandon {}", self.id));
+        }
+    }
+}
+
 /// 把一个参数包成设备上的 shell 不会再拆分或展开的形式。
-fn quote(arg: &str) -> String {
+pub(crate) fn quote(arg: &str) -> String {
     let plain = !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&b));
     if plain {
         arg.to_string()
@@ -145,33 +214,39 @@ impl Adb {
         }
         command.push_str(&format!(" -S {size}"));
         let mut stream = self.open(&command)?;
-
-        // 每次写满一个数据包再发：每个包都要等一次确认，包越大往返越少。
-        let mut buf = vec![0u8; stream.max_payload()];
-        let mut left = size;
-        while left > 0 {
-            let want = buf.len().min(left.min(usize::MAX as u64) as usize);
-            let n = read_full(apk, &mut buf[..want])?;
-            if n == 0 {
-                return Err(Error::InstallFailed(format!("安装包比声明的 {size} 字节短")));
-            }
-            // 设备可能读到一半就报错并关闭（比如空间不够）；这时去读它的错误信息，而不是报「管道断了」。
-            if stream.write_all(&buf[..n]).is_err() {
-                break;
-            }
-            left -= n as u64;
-        }
-        let mut reply = Vec::new();
-        stream.read_to_end(&mut reply)?;
-        let reply = String::from_utf8_lossy(&reply);
-        let reply = reply.trim();
+        let reply = send_sized(&mut stream, apk, size)?;
         if reply.starts_with("Success") {
             Ok(())
-        } else if reply.is_empty() {
-            Err(Error::InstallFailed("设备没有给出结果就断开了".into()))
         } else {
-            Err(Error::InstallFailed(reply.to_string()))
+            Err(Error::InstallFailed(reply))
         }
+    }
+
+    /// 开始一次分包安装（拆成好几个 APK 的应用，要在同一个会话里一起装）：用 [`InstallSession::write`]
+    /// 把每个 APK 写进去，再 [`InstallSession::commit`]。`total_size` 是全部 APK 的字节数（安卓据此先查空间）。
+    pub fn install_session(&self, options: &[&str], total_size: u64) -> Result<InstallSession<'_>> {
+        let mut command = String::from("cmd package install-create");
+        for option in options {
+            command.push(' ');
+            command.push_str(&quote(option));
+        }
+        command.push_str(&format!(" -S {total_size}"));
+        let reply = self.exec_reply(&command)?;
+        // 「Success: created install session [1234]」
+        let id = reply
+            .strip_prefix("Success")
+            .and_then(|rest| rest.split_once('[')?.1.split_once(']'))
+            .and_then(|(id, _)| id.parse::<u32>().ok())
+            .ok_or_else(|| Error::InstallFailed(reply.clone()))?;
+        Ok(InstallSession { adb: self, id, finished: false })
+    }
+
+    /// 跑一条 `exec:` 命令，返回它的全部输出（去掉首尾空白）。
+    fn exec_reply(&self, command: &str) -> Result<String> {
+        let mut stream = self.open(&format!("exec:{command}"))?;
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply)?;
+        Ok(String::from_utf8_lossy(&reply).trim().to_string())
     }
 
     /// 把数据写成设备上的文件 `remote_path`。`mode` 是权限位（如 `0o644`），`mtime` 是修改时间（Unix 秒）。

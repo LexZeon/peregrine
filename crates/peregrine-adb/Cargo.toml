@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# 读分包安装包（zip）用；工作区里 peregrine-vmm 已经在用这两个。
+flate2 = "1"
+crc32fast = "1"

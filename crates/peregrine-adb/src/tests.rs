@@ -17,6 +17,8 @@ struct Seen {
     files: HashMap<String, (u32, Vec<u8>)>,
     /// 每次安装收到的命令行、字节数和逐字节和。
     installs: Vec<(String, u64, u32)>,
+    /// 分包安装会话和 shell 里 mkdir 的经过，一步一行。
+    steps: Vec<String>,
     /// 「slow:」服务里第一块数据被确认的时刻。
     first_ack: Option<Instant>,
     largest_packet: usize,
@@ -125,6 +127,45 @@ impl Fake {
             let exit = shell_packet(3, &[7]);
             self.write(local, remote, &exit[..3]);
             self.write(local, remote, &exit[3..]);
+            self.send(A_CLSE, local, remote, &[]);
+        } else if let Some(args) = service.strip_prefix("exec:cmd package install-create") {
+            self.send(A_OKAY, local, remote, &[]);
+            self.seen.steps.push(format!("create{args}"));
+            self.write(local, remote, b"Success: created install session [77]\n");
+            self.send(A_CLSE, local, remote, &[]);
+        } else if let Some(args) = service.strip_prefix("exec:cmd package install-write ") {
+            // -S <字节数> <会话> <名字> -
+            self.send(A_OKAY, local, remote, &[]);
+            let words: Vec<&str> = args.split(' ').collect();
+            let size: u64 = words[1].parse().unwrap();
+            let (mut got, mut sum) = (0u64, 0u32);
+            while got < size {
+                let Some(data) = self.read(local, remote) else { return };
+                got += data.len() as u64;
+                sum = data.iter().fold(sum, |acc, &b| acc.wrapping_add(b as u32));
+            }
+            self.seen.steps.push(format!("write {} {} {got} {sum}", words[2], words[3]));
+            let verdict = if words[3].contains("bad") {
+                b"Failure [INSTALL_FAILED_INVALID_APK]\n".to_vec()
+            } else {
+                format!("Success: streamed {got} bytes\n").into_bytes()
+            };
+            self.write(local, remote, &verdict);
+            self.send(A_CLSE, local, remote, &[]);
+        } else if let Some(id) = service.strip_prefix("exec:cmd package install-commit ") {
+            self.send(A_OKAY, local, remote, &[]);
+            self.seen.steps.push(format!("commit {id}"));
+            self.write(local, remote, b"Success\n");
+            self.send(A_CLSE, local, remote, &[]);
+        } else if let Some(id) = service.strip_prefix("exec:cmd package install-abandon ") {
+            self.send(A_OKAY, local, remote, &[]);
+            self.seen.steps.push(format!("abandon {id}"));
+            self.write(local, remote, b"Success\n");
+            self.send(A_CLSE, local, remote, &[]);
+        } else if let Some(dir) = service.strip_prefix("shell,v2,raw:mkdir -p ") {
+            self.send(A_OKAY, local, remote, &[]);
+            self.seen.steps.push(format!("mkdir {dir}"));
+            self.write(local, remote, &shell_packet(3, &[0]));
             self.send(A_CLSE, local, remote, &[]);
         } else if let Some(args) = service.strip_prefix("exec:cmd package install") {
             self.send(A_OKAY, local, remote, &[]);
@@ -367,4 +408,99 @@ fn one_connection_can_be_shared_between_threads() {
     fn shareable<T: Send + Sync>(_: &T) {}
     let (adb, _device) = connect();
     shareable(&adb);
+}
+
+fn sum(data: &[u8]) -> u32 {
+    data.iter().fold(0u32, |acc, &b| acc.wrapping_add(b as u32))
+}
+
+/// 测试用的临时文件，丢掉时删除。
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn new(name: &str, bytes: &[u8]) -> TempFile {
+        let path = std::env::temp_dir().join(format!("peregrine-adb-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        TempFile(path)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn bundles_install_in_one_session_and_obbs_land_where_the_game_looks() {
+    use crate::zip::tests::{build, Method};
+    let (adb, device) = connect();
+    let base = sample(600_000);
+    let xapk = build(
+        &[
+            ("manifest.json", b"{}", Method::Deflate),
+            ("com.example.game.apk", &base, Method::Stored),
+            ("config.arm64_v8a.apk", b"split split split", Method::Deflate),
+            ("Android/obb/com.example.game/main.3.com.example.game.obb", b"game data", Method::Stored),
+        ],
+        true,
+    );
+    let file = TempFile::new("game.XAPK", &xapk);
+    let mut last = (0, 0);
+    let installed =
+        crate::package::install_file(&adb, &file.0, &["-r"], &mut |done, total| last = (done, total)).unwrap();
+    let total = 600_000 + 17 + 9;
+    assert_eq!(installed, crate::package::Installed { apks: 2, obbs: 1, bytes: total });
+    assert_eq!(last, (total, total));
+    drop(adb);
+    let seen = device.join().unwrap();
+    assert_eq!(
+        seen.steps,
+        [
+            "create -r -S 600017".to_string(),
+            format!("write 77 0_com.example.game.apk 600000 {}", sum(&base)),
+            format!("write 77 1_config.arm64_v8a.apk 17 {}", sum(b"split split split")),
+            "commit 77".to_string(),
+            "mkdir /sdcard/Android/obb/com.example.game".to_string(),
+        ]
+    );
+    let obb = &seen.files["/sdcard/Android/obb/com.example.game/main.3.com.example.game.obb"];
+    assert_eq!(obb, &(0o100644, b"game data".to_vec()));
+}
+
+#[test]
+fn a_failed_or_corrupt_split_abandons_the_session() {
+    use crate::zip::tests::{build, Method};
+    let (adb, device) = connect();
+    let rejected = TempFile::new(
+        "rejected.apks",
+        &build(&[("base.apk", b"base", Method::Stored), ("bad.apk", b"x", Method::Stored)], false),
+    );
+    let error = crate::package::install_file(&adb, &rejected.0, &[], &mut |_, _| {}).unwrap_err();
+    assert!(matches!(&error, Error::InstallFailed(reply) if reply.contains("INSTALL_FAILED_INVALID_APK")), "{error}");
+
+    let mut bytes = build(&[("base.apk", b"0123456789", Method::Stored)], false);
+    bytes[30 + 8 + 9] ^= 1; // 改坏数据的最后一个字节
+    let corrupt = TempFile::new("corrupt.apkm", &bytes);
+    let error = crate::package::install_file(&adb, &corrupt.0, &[], &mut |_, _| {}).unwrap_err();
+    assert!(matches!(&error, Error::BadPackage(why) if why.contains("校验和不对")), "{error}");
+
+    let empty = TempFile::new("empty.xapk", &build(&[("readme.txt", b"hi", Method::Stored)], false));
+    let error = crate::package::install_file(&adb, &empty.0, &[], &mut |_, _| {}).unwrap_err();
+    assert!(matches!(&error, Error::BadPackage(why) if why.contains("没有 APK")), "{error}");
+    drop(adb);
+    let steps = device.join().unwrap().steps;
+    assert_eq!(steps.iter().filter(|s| s.starts_with("abandon 77")).count(), 2, "{steps:?}");
+    assert!(!steps.iter().any(|s| s.starts_with("commit")), "{steps:?}");
+}
+
+#[test]
+fn a_plain_apk_goes_through_the_single_install() {
+    let (adb, device) = connect();
+    let apk = sample(70_000);
+    let file = TempFile::new("app.apk", &apk);
+    let installed = crate::package::install_file(&adb, &file.0, &["-r"], &mut |_, _| {}).unwrap();
+    assert_eq!(installed.apks, 1);
+    drop(adb);
+    assert_eq!(device.join().unwrap().installs, [("-r -S 70000".to_string(), 70_000, sum(&apk))]);
 }
