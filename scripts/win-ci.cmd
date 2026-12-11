@@ -22,6 +22,10 @@ set MODE=%1
 
 call :build > "%LOG%" 2>&1
 call :publish
+if /i "%MODE%"=="android" (
+  call :gpu >> "%LOG%" 2>&1
+  call :publish
+)
 call :test >> "%LOG%" 2>&1
 call :publish
 if /i "%MODE%"=="android" (
@@ -57,6 +61,34 @@ echo DOCTOR_EXIT=%ERRORLEVEL%
 echo == hv-bench
 %EXE% hv-bench
 echo HVBENCH_EXIT=%ERRORLEVEL%
+exit /b 0
+
+:gpu
+rem Host GPU rendering with a test build of gfxstream from the ci-artifacts branch (cross-compiled on macOS
+rem with llvm-mingw). Only this instance uses it (PEREGRINE_GFXSTREAM_LIB); everything else stays on software
+rem rendering so the numbers stay comparable.
+echo == gpu
+set "GFXDLL=%TEMP%\peregrine-gfxstream\gfxstream_backend.dll"
+if not exist "%TEMP%\peregrine-gfxstream" mkdir "%TEMP%\peregrine-gfxstream"
+git fetch -q origin +refs/heads/ci-artifacts:refs/remotes/origin/ci-artifacts
+git cat-file blob origin/ci-artifacts:gfxstream_backend-%PROCESSOR_ARCHITECTURE%.dll > "%GFXDLL%"
+certutil -hashfile "%GFXDLL%" SHA256 | findstr /v /c:"hash" /c:"CertUtil"
+set "INSTG=%LOCALAPPDATA%\Peregrine\instances\ci-gpu"
+if exist "%INSTG%" rmdir /s /q "%INSTG%"
+start "" /b cmd /c "set PEREGRINE_GFXSTREAM_LIB=%GFXDLL%&& %EXE% --instance "%INSTG%" boot --quiet --no-serial-logcat --gpu gfxstream --timeout 600 > "%TEMP%\peregrine-boot-gpu.log" 2>&1"
+%EXE% --instance "%INSTG%" wait-boot --no-network --timeout 180
+echo GPU_WAITBOOT_EXIT=%ERRORLEVEL%
+%EXE% --instance "%INSTG%" info
+%EXE% --instance "%INSTG%" shell "dumpsys SurfaceFlinger | grep -m2 -E 'GLES:|Vulkan'; getprop ro.hardware.vulkan; getprop ro.hardware.egl"
+%EXE% --instance "%INSTG%" screenshot "%OUT%\screen-gpu.png"
+echo GPU_SCREENSHOT_EXIT=%ERRORLEVEL%
+%EXE% --instance "%INSTG%" bench
+echo GPU_BENCH_EXIT=%ERRORLEVEL%
+%EXE% --instance "%INSTG%" stop --force
+ping -n 3 127.0.0.1 >nul
+echo == gpu boot log
+type "%TEMP%\peregrine-boot-gpu.log"
+echo == gpu done
 exit /b 0
 
 :test
