@@ -100,20 +100,6 @@ struct Args {
     verbose: u8,
 }
 
-struct Logger;
-
-impl log::Log for Logger {
-    fn enabled(&self, _: &log::Metadata) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record) {
-        eprintln!("[{}] {}", record.level(), record.args());
-    }
-
-    fn flush(&self) {}
-}
-
 fn parse_size(text: &str) -> Result<(u32, u32)> {
     let parsed = text.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
     match parsed {
@@ -141,16 +127,20 @@ fn save_png(frame: &Frame, path: &Path) -> Result<()> {
 
 pub fn main() {
     let args = Args::parse();
-    let _ = log::set_logger(&Logger);
-    log::set_max_level(match args.verbose {
-        0 => log::LevelFilter::Warn,
-        1 => log::LevelFilter::Info,
-        _ => log::LevelFilter::Debug,
-    });
+    let instance = match &args.kernel {
+        Some(_) => None,
+        None => args.instance.clone().or_else(peregrine_runtime::paths::default_instance_dir),
+    };
+    crate::logging::init(args.verbose, instance.as_deref());
     let code = match run(args) {
         Ok(()) => 0,
         Err(e) => {
-            crate::notice::fatal(&format!("{e:#}"));
+            let message = format!("{e:#}");
+            crate::logging::to_file(&message);
+            match crate::logging::file_path() {
+                Some(log) => crate::notice::fatal(&format!("{message}\n\n日志：{}", log.display())),
+                None => crate::notice::fatal(&message),
+            }
             1
         }
     };

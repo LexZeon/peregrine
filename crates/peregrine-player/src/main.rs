@@ -8,6 +8,8 @@ mod app;
 mod file_drop;
 #[cfg(target_arch = "aarch64")]
 mod keys;
+#[cfg(target_arch = "aarch64")]
+mod logging;
 mod notice;
 #[cfg(target_arch = "aarch64")]
 mod scale;

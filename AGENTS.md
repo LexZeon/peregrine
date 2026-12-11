@@ -197,6 +197,9 @@ peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x7
 Windows 上播放器是窗口程序：双击打开时不带控制台窗口，出错时弹对话框；从 cmd / PowerShell 里启动时终端不等它退出
 （日志和报错照样打在那个终端里），要等它就用 `start /wait`；输出重定向到文件时照常写进文件、不弹对话框。
 自动化测试更适合用 `peregrine boot`。
+播放器每次启动都把日志（信息级别以上，带时间，含致命错误和 panic）接着写进实例目录的 `player.log`
+（默认 `%LOCALAPPDATA%\Peregrine\instances\default\player.log`，macOS 上在 `~/.peregrine/instances/default/`），
+超过 2 MiB 时旧的改名成 `player.old.log`；用户报问题时要这个文件。出错对话框里写着它的路径。
 
 ### 在 Windows 真机上自检
 
