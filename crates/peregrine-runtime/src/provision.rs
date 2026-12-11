@@ -4,6 +4,7 @@
 //! - 保持亮屏。不然一分钟没操作屏幕就黑了。
 //! - 打开 Wi-Fi 并连上虚拟热点。安卓不会自己去连一个没存过的热点，第一次得替用户连；
 //!   之后它记住了，开机会自动连。
+//! - 装上并启用「用电脑的输入法」（见 [`crate::ime`]）：电脑上的中文等输入法直接能在安卓里打字。
 //! - （可选）停掉把 logcat 写到串口的服务。它每 16 字节就让虚拟机陷出一次，
 //!   是空闲时陷出的最大来源；日志仍然可以随时用 `logcat` 命令通过 adb 取。
 
@@ -27,11 +28,19 @@ pub struct Provision {
     /// 保留「logcat 写到串口」的服务（日志存进实例目录的 `logs/hvc2-logcat.log`）。
     /// 调试启动问题时有用；关掉以后空闲时的陷出少一个数量级。
     pub serial_logcat: bool,
+    /// 装上并启用「用电脑的输入法」。
+    pub input_method: bool,
 }
 
 impl Default for Provision {
     fn default() -> Self {
-        Provision { skip_lock_screen: true, stay_awake: true, connect_wifi: true, serial_logcat: true }
+        Provision {
+            skip_lock_screen: true,
+            stay_awake: true,
+            connect_wifi: true,
+            serial_logcat: true,
+            input_method: true,
+        }
     }
 }
 
@@ -102,6 +111,13 @@ pub(crate) fn spawn(
             if let Some(adb) = try_once(adb, script.as_deref()) {
                 log::info!("安卓桌面可用（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
                 stage.store(STAGE_BOOTED, Ordering::Release);
+                if provision.input_method {
+                    // 一般已经装好（只比对一下，几十毫秒）；第一次开机或者 Peregrine 升级后装一次，不到一秒。
+                    match crate::ime::ensure(&adb) {
+                        Ok(()) => log::debug!("输入法就绪（开机后 {:.1} 秒）", started.elapsed().as_secs_f64()),
+                        Err(e) => log::warn!("没能装上「用电脑的输入法」，安卓里打不了中文：{e}"),
+                    }
+                }
                 if provision.connect_wifi {
                     if wait_for_network(&adb) {
                         log::info!("安卓已联网（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
@@ -164,7 +180,13 @@ mod tests {
 
     #[test]
     fn script_reflects_the_chosen_steps() {
-        let all = Provision { skip_lock_screen: true, stay_awake: true, connect_wifi: true, serial_logcat: false };
+        let all = Provision {
+            skip_lock_screen: true,
+            stay_awake: true,
+            connect_wifi: true,
+            serial_logcat: false,
+            input_method: true,
+        };
         assert_eq!(
             all.script().unwrap(),
             "locksettings set-disabled true; wm dismiss-keyguard; svc power stayon true; \
@@ -173,7 +195,13 @@ mod tests {
         );
         assert_eq!(all.early_script(), Some("su 0 stop seriallogging"));
         assert_eq!(Provision::default().early_script(), None, "默认保留串口 logcat");
-        let none = Provision { skip_lock_screen: false, stay_awake: false, connect_wifi: false, serial_logcat: true };
+        let none = Provision {
+            skip_lock_screen: false,
+            stay_awake: false,
+            connect_wifi: false,
+            serial_logcat: true,
+            input_method: false,
+        };
         assert_eq!(none.script(), None);
     }
 }

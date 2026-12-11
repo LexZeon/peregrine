@@ -3,3 +3,5 @@
 *.bat text eol=crlf
 # 补丁按 LF 生成，原样检出（Windows 上的 git 默认会转成 CRLF，git apply 就对不上了）。
 *.patch -text
+# 构建好的安卓安装包（include_bytes! 编进程序）：二进制，原样检出。
+*.apk binary

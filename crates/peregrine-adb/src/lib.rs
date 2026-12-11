@@ -10,7 +10,7 @@ pub mod package;
 mod services;
 mod zip;
 
-pub use conn::{Adb, AdbStream, DeviceInfo};
+pub use conn::{Adb, AdbStream, AdbWriter, DeviceInfo};
 pub use services::{InstallSession, ShellChunk, ShellOutput};
 
 #[derive(Debug, thiserror::Error)]

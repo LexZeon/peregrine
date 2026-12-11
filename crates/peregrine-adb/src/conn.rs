@@ -376,34 +376,77 @@ impl Read for AdbStream {
 }
 
 impl AdbStream {
-    fn wait_writable(&self) -> io::Result<()> {
-        let mut state = self.stream.state.lock().unwrap();
-        loop {
-            if state.closed {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "流已关闭"));
-            }
-            if state.write_ready {
-                return Ok(());
-            }
-            state = self.stream.changed.wait(state).unwrap();
+    /// 同一条流的写端，给另一个线程用（一个线程一直读、另一个线程随时写时）。
+    /// 丢弃它不关闭流；流在 [`AdbStream`] 丢弃时关闭，之后再写会出错。
+    pub fn writer(&self) -> AdbWriter {
+        AdbWriter {
+            shared: self.shared.clone(),
+            stream: self.stream.clone(),
+            local_id: self.local_id,
+            remote_id: self.remote_id,
         }
     }
+
+    fn wait_writable(&self) -> io::Result<()> {
+        wait_writable(&self.stream)
+    }
+}
+
+fn wait_writable(stream: &StreamShared) -> io::Result<()> {
+    let mut state = stream.state.lock().unwrap();
+    loop {
+        if state.closed {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "流已关闭"));
+        }
+        if state.write_ready {
+            return Ok(());
+        }
+        state = stream.changed.wait(state).unwrap();
+    }
+}
+
+fn write_chunks(
+    shared: &Shared,
+    stream: &StreamShared,
+    local_id: u32,
+    remote_id: u32,
+    buf: &[u8],
+) -> io::Result<usize> {
+    for chunk in buf.chunks(shared.max_payload) {
+        // 协议规定上一块被确认之前不能发下一块。
+        wait_writable(stream)?;
+        stream.state.lock().unwrap().write_ready = false;
+        shared.send(A_WRTE, local_id, remote_id, chunk)?;
+    }
+    Ok(buf.len())
 }
 
 impl Write for AdbStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        for chunk in buf.chunks(self.shared.max_payload) {
-            // 协议规定上一块被确认之前不能发下一块。
-            self.wait_writable()?;
-            self.stream.state.lock().unwrap().write_ready = false;
-            self.shared.send(A_WRTE, self.local_id, self.remote_id, chunk)?;
-        }
-        Ok(buf.len())
+        write_chunks(&self.shared, &self.stream, self.local_id, self.remote_id, buf)
     }
 
     /// 等到已发出的数据被对端确认。
     fn flush(&mut self) -> io::Result<()> {
         self.wait_writable()
+    }
+}
+
+/// [`AdbStream::writer`] 给出的写端。
+pub struct AdbWriter {
+    shared: Arc<Shared>,
+    stream: Arc<StreamShared>,
+    local_id: u32,
+    remote_id: u32,
+}
+
+impl Write for AdbWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        write_chunks(&self.shared, &self.stream, self.local_id, self.remote_id, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        wait_writable(&self.stream)
     }
 }
 

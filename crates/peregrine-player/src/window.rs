@@ -4,7 +4,7 @@
 //! 要在画面上面画东西（键位编辑、按键提示）时，把子视图挪到窗口外面，改由 CPU 把每帧拷进窗口、再把界面盖上去；
 //! 关掉后挪回来。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use peregrine_keymap::{Engine, InputEvent, Key, Output, Profile, TouchPhase as MapPhase};
+use peregrine_runtime::ime;
 use peregrine_vmm::display::Display;
 use peregrine_vmm::virtio::input::{codes, Keyboard, TouchPhase, TouchPoint, TouchScreen};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
@@ -32,7 +33,7 @@ use crate::menu::Command;
 use crate::profiles::{self, Store};
 use crate::scale::{Scaler, Viewport};
 use crate::ui::Canvas;
-use crate::{keys, sidebar};
+use crate::{keys, sidebar, typing};
 
 /// 标题栏上的提示（拖入文件的结果、截图存在哪）留多久。
 const STATUS_SHOWN: Duration = Duration::from_secs(8);
@@ -54,6 +55,8 @@ pub enum UserEvent {
     Foreground(String),
     /// 在标题栏上显示一会儿的一句话。
     Notice(String),
+    /// 安卓里的输入框得到、失去焦点，光标挪了（见 `peregrine_runtime::ime`）。
+    Ime(ime::Event),
 }
 
 pub struct Session {
@@ -135,6 +138,21 @@ struct App {
     foreground: Option<String>,
     gamepads: Gamepads,
     pad_events: Vec<InputEvent>,
+
+    /// 和安卓里「用电脑的输入法」的连接（没开 adb 时没有）。
+    ime: Option<Arc<ime::Link>>,
+    /// 安卓里有输入框有焦点：键盘用来打字，不当游戏键位。
+    typing: bool,
+    /// 输入框的光标在安卓屏幕上的位置：横坐标、上沿、下沿。
+    ime_cursor: Option<(i32, i32, i32)>,
+    /// 窗口上电脑的输入法开着没有。
+    ime_allowed: bool,
+    /// 上次告诉电脑输入法的候选窗位置（窗口物理像素：横坐标、上沿、高）。
+    ime_area: Option<(u32, u32, u32)>,
+    /// 输入框里有电脑输入法正在拼写的字。
+    composing: bool,
+    /// 打字时按下、直接送进安卓的键（物理键 → Linux 按键编码）：松开时也要送，哪怕输入框已经没了焦点。
+    typed_keys: HashMap<KeyCode, u16>,
 }
 
 /// 运行窗口事件循环直到窗口关闭或虚拟机停机。`setup` 拿到的代理可以从别的线程往窗口发事件。
@@ -176,6 +194,13 @@ pub fn run(
         });
     }
 
+    let ime = session.adb.map(|adb| {
+        let proxy = event_loop.create_proxy();
+        ime::watch(adb, move |event| {
+            let _ = proxy.send_event(UserEvent::Ime(event));
+        })
+    });
+
     let engine = Engine::new(session.profile.clone());
     let hints = session.key_hints;
     crate::menu::set_checked(Command::Hints, hints);
@@ -213,6 +238,13 @@ pub fn run(
         foreground: None,
         gamepads: Gamepads::new(),
         pad_events: Vec::new(),
+        ime,
+        typing: false,
+        ime_cursor: None,
+        ime_allowed: false,
+        ime_area: None,
+        composing: false,
+        typed_keys: HashMap::new(),
         session,
     };
     event_loop.run_app_on_demand(&mut app)?;
@@ -267,6 +299,7 @@ impl App {
         self.canvas.attach(&window);
         self.surface = Some(surface);
         self.window = Some(window);
+        typing::install();
         Ok(())
     }
 
@@ -454,6 +487,10 @@ impl App {
         }
         (self.session.on_close)();
         if crate::menu::system_quit_pending() {
+            // 下面直接结束进程，析构不会跑：先把「正在运行」的名片（run.json）收掉，免得命令行以为它还开着。
+            if let Some(dir) = &self.session.instance {
+                peregrine_runtime::control::RunInfo::remove(dir);
+            }
             peregrine_vmm::gfxstream::exit(0);
         }
         event_loop.exit();
@@ -723,6 +760,150 @@ impl App {
         self.engine_buttons.clear();
         self.esc_used = false;
         self.set_capture(false);
+        for (_, code) in self.typed_keys.drain() {
+            self.session.keyboard.key(code, false);
+        }
+    }
+
+    /// 打字的时候：输入框有焦点，也没在编辑键位。
+    fn typing_active(&self) -> bool {
+        self.typing && self.editor.is_none()
+    }
+
+    /// 输入框有焦点时的按键：打出来的字交给输入框，退格、回车、方向键这些直接送进安卓（不经过键位方案）。
+    /// 处理掉了返回 `true`。
+    fn typing_key(&mut self, code: KeyCode, event: &KeyEvent) -> bool {
+        if event.state == ElementState::Released {
+            if let Some(linux) = self.typed_keys.remove(&code) {
+                self.session.keyboard.key(linux, false);
+                return true;
+            }
+            // 打字时按下的字母键松开时什么都不用做。
+            return self.typing_active();
+        }
+        if !self.typing_active() {
+            return false;
+        }
+        if self.shortcut(code).is_some() {
+            // 播放器的快捷键照常用；按住时的自动重复不要。
+            return event.repeat;
+        }
+        if let Some(boost) = &self.session.boost {
+            boost.poke();
+        }
+        // macOS 上这次按键直接上屏的字（经 insertText: 收下的，中文标点不会变成英文的）。
+        let inserted = typing::take_inserted();
+        let shortcut_held = self.modifiers.control_key() || self.modifiers.super_key();
+        if let Some(text) = typing::text_of(event, self.modifiers) {
+            if typing::installed() {
+                for text in inserted {
+                    self.commit_text(&text);
+                }
+            } else {
+                self.commit_text(text);
+            }
+            return true;
+        }
+        if !shortcut_held {
+            for text in inserted {
+                self.commit_text(&text);
+            }
+        }
+        if typing::is_ime_key(event) || event.repeat {
+            // 输入法正在处理的键不归我们；按住不放时安卓自己会重复。
+            return true;
+        }
+        let Some(key) = keys::from_keycode(code) else { return true };
+        // Esc 是安卓的返回键（收起输入、退回上一层）。
+        let linux = if key == Key::Escape { Some(codes::KEY_BACK) } else { key.linux_code() };
+        if let Some(linux) = linux {
+            self.session.keyboard.key(linux, true);
+            self.typed_keys.insert(code, linux);
+        }
+        true
+    }
+
+    fn commit_text(&mut self, text: &str) {
+        if !self.typing_active() {
+            return;
+        }
+        self.composing = false;
+        if let Some(link) = &self.ime {
+            link.commit(text);
+        }
+    }
+
+    /// 电脑的输入法：拼写中的字先显示在安卓的输入框里，选好后上屏。
+    fn on_host_ime(&mut self, event: Ime) {
+        let Some(link) = &self.ime else { return };
+        match event {
+            Ime::Preedit(text, _) => {
+                if text.is_empty() && !self.composing {
+                    return;
+                }
+                self.composing = !text.is_empty();
+                link.compose(&text);
+            }
+            Ime::Commit(text) => {
+                self.composing = false;
+                link.commit(&text);
+            }
+            Ime::Enabled | Ime::Disabled => {}
+        }
+    }
+
+    /// 安卓里的输入框得到、失去焦点，光标挪了。
+    fn on_guest_ime(&mut self, event: ime::Event) {
+        match event {
+            ime::Event::Editing(on) => {
+                if on == self.typing {
+                    return;
+                }
+                self.typing = on;
+                self.ime_cursor = None;
+                self.composing = false;
+                if on {
+                    // 正按着的游戏键先松开（不然角色一直往前走），鼠标视角也退出来，好点输入框。
+                    self.release_everything();
+                }
+            }
+            ime::Event::Cursor { x, top, bottom } => self.ime_cursor = Some((x, top, bottom)),
+        }
+        self.sync_ime();
+    }
+
+    /// 打字时打开窗口上电脑的输入法，候选窗放在输入框的光标旁边；不打字时关掉（免得游戏键被输入法吃掉）。
+    fn sync_ime(&mut self) {
+        let Some(window) = self.window.clone() else { return };
+        let allowed = self.typing_active();
+        if allowed != self.ime_allowed {
+            self.ime_allowed = allowed;
+            self.ime_area = None;
+            window.set_ime_allowed(allowed);
+        }
+        if !allowed {
+            return;
+        }
+        let area = self.ime_area_now();
+        if self.ime_area != Some(area) {
+            self.ime_area = Some(area);
+            window.set_ime_cursor_area(PhysicalPosition::new(area.0, area.1), PhysicalSize::new(1, area.2));
+        }
+    }
+
+    /// 候选窗贴着的地方（窗口物理像素）：输入框的光标；输入框不报光标时用画面下方的正中。
+    fn ime_area_now(&self) -> (u32, u32, u32) {
+        let (width, height) = (self.session.display.width().max(1) as f64, self.session.display.height().max(1) as f64);
+        let (x, top, bottom) = match self.ime_cursor {
+            Some((x, top, bottom)) => (x as f64, top as f64, bottom as f64),
+            None => (width / 2.0, height * 0.75, height * 0.75),
+        };
+        let v = self.viewport;
+        let (sx, sy) = (v.width as f64 / width, v.height as f64 / height);
+        let x = v.x as f64 + x.clamp(0.0, width) * sx;
+        let top = v.y as f64 + top.clamp(0.0, height) * sy;
+        let bottom = v.y as f64 + bottom.clamp(0.0, height) * sy;
+        (x.round() as u32, top.round() as u32, ((bottom - top).round() as u32).max(1))
     }
 
     /// 方案里有没有用到这个键。
@@ -931,6 +1112,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Command(command) => self.command(event_loop, command),
             UserEvent::Foreground(package) => self.on_foreground(package),
             UserEvent::Notice(text) => self.notice(text),
+            UserEvent::Ime(event) => self.on_guest_ime(event),
         }
     }
 
@@ -1015,14 +1197,16 @@ impl ApplicationHandler<UserEvent> for App {
                 self.feed(InputEvent::Key { key, down: false });
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                // 系统的按键自动重复不要：游戏里按住就是按住。
-                if event.repeat {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                if self.typing_key(code, &event) {
                     return;
                 }
-                if let PhysicalKey::Code(code) = event.physical_key {
+                // 系统的按键自动重复不要：游戏里按住就是按住。
+                if !event.repeat {
                     self.keyboard(event_loop, code, event.state == ElementState::Pressed);
                 }
             }
+            WindowEvent::Ime(event) => self.on_host_ime(event),
             _ => {}
         }
     }
@@ -1037,6 +1221,11 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // 不跟着按键来的字（macOS 的表情与符号面板里点的）。
+        for text in typing::take_inserted() {
+            self.commit_text(&text);
+        }
+        self.sync_ime();
         let now = Instant::now();
         if self.status.as_ref().is_some_and(|(_, until)| until.is_some_and(|until| now >= until)) {
             self.status = None;

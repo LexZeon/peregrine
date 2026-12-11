@@ -42,7 +42,7 @@ fn tools() -> Value {
               "duration_ms": int("全程多少毫秒，默认 300；越短甩得越远") } } },
         { "name": "key", "description": "按一个键：home、back、menu、power、volume_up、volume_down、app_switch、enter，或 Linux 按键编码（数字）。",
           "inputSchema": { "type": "object", "required": ["key"], "properties": { "key": { "type": "string" } } } },
-        { "name": "type_text", "description": "往当前有焦点的输入框里打字。只支持英文、数字和常见符号；先点一下输入框。",
+        { "name": "type_text", "description": "往当前有焦点的输入框里打字，中文、日文、emoji 等任何文字都行；先点一下输入框。",
           "inputSchema": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } } },
         { "name": "shell", "description": "在安卓里执行一条 shell 命令（身份是 shell 用户；userdebug 镜像里可以用 su 0 提权），返回输出和退出码。",
           "inputSchema": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" } } } },
@@ -206,13 +206,8 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
             done()
         }
         "type_text" => {
-            let typed = string(args, "text")?;
-            if !typed.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
-                bail!("type_text 只支持英文、数字和常见符号（安卓的 input text 就是这样）；别的文字请走应用自己的粘贴或输入法。");
-            }
-            // input text 把 %s 当空格；整段再用单引号包起来交给 shell。
-            let escaped = typed.replace('%', "%%").replace(' ', "%s").replace('\'', "'\\''");
-            shell(target, &format!("input text '{escaped}'"))
+            ctl::type_text(target, string(args, "text")?)?;
+            done()
         }
         "shell" => shell(target, string(args, "command")?),
         "launch_app" => {
@@ -408,8 +403,7 @@ mod tests {
         // 参数在碰虚拟机之前就检查。
         let bad = call("launch_app", json!({ "package": "a; rm -rf /" }));
         assert!(bad["content"][0]["text"].as_str().unwrap().contains("包名"));
-        let bad = call("type_text", json!({ "text": "中文" }));
-        assert!(bad["content"][0]["text"].as_str().unwrap().contains("只支持"));
+        assert_eq!(call("type_text", json!({ "text": "中文" }))["isError"], true);
         std::fs::remove_dir_all(dir).ok();
     }
 }

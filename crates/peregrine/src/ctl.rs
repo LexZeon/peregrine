@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use peregrine_adb::{Adb, ShellChunk};
 use peregrine_runtime::control::{Client, Key, KeyAction, Request, RunInfo};
+use peregrine_runtime::ime::TypeError;
 
 #[derive(Args)]
 pub struct Target {
@@ -76,6 +77,8 @@ pub enum Ctl {
     },
     /// 按一个键：home、back、menu、power、volume_up、volume_down、app_switch，或 Linux 按键编码
     Key { key: String },
+    /// 往当前有焦点的输入框里打字，中文等任何语言都行（先点一下输入框）
+    Type { text: String },
     /// 停掉虚拟机：先让安卓把数据写到磁盘，再断电（一般不到一秒）
     Stop {
         /// 直接拔电源，不等安卓落盘（刚写的数据可能丢）
@@ -203,6 +206,7 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             let key = key.parse::<u16>().map(Key::Code).unwrap_or(Key::Name(key));
             target.control()?.call(&Request::Key { key, action: KeyAction::Tap })?;
         }
+        Ctl::Type { text } => type_text(&target, &text)?,
         Ctl::Stop { force } => stop(&target, force)?,
         Ctl::WaitBoot { timeout, no_network } => return wait_boot(&target, Duration::from_secs(timeout), !no_network),
         Ctl::Shell { command } => {
@@ -252,6 +256,25 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// 往当前有焦点的输入框里打字：经安卓里的「用电脑的输入法」交给输入框，任何语言都行。
+/// 用户在安卓里换成了别的输入法时，英文、数字和常见符号退回用安卓的 `input text` 打（它只会这些）。
+pub(crate) fn type_text(target: &Target, text: &str) -> Result<()> {
+    let adb = target.adb(Duration::from_secs(5))?;
+    match peregrine_runtime::ime::type_text(&adb, text) {
+        Ok(()) => Ok(()),
+        Err(TypeError::NotActive) if text.chars().all(|c| c == ' ' || c.is_ascii_graphic()) => {
+            // input text 把 %s 当空格；整段再用单引号包起来交给 shell。
+            let escaped = text.replace('%', "%%").replace(' ', "%s").replace('\'', "'\\''");
+            let output = adb.shell(&format!("input text '{escaped}'"))?;
+            match output.exit_code {
+                Some(0) | None => Ok(()),
+                Some(code) => bail!("input text 失败（{code}）：{}", String::from_utf8_lossy(&output.stderr).trim()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// 等到安卓可以用了：开机完成，开机整备也做完了；`network` 为真时还要等网络通。

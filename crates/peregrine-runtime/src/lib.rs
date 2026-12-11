@@ -8,6 +8,7 @@ mod android;
 #[cfg(target_arch = "aarch64")]
 mod background_writer;
 pub mod control;
+pub mod ime;
 pub mod paths;
 #[cfg(target_arch = "aarch64")]
 mod provision;

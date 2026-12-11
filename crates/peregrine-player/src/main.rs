@@ -34,6 +34,8 @@ mod settings;
 #[cfg(target_arch = "aarch64")]
 mod sidebar;
 #[cfg(target_arch = "aarch64")]
+mod typing;
+#[cfg(target_arch = "aarch64")]
 mod ui;
 #[cfg(target_arch = "aarch64")]
 mod window;

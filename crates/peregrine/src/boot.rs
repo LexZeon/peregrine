@@ -60,6 +60,9 @@ pub struct BootArgs {
     /// 代价是 logs/hvc2-logcat.log 不再更新（日志改用 peregrine shell logcat 取）
     #[arg(long)]
     no_serial_logcat: bool,
+    /// 不装「用电脑的输入法」（默认开机后装好并启用它，中文等文字可以直接从电脑上打进安卓）
+    #[arg(long)]
+    no_input_method: bool,
     /// 运行多少秒后自动停止
     #[arg(long)]
     timeout: Option<u64>,
@@ -125,6 +128,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     config.provision.skip_lock_screen = !args.keep_lock_screen;
     config.provision.stay_awake = !args.allow_sleep;
     config.provision.serial_logcat = !args.no_serial_logcat;
+    config.provision.input_method = !args.no_input_method;
     config.gpu = match args.gpu.as_str() {
         "gfxstream" => peregrine_runtime::GpuMode::Gfxstream { library: None },
         "software" => peregrine_runtime::GpuMode::Software,

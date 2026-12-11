@@ -112,6 +112,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> screenshot out.png` | 截图。直接读显存，约 20 毫秒，不经过安卓 |
 | `peregrine -i <实例> tap X Y` / `swipe X1 Y1 X2 Y2 [--ms N]` | 触摸。直接进虚拟触摸屏，坐标是屏幕像素 |
 | `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
+| `peregrine -i <实例> type 文字` | 往当前有焦点的输入框里打字，中文、emoji 等任何文字都行（先 `tap` 一下输入框；没有输入框有焦点时报错） |
 | `peregrine -i <实例> shell <命令…>` | 在安卓里执行命令，退出码原样带回 |
 | `peregrine -i <实例> install [-r] [-g] app.apk` | 装包；也可以是分包 `.xapk` / `.apks` / `.apkm`（几个 APK 一起装，里面的 OBB 放好） |
 | `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件 |
@@ -134,6 +135,11 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 `touch` / `key`）会让它立刻打开。
 
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
+还会装好并启用「用电脑的输入法」（`io.github.lexzeon.peregrine.ime`，源码和构建脚本在 `tools/peregrine-ime`，
+构建好的安装包在 `crates/peregrine-runtime/assets/`，编进 `peregrine` 里）：一个没有界面的安卓输入法，经 adb 的抽象套接字
+`peregrine_ime` 收主机送来的字、报告输入框焦点和光标位置，只接受 adb（shell / root）连进来。只在第一次装上时把它设成
+默认输入法，之后用户在安卓设置里换成别的就不再换回来；按安装包内容判断要不要更新（记在 `/data/local/tmp/peregrine-ime.stamp`）。
+`boot --no-input-method` 不装它。用户换成别的输入法后，`type` 和 `type_text` 对英文、数字和常见符号退回 `input text`。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到
 三百次左右；日志改用 `peregrine -i <实例> shell logcat -d` 取。
 
@@ -219,6 +225,11 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 截图（存到「图片」里的 `Peregrine` 文件夹）、全屏、退出。macOS 上同样的操作在菜单栏里（编辑键位 ⌘K、所有应用 ⇧⌘A）；
 F11 全屏，Windows 上 Ctrl+Shift+K 打开键位编辑。没绑到键位上的 Esc 是安卓的「返回」；鼠标视角模式下第一次按 Esc
 先放开鼠标。所有退出方式（菜单、Dock、注销关机、侧边栏、关窗口、Ctrl-C）都先让安卓落盘。
+
+安卓里的输入框有焦点时（「用电脑的输入法」报来的），键盘不经过键位方案：窗口上打开电脑的输入法，拼写中的字先显示在
+安卓的输入框里，上屏的字经输入法交进去；退格、回车、方向键、Tab、Ctrl 组合键照常当按键送进安卓，Esc 是「返回」；
+正按着的游戏键先松开、鼠标视角先退出。候选窗放在输入框的光标旁边（应用不报光标时放在画面下方正中）。
+macOS 上 winit 会把不经过拼写直接上屏的字（中文标点、表情与符号面板）丢掉，`typing.rs` 接管了它视图的 `insertText:` 自己收下。
 
 键位方案按应用存在 `~/.peregrine/keymaps/<包名>.json`（`PEREGRINE_HOME` 下的 `keymaps`），前台应用一换就自动换方案
 （`logcat -b events` 的 `wm_set_resumed_activity`）；`--profile <文件>` 指定的方案固定不换。编辑界面里点「＋ 添加」放
