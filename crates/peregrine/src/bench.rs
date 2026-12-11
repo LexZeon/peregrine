@@ -136,6 +136,41 @@ fn host_cpu_ms() -> f64 {
     started.elapsed().as_secs_f64() * 1e3
 }
 
+/// 在 512 MiB 里做 2000 万次互相依赖的随机读，每次多少纳秒。和客户机里的 guest-probe 是同一段代码：
+/// 每次都缺 TLB 和缓存，量的是地址翻译和内存延迟。
+fn host_chase_ns() -> f64 {
+    const BYTES: usize = 512 << 20;
+    const STEPS: u64 = 20_000_000;
+    let n = BYTES / 8;
+    let buf: Vec<u64> = (0..n as u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+    let mut v = 1u64;
+    let started = Instant::now();
+    for _ in 0..STEPS {
+        v ^= buf[(v % n as u64) as usize];
+        v ^= v << 13;
+        v ^= v >> 7;
+        v ^= v << 17;
+    }
+    std::hint::black_box(v);
+    started.elapsed().as_secs_f64() * 1e9 / STEPS as f64
+}
+
+/// 客户机里跑和主机完全相同的两段代码（tools/guest-probe），返回（纯计算毫秒，随机访存纳秒）。
+fn guest_probe(target: &Target) -> Result<(f64, f64)> {
+    const PROBE: &[u8] = include_bytes!("../../../tools/guest-probe/guest-probe");
+    const PATH: &str = "/data/local/tmp/peregrine-guest-probe";
+    let adb = target.adb(Duration::from_secs(5))?;
+    adb.push(&mut &PROBE[..], PATH, 0o755, 0)?;
+    let output = adb.shell(PATH)?;
+    let _ = adb.shell(&format!("rm -f {PATH}"));
+    let text = output.stdout_text();
+    let value: Value = serde_json::from_str(text.trim()).with_context(|| format!("guest-probe 的输出看不懂：{text}"))?;
+    match (value["compute_ms"].as_f64(), value["chase_ns"].as_f64()) {
+        (Some(compute), Some(chase)) => Ok((compute, chase)),
+        _ => bail!("guest-probe 的输出缺项：{text}"),
+    }
+}
+
 /// 主机自己按 4 KiB 随机读一个刚写过（在系统缓存里）的文件，每次多少微秒。
 ///
 /// 虚拟磁盘的每次读最后都落到这样一次读上；用来对照磁盘随机读里「主机读文件」那一段。
@@ -263,6 +298,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         Ok((before, host_cpu_ms()))
     });
     let host_read = step(quiet, "主机读文件", host_file_read_us);
+    let host_chase = step(quiet, "主机随机访存", || Ok(host_chase_ns()));
+    let probe = step(quiet, "客户机同一段代码", || guest_probe(&target));
 
     // CPU：纯计算，不碰设备。同一台电脑上它应该和原生差不多；慢了说明指令在被拦截。
     const LOOPS: u32 = 200_000;
@@ -337,6 +374,9 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "host_cpu_ms": host.map(|(before, _)| round(before, 0)),
         "host_cpu_ms_high_qos": host.map(|(_, after)| round(after, 0)),
         "host_file_read_us": host_read.map(|us| round(us, 1)),
+        "host_chase_ns": host_chase.map(|ns| round(ns, 0)),
+        "guest_compute_ms": probe.map(|(ms, _)| round(ms, 0)),
+        "guest_chase_ns": probe.map(|(_, ns)| round(ns, 0)),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -366,6 +406,15 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "主机单线程      {} 毫秒；声明要速度之后 {} 毫秒（同一段纯计算，不经过虚拟机）",
         show("host_cpu_ms"),
         show("host_cpu_ms_high_qos")
+    );
+    println!(
+        "同一段计算      客户机里 {} 毫秒（主机上是上面那个「声明要速度之后」）",
+        show("guest_compute_ms")
+    );
+    println!(
+        "随机访存        主机 {} 纳秒，客户机里 {} 纳秒（512 MiB 里依次随机读，量地址翻译和内存延迟）",
+        show("host_chase_ns"),
+        show("guest_chase_ns")
     );
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));

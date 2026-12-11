@@ -1,0 +1,84 @@
+/*
+ * guest-probe：在安卓客户机里跑、和主机上 `peregrine bench` 完全相同的两段代码，
+ * 用来直接对比「同一段代码在虚拟机里比在主机上慢多少」。
+ *
+ *   compute  3 亿次 xorshift，只用寄存器：量 CPU 本身（应该和主机一样快）
+ *   chase    在 512 MiB 里做 2000 万次互相依赖的随机读：每次都缺 TLB 和缓存，
+ *            量的是地址翻译和内存延迟（虚拟机里多一层页表，这里会看出差别）
+ *
+ * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
+ * 输出一行 JSON：{"compute_ms":…,"chase_ns":…}
+ */
+typedef unsigned long u64;
+typedef long i64;
+
+static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    register i64 x8 __asm__("x8") = n;
+    register i64 x0 __asm__("x0") = a;
+    register i64 x1 __asm__("x1") = b;
+    register i64 x2 __asm__("x2") = c;
+    register i64 x3 __asm__("x3") = d;
+    register i64 x4 __asm__("x4") = e;
+    register i64 x5 __asm__("x5") = f;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+
+enum { SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113, SYS_mmap = 222 };
+
+static u64 now_ns(void) {
+    i64 ts[2];
+    sys6(SYS_clock_gettime, 1 /* CLOCK_MONOTONIC */, (i64)ts, 0, 0, 0, 0);
+    return (u64)ts[0] * 1000000000ul + (u64)ts[1];
+}
+
+static char out[128];
+static int pos;
+static void put(const char *s) { while (*s) out[pos++] = *s++; }
+static void put_num(u64 v) {
+    char tmp[24];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n) out[pos++] = tmp[--n];
+}
+
+#define CHASE_BYTES (512ul << 20)
+#define CHASE_STEPS 20000000ul
+
+void _start(void) {
+    /* compute：与 bench.rs 的 host_cpu_ms 一致。 */
+    u64 t0 = now_ns();
+    u64 x = 0x9E3779B97F4A7C15ul;
+    for (unsigned i = 0; i < 300000000u; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        __asm__ volatile("" : "+r"(x));
+    }
+    u64 compute = now_ns() - t0;
+
+    /* chase：与 bench.rs 的 host_chase_ns 一致。先把每页写一遍，不把缺页算进去。 */
+    u64 *buf = (u64 *)sys6(SYS_mmap, 0, CHASE_BYTES, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    u64 n = CHASE_BYTES / 8;
+    for (u64 i = 0; i < n; i++) buf[i] = i * 0x9E3779B97F4A7C15ul;
+    u64 v = 1;
+    t0 = now_ns();
+    for (u64 i = 0; i < CHASE_STEPS; i++) {
+        v ^= buf[v % n];
+        v ^= v << 13;
+        v ^= v >> 7;
+        v ^= v << 17;
+    }
+    u64 chase = (now_ns() - t0) / CHASE_STEPS;
+
+    put("{\"compute_ms\":");
+    put_num(compute / 1000000ul);
+    put(",\"chase_ns\":");
+    put_num(chase);
+    put(",\"check\":");
+    put_num((x ^ v) & 0xffff);
+    put("}\n");
+    sys6(SYS_write, 1, (i64)out, pos, 0, 0, 0);
+    sys6(SYS_exit, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
