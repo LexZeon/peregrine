@@ -184,25 +184,28 @@ echo == player bench
 %EXE% --instance "%INSTP%" bench
 echo PLAYER_BENCH_EXIT=%ERRORLEVEL%
 call :swipecost "%INSTP%" player
+rem The player's touch-to-frame (20 ms) is much slower than the headless boot's (7-12 ms), with either display path.
+rem The headless bench runs a minute or two after boot, the player's ten seconds after the desktop appears:
+rem bench the player again a minute later, then the same instance without a window, as early as the player.
+echo == player bench late
+ping -n 61 127.0.0.1 >nul
+%EXE% --instance "%INSTP%" bench
+echo PLAYER_LATE_BENCH_EXIT=%ERRORLEVEL%
 %EXE% --instance "%INSTP%" stop
 echo PLAYER_STOP_EXIT=%ERRORLEVEL%
 ping -n 4 127.0.0.1 >nul
 tasklist /fi "imagename eq peregrine-player.exe" | findstr /i /c:"peregrine-player" >nul && echo PLAYER_STILL_RUNNING
 echo == player log
 type "%TEMP%\peregrine-player.log"
-rem Same again with --copy-frames (the CPU copies each frame into the window instead of gfxstream drawing it there),
-rem to see how much the window drawing adds to touch-to-frame.
-echo == player copy-frames
-start "" /b cmd /c ""%PLAYER%" -v --copy-frames --instance "%INSTP%" --size 720x1280 --density 320 > "%TEMP%\peregrine-player-copy.log" 2>&1"
+echo == headless early
+start "" /b cmd /c "%EXE% --instance "%INSTP%" boot --quiet > "%TEMP%\peregrine-headless-early.log" 2>&1"
 %EXE% --instance "%INSTP%" wait-boot --no-network --timeout 180
-echo PLAYER_COPY_WAITBOOT_EXIT=%ERRORLEVEL%
-ping -n 4 127.0.0.1 >nul
+echo HEADLESS_EARLY_WAITBOOT_EXIT=%ERRORLEVEL%
+ping -n 11 127.0.0.1 >nul
 %EXE% --instance "%INSTP%" bench
-echo PLAYER_COPY_BENCH_EXIT=%ERRORLEVEL%
+echo HEADLESS_EARLY_BENCH_EXIT=%ERRORLEVEL%
 %EXE% --instance "%INSTP%" stop
-echo PLAYER_COPY_STOP_EXIT=%ERRORLEVEL%
-ping -n 4 127.0.0.1 >nul
-findstr /c:"画面" "%TEMP%\peregrine-player-copy.log"
+echo HEADLESS_EARLY_STOP_EXIT=%ERRORLEVEL%
 exit /b 0
 
 :publish
