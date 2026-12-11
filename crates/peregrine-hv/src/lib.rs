@@ -313,19 +313,22 @@ pub fn prefer_performance_for_vcpu_thread(vcpus: u32) {
     let _ = vcpus;
 }
 
-/// 在设备工作线程（读写磁盘、收发网络包）开头调用：和 vCPU 线程一样要速度、放性能核。
+/// 在设备工作线程（读写磁盘、收发网络包）开头调用：要速度、不被节流，但优先级比 vCPU 低一档，
+/// 也不限定在性能核上。
 ///
 /// 客户机等着这些线程完成 IO：Windows ARM64 上实测，没设置时同一个 4 KiB 的读在工作线程里
 /// 要 36 微秒，在一直忙着的线程里只要 4 微秒；叫醒它、发一次中断也各要二十多微秒。
-/// 环境变量 `PEREGRINE_IO_PERF`（对照试验用）：0 什么都不做，1 只提等级、不限定核，
-/// 其它（默认）提等级并限定在性能核上。
+/// 但它们不能和 vCPU 抢性能核：8 个 vCPU 加 4 个磁盘线程（处理完一批还原地轮询 200 微秒）
+/// 和显卡、网卡线程挤在 10 个性能核上时，vCPU 被抢占，客户机里排队的自旋锁整机卡住好几秒
+/// （见 `whpx::prefer_performance_for_thread`）。性能核忙的时候，它们去能效核上跑。
+/// 环境变量 `PEREGRINE_IO_PERF`（对照试验用）：0 什么都不做，2 像以前那样也限定在性能核上。
 pub fn prefer_performance_for_io_thread() {
     let mode = std::env::var("PEREGRINE_IO_PERF").ok();
     if mode.as_deref() == Some("0") {
         return;
     }
     #[cfg(windows)]
-    whpx::prefer_performance_for_io_thread(mode.as_deref() != Some("1"));
+    whpx::prefer_performance_for_io_thread(mode.as_deref() == Some("2"));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     hvf::prefer_performance_for_thread();
 }

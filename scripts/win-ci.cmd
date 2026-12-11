@@ -94,8 +94,11 @@ rem Comparison boots, each on its own fresh instance with one experiment variabl
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
 rem Same again with the vCPU PC sampler on (1 kHz per vCPU); pc-report-pcs-*.txt say where the guest spends its time.
 call :cmpboot pcs PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
-rem A second sampled set: the occasional ~10 s boot stall shows up in maybe one boot in six.
-call :cmpboot pcs2 PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
+rem Sampled again with the device threads pinned to the performance cores next to the vCPUs, as before:
+rem compare how often vCPUs fail to answer the sampler (their host thread is not running).
+set "PEREGRINE_PC_SAMPLE_US=1000"
+call :cmpboot pcspin PEREGRINE_IO_PERF 2 --no-serial-logcat
+set "PEREGRINE_PC_SAMPLE_US="
 rem Guest FLUSH completes without a host flush (experiment only): how much of the boot waits on flushing.
 call :cmpboot noflush PEREGRINE_BLK_FLUSH 0 --no-serial-logcat
 rem Writable disks write through, so the 4 queue workers land their writes in parallel instead of a flush doing it serially.
@@ -135,7 +138,10 @@ start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --
 rem Full kernel log with timestamps (the big buffer keeps it from wrapping), one file per boot.
 %EXE% --instance "%INSTX%" shell dmesg > "%OUT%\dmesg-%1-%ITER%.txt"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits" /c:"writes" /c:"flushes"
-if "%2"=="PEREGRINE_PC_SAMPLE_US" %EXE% --instance "%INSTX%" pc-report --top 25 > "%OUT%\pc-report-%1-%ITER%.txt" 2>&1
+set "SAMPLED="
+if "%2"=="PEREGRINE_PC_SAMPLE_US" set "SAMPLED=1"
+if defined PEREGRINE_PC_SAMPLE_US set "SAMPLED=1"
+if defined SAMPLED %EXE% --instance "%INSTX%" pc-report --top 25 > "%OUT%\pc-report-%1-%ITER%.txt" 2>&1
 %EXE% --instance "%INSTX%" stop
 ping -n 2 127.0.0.1 >nul
 exit /b 0

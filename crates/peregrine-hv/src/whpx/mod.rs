@@ -296,13 +296,20 @@ unsafe impl Sync for Partition {}
 /// 它的线程被排到能效核上、压在低频率。虚拟机的 vCPU 是我们的线程在跑，跟着一起变慢。
 /// 这里明确退出这种节流（官方叫 HighQoS）。失败了不要紧，只是没有这层保证。
 /// 见 [`crate::prefer_performance_for_vcpu_thread`]。
+///
+/// vCPU 线程的优先级比设备线程再高一档：客户机内核的自旋锁是排队交接的，排在队里的任何一个
+/// vCPU 被主机抢占，后面所有 vCPU 都得等它重新被调度。之前 vCPU 和设备线程同一档、挤在同样的
+/// 10 个性能核上，开机时几十个环回设备同时建立、抢同一把锁，整机能卡住 7–10 秒；采样看到忙的
+/// 时候三分之一的 vCPU 时间是「在 hypervisor 里、踢不出来」——主机线程根本没在跑。
 pub(crate) fn prefer_performance_for_thread(vcpus: u32) {
-    boost_current_thread(performance_cpu_sets().len() >= vcpus as usize);
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    boost_current_thread(performance_cpu_sets().len() >= vcpus as usize, THREAD_PRIORITY_HIGHEST);
 }
 
 /// 见 [`crate::prefer_performance_for_io_thread`]。
 pub(crate) fn prefer_performance_for_io_thread(pin: bool) {
-    boost_current_thread(pin);
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    boost_current_thread(pin, THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
 /// 见 [`crate::lowest_priority_for_current_thread`]。
@@ -311,12 +318,11 @@ pub(crate) fn lowest_priority_for_current_thread() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
 }
 
-/// 当前线程：不节流、优先级高一档；`pin` 时（且是大小核混合的机器）限定在性能核上。
-fn boost_current_thread(pin: bool) {
+/// 当前线程：不节流、提到 `priority`；`pin` 时（且是大小核混合的机器）限定在性能核上。
+fn boost_current_thread(pin: bool, priority: windows_sys::Win32::System::Threading::THREAD_PRIORITY) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadInformation, SetThreadPriority, SetThreadSelectedCpuSets, ThreadPowerThrottling,
         THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-        THREAD_PRIORITY_ABOVE_NORMAL,
     };
     let thread = unsafe { GetCurrentThread() };
     // 线程级的「不要节流」（HighQoS）。进程级的已经在创建分区时设过，这里再明确一次。
@@ -332,7 +338,7 @@ fn boost_current_thread(pin: bool) {
             (&raw const state).cast(),
             size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
         );
-        SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        SetThreadPriority(thread, priority);
     }
     let sets = performance_cpu_sets();
     if pin && !sets.is_empty() {

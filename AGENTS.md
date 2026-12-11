@@ -131,7 +131,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `PEREGRINE_WRITE_THROUGH` | 0 | 仅 Windows：1 让可写的盘每次写都等落盘（直写），FLUSH 时就没多少要刷 |
 | `PEREGRINE_BLK_POLL_US` | 200 | 磁盘工作线程处理完一批请求后原地等多少微秒再睡 |
 | `PEREGRINE_IO_HANDLES` | 8 | 仅 Windows：每个镜像文件多开几个句柄，让几个线程同时读写时不在同一个文件对象上排队，1..32 |
-| `PEREGRINE_IO_PERF` | — | 0 不提升设备线程的调度等级，1 只提等级、不限定在性能核上 |
+| `PEREGRINE_IO_PERF` | — | 0 不提升设备线程的调度等级，2 像以前那样把设备线程也限定在性能核上（会和 vCPU 抢核） |
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
