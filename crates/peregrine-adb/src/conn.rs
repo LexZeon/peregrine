@@ -216,11 +216,13 @@ impl Adb {
         let socket = TcpStream::connect_timeout(&addr, timeout)?;
         // 协议是一问一答的小包，攒包只会增加延迟。
         socket.set_nodelay(true)?;
-        socket.set_read_timeout(Some(timeout))?;
         let (mut reader, mut writer) = (socket.try_clone()?, socket.try_clone()?);
+        // 超时设在真正用来读的那个句柄上。Windows 上 try_clone 出来的是另一个句柄，在原句柄上
+        // 设、清超时管不到它：握手时的超时会一直留着，连接空闲超过 `timeout` 读线程就当它断了。
+        reader.set_read_timeout(Some(timeout))?;
         let (info, version) = handshake(&mut reader, &mut writer)?;
         // 握手之后的读是长期阻塞的，不能再超时。
-        socket.set_read_timeout(None)?;
+        reader.set_read_timeout(None)?;
         let mut adb = Adb::start(reader, writer, info, version);
         adb.socket = Some(socket);
         Ok(adb)

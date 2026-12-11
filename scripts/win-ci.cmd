@@ -64,7 +64,9 @@ start "" /b cmd /c "%EXE% --instance "%INST%" boot --quiet --no-serial-logcat --
 set PEREGRINE_MMIO_PROFILE=
 %EXE% --instance "%INST%" wait-boot --timeout 300
 echo WAITBOOT_EXIT=%ERRORLEVEL%
-%EXE% --instance "%INST%" shell "getprop ro.build.fingerprint; getprop sys.boot_completed; cmd wifi status | grep 'Wifi is'; ping -c 2 -W 3 1.1.1.1 | tail -2"
+rem Windows has no unprivileged ICMP, so ping cannot work there yet: check the network with
+rem Android's own validation instead (an HTTP probe over TCP).
+%EXE% --instance "%INST%" shell "getprop ro.build.fingerprint; getprop sys.boot_completed; cmd wifi status | grep 'Wifi is'; dumpsys connectivity | grep -m1 -oE 'NetworkAgentInfo.{0,200}' | grep -oE 'VALIDATED|PARTIAL_CONNECTIVITY|NOT_VALIDATED' | head -1"
 echo SHELL_EXIT=%ERRORLEVEL%
 echo == guest info
 %EXE% --instance "%INST%" shell "nproc; grep -m1 -E 'BogoMIPS|Features' /proc/cpuinfo | cut -c1-150; grep -E 'MemTotal|MemFree' /proc/meminfo; head -1 /proc/interrupts | cut -c1-60; grep -E 'arch_timer|IPI0|IPI1' /proc/interrupts | cut -c1-110"

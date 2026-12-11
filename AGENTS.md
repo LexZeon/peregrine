@@ -67,7 +67,8 @@ peregrine doctor --json
 
 ## 启动和操作安卓
 
-目前只有 Apple Silicon 的 Mac 能跑（Windows 后端还没在真机上验证过）。
+Apple Silicon 的 Mac 上可以正常用。Windows 11 ARM64 上能启动到桌面，但目前慢一个数量级、安卓里的 Wi-Fi 开不起来
+（在查）；Windows x64 还不能启动安卓。
 
 系统镜像用 AOSP 的 Cuttlefish 版（arm64 主机用 `aosp_cf_arm64_only_phone-userdebug`）。一条命令下载并解压
 （1.3 GB，实测 26 秒下完、共 42 秒）：
@@ -88,11 +89,13 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 它会一直运行到虚拟机关机。另开一个终端（或把上面那条放到后台）操作它，
 `--instance` 也可以用环境变量 `PEREGRINE_INSTANCE` 给：
 
-`wait-boot` 可以紧跟在后台启动的 `boot` 后面：它等到安卓开机完成、开机整备（关锁屏、连 Wi-Fi）也做完才返回。
+`wait-boot` 可以紧跟在后台启动的 `boot` 后面：它等到安卓开机完成、开机整备（关锁屏等）做完、网络也通了才返回。
+联网比桌面可用晚大约 4 秒（安卓内核的虚拟 Wi-Fi 驱动把扫描和连接各模拟成 2 秒，省不掉）；不需要网络时用
+`wait-boot --no-network`，桌面可用就返回。
 
 | 命令 | 作用 |
 |---|---|
-| `peregrine -i <实例> wait-boot` | 等安卓启动完成（M 系列上从启动命令算起约 8 秒） |
+| `peregrine -i <实例> wait-boot [--no-network]` | 等安卓启动完成（M 系列上从启动命令算起桌面约 4 秒、联网约 8 秒） |
 | `peregrine -i <实例> screenshot out.png` | 截图。直接读显存，约 20 毫秒，不经过安卓 |
 | `peregrine -i <实例> tap X Y` / `swipe X1 Y1 X2 Y2 [--ms N]` | 触摸。直接进虚拟触摸屏，坐标是屏幕像素 |
 | `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
@@ -100,7 +103,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> install [-r] [-g] app.apk` | 装包 |
 | `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件 |
 | `peregrine -i <实例> info` | 屏幕大小、adb 地址等（JSON） |
-| `peregrine -i <实例> stop` | 立刻停掉（相当于拔电源）；正常关机用 `shell reboot -p` |
+| `peregrine -i <实例> stop [--force]` | 停机：先让安卓把数据写到磁盘再断电，等进程退出才返回（不到一秒）。`--force` 是直接拔电源，刚写的数据可能丢 |
+| `peregrine -i <实例> bench [--json]` | 量模拟器自己的开销：陷出往返、空闲陷出、截图、触摸到画面、CPU、内存、磁盘、adb 吞吐（约 1 分钟） |
 
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到
@@ -144,7 +148,8 @@ scripts\win-ci.cmd
 scripts\win-ci.cmd android
 ```
 
-第一条：release 编译、`peregrine doctor`、全部测试。第二条再多做一步：下载系统镜像、启动安卓、截一张图。
+第一条：release 编译、`peregrine doctor`、全部测试。第二条再多做几步：下载系统镜像、用一台全新的实例（`instances\ci`）
+启动安卓、截一张图、记下开机时间线、跑 `peregrine bench`。
 每做完一段，日志会推到本仓库的 `ci-logs/<电脑名>` 分支（`ci.log`，以及安卓的截图 `screen.png`），
 别的电脑 `git fetch origin 'refs/heads/ci-logs/*:refs/remotes/origin/ci-logs/*'` 就能看到。
 这些分支里有电脑名和路径，仓库公开前要删掉。

@@ -272,6 +272,15 @@ fn shell_separates_stdout_stderr_and_exit_code() {
 }
 
 #[test]
+fn a_connection_left_idle_longer_than_the_handshake_timeout_still_works() {
+    // 握手的超时只管握手：之后连接空闲多久都不该断（Windows 上曾经空闲超过它就断了）。
+    let (addr, _device) = start(false);
+    let adb = Adb::connect_tcp(addr, Duration::from_millis(300)).unwrap();
+    thread::sleep(Duration::from_millis(900));
+    assert_eq!(adb.shell("echo hi").unwrap().stdout_text(), "hi\n");
+}
+
+#[test]
 fn unknown_services_are_refused_without_breaking_the_connection() {
     let (adb, _device) = connect();
     assert!(matches!(adb.open("nonsense:"), Err(Error::OpenRefused(s)) if s == "nonsense:"));
