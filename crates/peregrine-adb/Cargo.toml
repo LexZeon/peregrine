@@ -1,0 +1,9 @@
+[package]
+name = "peregrine-adb"
+description = "adb 协议的客户端：不依赖 adb 可执行文件，直接和安卓里的 adbd 对话"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
