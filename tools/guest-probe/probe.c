@@ -28,12 +28,15 @@
  *   wfewake  两个进程钉在不同的核上，一个用 ldaxr + wfe 等（内核里等锁、等标志都这样），另一个
  *            改那个值：每次多久醒（纳秒）。正常是几百纳秒；hypervisor 把 WFE 当成「睡到下个
  *            中断」的话是毫秒级
+ *   mprot    对一页反复 mprotect（只读 / 读写来回切），每次多少纳秒：这页有映射时每次都要刷 TLB
+ *            （广播到所有核），没映射时不用刷；两者之差就是一次刷 TLB 的代价。安卓开机时 fork、
+ *            mprotect、munmap 都要刷，Windows 上采样看到这些路径占了大量内核时间
  *
  * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
  * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"fault_ns":…,"refault_ns":…,"pingpong_ns":…,
  *                 "cntvct_ns":…,"wfe_ns":…,"dc_ns":…,"ic_ns":…,"civac_ns":…,"icpage_ns":…,
  *                 "rfault_ns":…,"xfault_ns":…,"xrefault_ns":…,"sleep1ms_us":…,"sleep100us_us":…,
- *                 "wfewake_ns":…}
+ *                 "wfewake_ns":…,"mprot_ns":…,"mprot_empty_ns":…}
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -54,6 +57,7 @@ enum {
     SYS_unlinkat = 35, SYS_openat = 56, SYS_close = 57, SYS_pipe2 = 59, SYS_nanosleep = 101, SYS_read = 63, SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113,
     SYS_sched_setaffinity = 122, SYS_kill = 129, SYS_getppid = 173, SYS_munmap = 215, SYS_clone = 220,
     SYS_mmap = 222,
+    SYS_mprotect = 226,
     SYS_wait4 = 260,
 };
 
@@ -153,6 +157,16 @@ static u64 wfe_wake_ns(void) {
     if (child > 0) sys6(SYS_wait4, child, 0, 0, 0, 0, 0);
     sys6(SYS_munmap, (i64)shared, 4096, 0, 0, 0, 0);
     return ns;
+}
+
+/* 对 p 开始的一页来回切只读 / 读写 n 次，返回每次 mprotect 多少纳秒。 */
+static u64 mprotect_ns(char *p, unsigned n) {
+    u64 t = now_ns();
+    for (unsigned i = 0; i < n; i++) {
+        sys6(SYS_mprotect, (i64)p, 4096, 1, 0, 0, 0);
+        sys6(SYS_mprotect, (i64)p, 4096, 3, 0, 0, 0);
+    }
+    return (now_ns() - t) / (2 * n);
 }
 
 #define CHASE_BYTES (512ul << 20)
@@ -280,6 +294,13 @@ void _start(void) {
     if (child > 0) sys6(SYS_wait4, child, 0, 0, 0, 0, 0);
 
     u64 wfewake = wfe_wake_ns();
+
+    /* mprot：两页，第一页写过（有映射），第二页从没碰过（没映射）。 */
+    char *pages = (char *)sys6(SYS_mmap, 0, 8192, 3, 0x22, -1, 0);
+    pages[0] = 1;
+    u64 mprot = mprotect_ns(pages, 20000);
+    u64 mprot_empty = mprotect_ns(pages + 4096, 20000);
+    sys6(SYS_munmap, (i64)pages, 8192, 0, 0, 0, 0);
     u64 sleep1ms = sleep_us(1000000, 20);
     u64 sleep100us = sleep_us(100000, 50);
 
@@ -319,6 +340,10 @@ void _start(void) {
     put_num(sleep100us);
     put(",\"wfewake_ns\":");
     put_num(wfewake);
+    put(",\"mprot_ns\":");
+    put_num(mprot);
+    put(",\"mprot_empty_ns\":");
+    put_num(mprot_empty);
     put(",\"check\":");
     put_num((x ^ v ^ tick ^ sink) & 0xffff);
     put("}\n");

@@ -1,4 +1,6 @@
 //! `peregrine`：给开发者和 agent 用的命令行。
+// bench 的 JSON 结果字段很多，serde_json::json! 展开时会超过默认的递归上限 128。
+#![recursion_limit = "256"]
 
 #[cfg(target_arch = "aarch64")]
 mod boot;

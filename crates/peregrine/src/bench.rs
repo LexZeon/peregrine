@@ -480,6 +480,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "guest_sleep_1ms_us": probe.as_ref().map(|p| p["sleep1ms_us"].clone()),
         "guest_sleep_100us_us": probe.as_ref().map(|p| p["sleep100us_us"].clone()),
         "guest_wfe_wake_ns": probe.as_ref().map(|p| p["wfewake_ns"].clone()),
+        "guest_mprotect_ns": probe.as_ref().map(|p| p["mprot_ns"].clone()),
+        "guest_mprotect_unmapped_ns": probe.as_ref().map(|p| p["mprot_empty_ns"].clone()),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -549,6 +551,11 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         show("guest_sleep_1ms_us"),
         show("guest_sleep_100us_us"),
         show("guest_wfe_wake_ns")
+    );
+    println!(
+        "刷 TLB          客户机里对有映射的一页 mprotect 每次 {} 纳秒，没映射的一页 {} 纳秒（差值是一次广播刷 TLB）",
+        show("guest_mprotect_ns"),
+        show("guest_mprotect_unmapped_ns")
     );
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("主机读系统镜像  每次 {} 微秒（super.img 里随机读 128 KiB，在系统缓存里）", show("host_image_read_us"));
