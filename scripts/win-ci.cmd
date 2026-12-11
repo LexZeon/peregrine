@@ -41,6 +41,12 @@ rem What the host GPU path on Windows will need: the GPU and its driver, a Vulka
 rem and the tools to build gfxstream (meson/ninja or cmake, and clang-cl or MSVC).
 echo == gpu probe
 powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | ForEach-Object { 'gpu=' + $_.Name + ' driver=' + $_.DriverVersion + ' refresh=' + $_.CurrentRefreshRate + ' res=' + $_.CurrentHorizontalResolution + 'x' + $_.CurrentVerticalResolution }; 'vulkan_loader=' + (Test-Path (Join-Path $env:SystemRoot 'System32\vulkan-1.dll')); Get-ItemProperty 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -ErrorAction SilentlyContinue | Out-String; foreach ($t in 'meson','ninja','clang-cl','cl','cmake','python','python3','vulkaninfo') { $c = Get-Command $t -ErrorAction SilentlyContinue; $t + '=' + $(if ($c) { $c.Source } else { 'missing' }) }"
+rem What Visual Studio itself brings (cargo already uses its linker): CMake, Ninja and clang-cl are optional
+rem components, and the GPU's Vulkan version and driver.
+powershell -NoProfile -Command "$vs = & (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe') -latest -products * -property installationPath; 'vs=' + $vs; foreach ($p in 'VC\Tools\Llvm\ARM64\bin\clang-cl.exe','VC\Tools\Llvm\x64\bin\clang-cl.exe','VC\Tools\Llvm\bin\clang-cl.exe','Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe','Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe') { $p + '=' + (Test-Path (Join-Path $vs $p)) }; 'msvc=' + ((Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Name -ErrorAction SilentlyContinue) -join ',')"
+where winget 2>nul
+python -m pip --version 2>nul
+vulkaninfo --summary 2>nul | findstr /i /c:"apiVersion" /c:"driverVersion" /c:"deviceName" /c:"deviceType" /c:"driverName" /c:"driverInfo" /c:"Vulkan Instance Version"
 echo == cargo build --release
 cargo build --release
 echo BUILD_EXIT=%ERRORLEVEL%
