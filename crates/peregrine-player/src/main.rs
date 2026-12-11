@@ -14,7 +14,7 @@ use clap::Parser;
 use peregrine_keymap::Profile;
 use peregrine_vmm::disk::FileDisk;
 use peregrine_vmm::display::{Display, Frame};
-use peregrine_vmm::machine::{ExitReason, Machine, MachineConfig};
+use peregrine_vmm::machine::{ExitReason, Machine, MachineConfig, VirtioConfig};
 use peregrine_vmm::virtio::blk::Blk;
 use peregrine_vmm::virtio::gpu::Gpu;
 use peregrine_vmm::virtio::input::{Keyboard, TouchScreen};
@@ -185,7 +185,7 @@ fn run(args: Args) -> Result<()> {
         initrd,
         cmdline: args.cmdline,
         serial_out: Box::new(std::io::stdout()),
-        virtio,
+        virtio: virtio.into_iter().map(VirtioConfig::mmio).collect(),
     })?);
     machine.start()?;
 
