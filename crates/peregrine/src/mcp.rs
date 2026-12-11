@@ -31,7 +31,7 @@ fn tools() -> Value {
         { "name": "status", "description": "这台安卓是否在运行；在运行的话给出屏幕大小和 adb 地址。", "inputSchema": no_args },
         { "name": "start", "description": "启动这台安卓并等它开机完成（通常几秒）。已经在运行时什么也不做。需要先用 peregrine image fetch 下载过系统镜像。",
           "inputSchema": { "type": "object", "properties": { "wait_s": int("最多等多少秒，默认 120") } } },
-        { "name": "stop", "description": "立刻停掉这台安卓（相当于拔电源）。", "inputSchema": no_args },
+        { "name": "stop", "description": "停掉这台安卓（先让它把数据写到磁盘，再断电）。", "inputSchema": no_args },
         { "name": "screenshot", "description": "当前画面（PNG）。直接读显存，约 20 毫秒，可以放心多调。", "inputSchema": no_args },
         { "name": "tap", "description": "点一下屏幕上的一点。",
           "inputSchema": { "type": "object", "required": ["x", "y"], "properties": {
@@ -173,11 +173,8 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
             }
         }
         "stop" => {
-            // 虚拟机一停进程就退出，应答可能来不及发回来：连接断了也算成功。
-            match target.control()?.call(&Request::Stop) {
-                Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => Err(e.into()),
-                _ => done(),
-            }
+            ctl::stop(target, false)?;
+            done()
         }
         "screenshot" => {
             let reply = target.control()?.call(&Request::Screenshot)?;

@@ -286,6 +286,7 @@ fn run(args: Args) -> Result<()> {
     let Running { machine, display, touch, keyboard, title, _android } = running;
 
     let closer = machine.clone();
+    let adb = _android.as_ref().and_then(|vm| vm.adb);
     let session = Session {
         title,
         take_focus: args.exit_after.is_none(),
@@ -293,7 +294,8 @@ fn run(args: Args) -> Result<()> {
         touch,
         keyboard,
         profile,
-        on_close: Box::new(move || closer.stop()),
+        // 关窗口不是拔电源：先让安卓把数据落盘。
+        on_close: Box::new(move || peregrine_runtime::shutdown(&closer, adb)),
     };
     let watcher = machine.clone();
     let exit_after = args.exit_after;
@@ -314,6 +316,6 @@ fn run(args: Args) -> Result<()> {
         save_png(&display.snapshot(), path)?;
         eprintln!("截图已保存到 {}", path.display());
     }
-    machine.stop();
+    peregrine_runtime::shutdown(&machine, adb);
     result
 }

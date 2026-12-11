@@ -123,8 +123,11 @@ pub enum Request {
         action: KeyAction,
     },
     Sensors(SensorPatch),
-    /// 立刻停掉虚拟机（相当于拔电源）。
-    Stop,
+    /// 停掉虚拟机。默认先让安卓把数据落盘；`force` 是直接拔电源。
+    Stop {
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -407,9 +410,13 @@ mod server {
                 });
                 done()
             }
-            Request::Stop => {
+            Request::Stop { force } => {
                 if let Some(machine) = t.machine.upgrade() {
-                    machine.stop();
+                    if force {
+                        machine.stop();
+                    } else {
+                        crate::shutdown::shutdown(&machine, t.adb);
+                    }
                 }
                 done()
             }

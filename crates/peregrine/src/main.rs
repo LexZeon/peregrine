@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod boot;
+mod bench;
 mod ctl;
 mod doctor;
 mod image;
@@ -48,6 +49,8 @@ enum Command {
         #[command(subcommand)]
         command: image::ImageCommand,
     },
+    /// 在正在运行的安卓上量模拟器自己的开销（陷出、截图、输入延迟、磁盘和 adb 吞吐）
+    Bench(bench::BenchArgs),
     /// 以 MCP 服务的形式运行（标准输入输出），让 AI agent 直接操作安卓
     Mcp,
     #[command(flatten)]
@@ -64,6 +67,7 @@ fn main() {
         #[cfg(target_arch = "aarch64")]
         Command::Run(args) => run::run(args),
         Command::Image { command } => image::run(command),
+        Command::Bench(args) => bench::run(cli.target, args),
         Command::Mcp => mcp::run(cli.target),
         Command::Ctl(command) => ctl::run(cli.target, command),
     };

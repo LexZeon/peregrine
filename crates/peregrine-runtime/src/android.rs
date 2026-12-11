@@ -157,6 +157,13 @@ pub struct AndroidVm {
     _run_file: RunFile,
 }
 
+impl AndroidVm {
+    /// 停机：先让安卓把数据落盘，再断电。
+    pub fn shutdown(&self) {
+        crate::shutdown::shutdown(&self.machine, self.adb);
+    }
+}
+
 /// 实例目录里的 `run.json`：在就表示这台虚拟机正在运行。
 struct RunFile(PathBuf);
 

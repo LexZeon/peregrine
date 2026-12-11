@@ -76,8 +76,12 @@ pub enum Ctl {
     },
     /// 按一个键：home、back、menu、power、volume_up、volume_down、app_switch，或 Linux 按键编码
     Key { key: String },
-    /// 立刻停掉虚拟机（相当于拔电源；正常关机请用 shell reboot -p）
-    Stop,
+    /// 停掉虚拟机：先让安卓把数据写到磁盘，再断电（一般不到一秒）
+    Stop {
+        /// 直接拔电源，不等安卓落盘（刚写的数据可能丢）
+        #[arg(long)]
+        force: bool,
+    },
     /// 等安卓启动完成
     WaitBoot {
         /// 最多等多少秒
@@ -132,6 +136,22 @@ pub fn encode_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// 停掉虚拟机，并等它的进程真的退出（之后马上再启动同一台不会撞上）。
+pub(crate) fn stop(target: &Target, force: bool) -> Result<()> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    match target.control()?.call(&Request::Stop { force }) {
+        Ok(_) => {}
+        // 虚拟机一停进程就退出，应答可能来不及发回来（Windows 上表现为连接被重置）：都算成功。
+        Err(e) if matches!(e.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let started = Instant::now();
+    while state(target) != State::NotRunning && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 /// 这台安卓现在的状态。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum State {
@@ -177,13 +197,7 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             let key = key.parse::<u16>().map(Key::Code).unwrap_or(Key::Name(key));
             target.control()?.call(&Request::Key { key, action: KeyAction::Tap })?;
         }
-        Ctl::Stop => {
-            // 虚拟机一停进程就退出，应答可能来不及发回来：连接断了也算成功。
-            match target.control()?.call(&Request::Stop) {
-                Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => return Err(e.into()),
-                _ => {}
-            }
-        }
+        Ctl::Stop { force } => stop(&target, force)?,
         Ctl::WaitBoot { timeout } => return wait_boot(&target, Duration::from_secs(timeout)),
         Ctl::Shell { command } => {
             let adb = target.adb(Duration::from_secs(5))?;

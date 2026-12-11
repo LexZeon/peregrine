@@ -5,7 +5,8 @@ rem so another machine can read the result with "git fetch".
 rem
 rem Usage (from any directory):
 rem   scripts\win-ci.cmd            build + doctor + tests
-rem   scripts\win-ci.cmd android    then fetch the system image, boot Android and take a screenshot
+rem   scripts\win-ci.cmd android    then fetch the system image, boot Android (a fresh instance
+rem                                 named "ci"), take a screenshot and run "peregrine bench"
 rem
 rem The log branches are a development aid. They contain this computer's name and paths:
 rem delete them before the repository is made public.
@@ -15,6 +16,7 @@ cd /d "%~dp0.."
 set "LOG=%TEMP%\peregrine-ci.log"
 set "OUT=%TEMP%\peregrine-ci-logs"
 set "EXE=target\release\peregrine.exe"
+set "INST=%LOCALAPPDATA%\Peregrine\instances\ci"
 set GIT_TERMINAL_PROMPT=0
 set MODE=%1
 
@@ -53,18 +55,28 @@ echo == image fetch
 %EXE% image fetch
 echo FETCH_EXIT=%ERRORLEVEL%
 echo == boot
-start "" /b cmd /c "%EXE% boot --quiet --no-serial-logcat --timeout 150 --stats > "%TEMP%\peregrine-boot.log" 2>&1"
-%EXE% wait-boot --timeout 140
+rem A fresh instance every time, so one run cannot be affected by what an earlier one left behind.
+if exist "%INST%" rmdir /s /q "%INST%"
+start "" /b cmd /c "%EXE% --instance "%INST%" boot --quiet --no-serial-logcat --timeout 900 --stats > "%TEMP%\peregrine-boot.log" 2>&1"
+%EXE% --instance "%INST%" wait-boot --timeout 300
 echo WAITBOOT_EXIT=%ERRORLEVEL%
-%EXE% shell "getprop ro.build.fingerprint; getprop sys.boot_completed; cmd wifi status | grep 'Wifi is'; ping -c 2 -W 3 1.1.1.1 | tail -2"
+%EXE% --instance "%INST%" shell "getprop ro.build.fingerprint; getprop sys.boot_completed; cmd wifi status | grep 'Wifi is'; ping -c 2 -W 3 1.1.1.1 | tail -2"
 echo SHELL_EXIT=%ERRORLEVEL%
+echo == boot timeline
+%EXE% --instance "%INST%" shell "cat /proc/uptime; getprop | grep -E 'boottime.(init|zygote|surfaceflinger|adbd|vold)]'; logcat -d -b events | grep -E 'boot_progress|bootanim' | cut -c1-110"
 if not exist "%OUT%" mkdir "%OUT%"
-%EXE% screenshot "%OUT%\screen.png"
+%EXE% --instance "%INST%" screenshot "%OUT%\screen.png"
 echo SCREENSHOT_EXIT=%ERRORLEVEL%
-%EXE% stop
+call :publish
+echo == bench
+%EXE% --instance "%INST%" bench
+echo BENCH_EXIT=%ERRORLEVEL%
+%EXE% --instance "%INST%" stop
+echo STOP_EXIT=%ERRORLEVEL%
 echo == boot log
-ping -n 3 127.0.0.1 >nul
+ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
+copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 exit /b 0
 
 :publish

@@ -11,6 +11,8 @@ pub mod paths;
 mod provision;
 #[cfg(target_arch = "aarch64")]
 pub mod sensors;
+#[cfg(target_arch = "aarch64")]
+mod shutdown;
 
 #[cfg(target_arch = "aarch64")]
 pub use android::{start, AndroidConfig, AndroidVm};
@@ -18,3 +20,5 @@ pub use android::{start, AndroidConfig, AndroidVm};
 pub use provision::Provision;
 #[cfg(target_arch = "aarch64")]
 pub use sensors::Sensors;
+#[cfg(target_arch = "aarch64")]
+pub use shutdown::{shutdown, sync_guest};

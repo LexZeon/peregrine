@@ -126,6 +126,14 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
         eprintln!("日志：{}", log.display());
     }
 
+    // Ctrl-C、终端关掉也走正常停机：不然安卓还没落盘的数据就丢了。
+    {
+        let (machine, adb) = (vm.machine.clone(), vm.adb);
+        if let Err(e) = ctrlc::set_handler(move || peregrine_runtime::shutdown(&machine, adb)) {
+            log::warn!("没能接管 Ctrl-C（{e}），按 Ctrl-C 会直接断电");
+        }
+    }
+
     let deadline = args.timeout.map(|secs| started + Duration::from_secs(secs));
     let tick = Duration::from_secs(args.screenshot_every.unwrap_or(3600).max(1));
     let reason = loop {
@@ -146,7 +154,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     if let Some(path) = &args.screenshot {
         save_png(&vm.display.snapshot(), path)?;
     }
-    vm.machine.stop();
+    vm.shutdown();
     let _ = std::io::stdout().flush();
 
     if args.stats {

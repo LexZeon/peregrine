@@ -62,6 +62,8 @@ impl Provision {
 /// 最多等安卓启动多久。
 const BOOT_TIMEOUT: Duration = Duration::from_secs(600);
 const RETRY: Duration = Duration::from_millis(250);
+/// 整备做完以后最多再等网络多久。
+const NETWORK_WAIT: Duration = Duration::from_secs(20);
 
 /// 在后台等安卓启动完成，然后执行整备命令，做完把 `ready` 置真。虚拟机没了就不等了。
 ///
@@ -76,7 +78,11 @@ pub(crate) fn spawn(
     std::thread::Builder::new().name("provision".into()).spawn(move || {
         let started = Instant::now();
         while machine.strong_count() > 0 && started.elapsed() < BOOT_TIMEOUT {
-            if try_once(adb, script.as_deref()) {
+            if let Some(adb) = try_once(adb, script.as_deref()) {
+                // 「可以用了」包括能上网：不然紧跟着的第一条联网命令会失败。
+                if provision.connect_wifi && !wait_for_network(&adb) {
+                    log::warn!("等了 {} 秒安卓还没连上网", NETWORK_WAIT.as_secs());
+                }
                 log::info!("安卓已就绪（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
                 ready.store(true, Ordering::Release);
                 return;
@@ -88,14 +94,27 @@ pub(crate) fn spawn(
     Ok(())
 }
 
-/// 安卓已经启动完成的话执行脚本（如果有）并返回真。
-fn try_once(addr: SocketAddr, script: Option<&str>) -> bool {
-    let Ok(adb) = Adb::connect_tcp(addr, Duration::from_secs(2)) else { return false };
+/// 等安卓有了默认网络（Wi-Fi 连上、拿到地址）。
+fn wait_for_network(adb: &Adb) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < NETWORK_WAIT {
+        match adb.shell("dumpsys connectivity | grep -q 'Active default network: [0-9]'") {
+            Ok(output) if output.exit_code == Some(0) => return true,
+            Ok(_) => std::thread::sleep(RETRY),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// 安卓已经启动完成的话执行脚本（如果有），返回这条 adb 连接。
+fn try_once(addr: SocketAddr, script: Option<&str>) -> Option<Adb> {
+    let adb = Adb::connect_tcp(addr, Duration::from_secs(2)).ok()?;
     match adb.shell("getprop sys.boot_completed") {
         Ok(output) if output.stdout_text().trim() == "1" => {}
-        _ => return false,
+        _ => return None,
     }
-    let Some(script) = script else { return true };
+    let Some(script) = script else { return Some(adb) };
     match adb.shell(script) {
         Ok(output) => {
             if output.exit_code.is_some_and(|code| code != 0) {
@@ -105,13 +124,13 @@ fn try_once(addr: SocketAddr, script: Option<&str>) -> bool {
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            true
         }
         Err(e) => {
             log::debug!("开机整备：{e}");
-            false
+            return None;
         }
     }
+    Some(adb)
 }
 
 #[cfg(test)]
