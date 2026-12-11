@@ -94,6 +94,8 @@ rem Comparison boots, each on its own fresh instance with one experiment variabl
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
 rem Same again with the vCPU PC sampler on (1 kHz per vCPU); pc-report-pcs-*.txt say where the guest spends its time.
 call :cmpboot pcs PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
+rem A second sampled set: the occasional ~10 s boot stall shows up in maybe one boot in six.
+call :cmpboot pcs2 PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
 exit /b 0
 
 :publish
@@ -126,8 +128,8 @@ exit /b 0
 start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --cmdline log_buf_len=4M --timeout 300 > "%TEMP%\peregrine-boot-%1-%RANDOM%.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_|sf_stop_bootanim' | cut -c19-110; getprop | grep -E 'ro.boottime.(init|vold|zygote|adbd)]'; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
-rem Full kernel log with timestamps (the big buffer keeps it from wrapping); the second boot of a pair overwrites the first.
-%EXE% --instance "%INSTX%" shell dmesg > "%OUT%\dmesg-%1.txt"
+rem Full kernel log with timestamps (the big buffer keeps it from wrapping), one file per boot.
+%EXE% --instance "%INSTX%" shell dmesg > "%OUT%\dmesg-%1-%ITER%.txt"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
 if "%2"=="PEREGRINE_PC_SAMPLE_US" %EXE% --instance "%INSTX%" pc-report --top 25 > "%OUT%\pc-report-%1-%ITER%.txt" 2>&1
 %EXE% --instance "%INSTX%" stop

@@ -704,6 +704,10 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
             if shared.stopping.load(Ordering::Relaxed) {
                 return;
             }
+            let sampler = shared.sampler.get();
+            if let Some(sampler) = sampler {
+                sampler.entering_guest(index);
+            }
             let exit = match vcpu.run() {
                 Ok(exit) => exit,
                 Err(e) => {
@@ -712,6 +716,13 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
                 }
             };
             let returned = Instant::now();
+            if let Some(sampler) = sampler {
+                let mmio = match exit {
+                    VcpuExit::MmioRead { addr, .. } | VcpuExit::MmioWrite { addr, .. } => addr,
+                    _ => 0,
+                };
+                sampler.left_guest(index, mmio);
+            }
             match exit {
                 VcpuExit::MmioRead { addr, len } => {
                     shared.stats.record_mmio(addr, false);

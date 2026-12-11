@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use peregrine_vmm::sampler::{self, Sample};
+use peregrine_vmm::sampler::{self, Sample, STUCK_IN_GUEST, STUCK_IN_VMM};
 
 use crate::ctl::Target;
 
@@ -104,7 +104,11 @@ impl Symbols {
 }
 
 fn label<'a>(sample: &Sample, symbols: &'a Symbols) -> &'a str {
-    if sample.pc == 0 {
+    if sample.el == STUCK_IN_GUEST {
+        "（没回应：在 hypervisor 里）"
+    } else if sample.el == STUCK_IN_VMM {
+        "（没回应：在 VMM 里处理陷出）"
+    } else if sample.pc == 0 {
         "（vCPU 还没启动）"
     } else if sample.el == 0 {
         "（用户态）"
@@ -145,20 +149,54 @@ fn report(samples: &[Sample], symbols: &Symbols, bounds: &[f64], top: usize) -> 
         }
         let user = counts.get("（用户态）").copied().unwrap_or(0) as f64;
         let idle = counts.iter().filter(|(l, _)| is_idle(l)).map(|(_, &c)| c).sum::<usize>() as f64;
-        let busy_kernel = n - user - idle;
+        let stuck = in_window.iter().filter(|s| s.el >= STUCK_IN_GUEST).count() as f64;
+        let busy_kernel = n - user - idle - stuck;
         let hi_text = if hi.is_finite() { format!("{hi:.2}") } else { format!("{end:.2}") };
         let _ = writeln!(
             out,
-            "\n== {lo:.2}–{hi_text} 秒：{} 个样本；用户态 {:.1}%，内核忙 {:.1}%，空闲 {:.1}%",
+            "\n== {lo:.2}–{hi_text} 秒：{} 个样本；用户态 {:.1}%，内核忙 {:.1}%，空闲 {:.1}%，没回应 {:.1}%",
             in_window.len(),
             user * 100.0 / n,
             busy_kernel * 100.0 / n,
-            idle * 100.0 / n
+            idle * 100.0 / n,
+            stuck * 100.0 / n
         );
         let mut rows: Vec<(&str, usize)> = counts.into_iter().collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         for (name, count) in rows.into_iter().take(top) {
             let _ = writeln!(out, "  {:5.1}%  {count:6}  {name}", count as f64 * 100.0 / n);
+        }
+    }
+
+    // 没回应采样的 vCPU：每个核没回应了多少拍、最长一次在 hypervisor 里待了多久、在 VMM 里卡在哪些地址。
+    let stuck: Vec<&Sample> = samples.iter().filter(|s| s.el >= STUCK_IN_GUEST).collect();
+    if !stuck.is_empty() {
+        let _ = writeln!(out, "\n== 没回应采样的 vCPU（共 {} 拍）", stuck.len());
+        for vcpu in 0..vcpus as u8 {
+            let mine: Vec<&&Sample> = stuck.iter().filter(|s| s.vcpu == vcpu).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let in_guest: Vec<&&&Sample> = mine.iter().filter(|s| s.el == STUCK_IN_GUEST).collect();
+            let longest = in_guest.iter().map(|s| s.pc).max().unwrap_or(0);
+            let (first, last) = (mine[0].t_us as f64 / 1e6, mine[mine.len() - 1].t_us as f64 / 1e6);
+            let _ = writeln!(
+                out,
+                "  vCPU{vcpu}：{} 拍（{first:.2}–{last:.2} 秒），在 hypervisor 里 {} 拍、最长一次 {:.1} 毫秒，在 VMM 里 {} 拍",
+                mine.len(),
+                in_guest.len(),
+                longest as f64 / 1e3,
+                mine.len() - in_guest.len()
+            );
+        }
+        let mut addrs: HashMap<u64, usize> = HashMap::new();
+        for s in stuck.iter().filter(|s| s.el == STUCK_IN_VMM) {
+            *addrs.entry(s.pc).or_default() += 1;
+        }
+        let mut rows: Vec<(u64, usize)> = addrs.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (addr, count) in rows.into_iter().take(10) {
+            let _ = writeln!(out, "  在 VMM 里卡住时处理的 MMIO 地址 {addr:#x}：{count} 拍");
         }
     }
 
