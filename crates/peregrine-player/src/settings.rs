@@ -99,6 +99,8 @@ pub struct Settings {
     pub data_gib: u64,
     /// 打开时不显示启动器页面，直接按这些设置启动（按住 Shift 打开时照样显示）。
     pub skip_launcher: bool,
+    /// 玩的时候在画面上标出按键（播放器侧边栏的「提示」）。
+    pub key_hints: bool,
 }
 
 impl Default for Settings {
@@ -113,6 +115,7 @@ impl Default for Settings {
             host_boost: "auto".into(),
             data_gib: peregrine_runtime::DEFAULT_DATA_GIB,
             skip_launcher: false,
+            key_hints: false,
         }
     }
 }

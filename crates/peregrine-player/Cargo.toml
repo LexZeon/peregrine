@@ -26,12 +26,20 @@ softbuffer = "0.4"
 png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
-# 启动器页面：egui 只负责布局和输入，画面由我们自己在 CPU 上画进 softbuffer（launcher/raster.rs），
+# 界面（启动器、侧边栏、键位编辑）：egui 只负责布局和输入，画面由我们自己在 CPU 上画进 softbuffer（ui/raster.rs），
 # 不需要 OpenGL / Metal / DirectX 后端，Mac、Windows x64 和 ARM64 上一样能用。
 egui = { version = "0.33", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.33", default-features = false }
-# egui 自己就用它读字体；这里只用来读中文字体的行距，把字放到行的正中（见 launcher::install_fonts）。
+# egui 自己就用它读字体；这里只用来读中文字体的行距，把字放到行的正中（见 ui::theme::install_fonts）。
 ab_glyph = "0.2.32"
+# 手柄（macOS 走 IOKit，Windows 走 Windows.Gaming.Input）。
+gilrs = "0.11.2"
+
+# macOS 的菜单栏（menu.rs）。和 winit 用同一版绑定，不多编译一份。
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+objc2 = "0.5.2"
+objc2-foundation = { version = "0.2.2", features = ["NSString", "NSThread"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSCell", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

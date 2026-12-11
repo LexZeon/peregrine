@@ -2,19 +2,16 @@
 //! `player.json` 再启动。
 //!
 //! 它和播放器窗口共用一个 winit 事件循环（winit 一个进程只允许建一次事件循环）：先在上面跑启动器，
-//! 选好之后关掉这个窗口、启动虚拟机，再在同一个事件循环上开播放器窗口。界面用 egui 排版，
-//! 画面由 [`raster`] 在 CPU 上画进 softbuffer，不需要任何显卡接口。
+//! 选好之后关掉这个窗口、启动虚拟机，再在同一个事件循环上开播放器窗口。界面和播放器的侧边栏、键位编辑
+//! 共用 [`crate::ui`] 的样式和画法。
 
-mod raster;
-
-use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, TextStyle, ViewportId};
+use egui::RichText;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -22,17 +19,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::{Window, WindowId};
 
+use crate::menu::Command;
 use crate::screen::{self, ScreenInfo};
 use crate::settings::{Clarity, Settings};
+use crate::ui::theme::{self, BG, MUTED, SURFACE, TEXT, WARNING};
+use crate::ui::Canvas;
 use crate::window::UserEvent;
-use raster::Raster;
 
 /// 窗口大小，逻辑点。
 const SIZE: (f64, f64) = (540.0, 760.0);
-const BACKGROUND: Color32 = Color32::from_rgb(0x14, 0x17, 0x1d);
-const ACCENT: Color32 = Color32::from_rgb(0x14, 0xa8, 0x9c);
-const MUTED: Color32 = Color32::from_rgb(0x8f, 0x98, 0xa6);
-const WARNING: Color32 = Color32::from_rgb(0xf0, 0xb4, 0x4c);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -58,38 +53,18 @@ pub fn run(event_loop: &mut EventLoop<UserEvent>, instance: &Path, image: &Path)
 
 /// 不开窗口，把启动器页面直接画成 PNG（测试、文档用）。
 pub fn render_png(instance: &Path, image: &Path, out: &Path, pixels_per_point: f32) -> Result<()> {
-    let ctx = egui::Context::default();
-    setup_style(&ctx);
+    let mut canvas = Canvas::new();
     let mut page = Page::new(instance, image);
     let size = egui::vec2(SIZE.0 as f32, SIZE.1 as f32);
-    let mut raster = Raster::default();
     let (width, height) = ((size.x * pixels_per_point) as usize, (size.y * pixels_per_point) as usize);
     let mut frame = vec![0u32; width * height];
     // 第一帧加载字体、量尺寸，后面几帧才排好版。
     for _ in 0..3 {
-        let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-            ..Default::default()
-        };
-        input.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(pixels_per_point);
-        let output = ctx.run(input, |ctx| page.ui(ctx));
-        raster.update(&output.textures_delta);
-        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
-        frame.fill(pack(BACKGROUND));
-        raster.paint(&mut frame, width, height, output.pixels_per_point, &primitives);
-        raster.free(&output.textures_delta);
+        canvas.run_headless(size, pixels_per_point, |ctx| page.ui(ctx));
+        frame.fill(theme::pack(BG));
+        canvas.paint(&mut frame, width, height);
     }
-    let file = std::fs::File::create(out).with_context(|| format!("创建 {}", out.display()))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
-    encoder.set_color(png::ColorType::Rgb);
-    let mut writer = encoder.write_header()?;
-    let rgb: Vec<u8> = frame.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
-    writer.write_image_data(&rgb)?;
-    Ok(())
-}
-
-fn pack(c: Color32) -> u32 {
-    ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32
+    crate::ui::save_png(&frame, width, height, out)
 }
 
 /// 页面的状态：正在编辑的设置，和画页面要用的这台电脑的信息。
@@ -206,80 +181,99 @@ impl Page {
     }
 
     fn ui(&mut self, ctx: &egui::Context) {
+        let side = 28;
         // 底下一栏固定（勾选框和按钮），设置多了只有中间滚动。
         let bottom =
-            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin { left: 28, right: 28, top: 10, bottom: 20 });
-        egui::TopBottomPanel::bottom("actions").frame(bottom).show_separator_line(true).show(ctx, |ui| {
-            ui.checkbox(&mut self.settings.skip_launcher, "下次直接快速启动（想回到这一页：按住 Shift 打开）");
-            ui.add_space(10.0);
+            egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: side, right: side, top: 12, bottom: 20 });
+        egui::TopBottomPanel::bottom("actions").frame(bottom).show_separator_line(false).show(ctx, |ui| {
+            ui.checkbox(
+                &mut self.settings.skip_launcher,
+                RichText::new("下次直接快速启动（想回到这一页：按住 Shift 打开）").color(MUTED),
+            );
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let start = egui::Button::new(RichText::new("保存并启动").strong().color(Color32::WHITE))
-                    .fill(ACCENT)
-                    .corner_radius(8.0);
+                let enabled = self.missing_image.is_none();
                 if ui
-                    .add_enabled_ui(self.missing_image.is_none(), |ui| ui.add_sized([132.0, 36.0], start))
+                    .add_enabled_ui(enabled, |ui| ui.add_sized([128.0, 36.0], theme::primary("保存并启动", 14.0)))
                     .inner
                     .clicked()
                 {
                     self.choice = Some(Choice::Start);
                 }
-                if ui.add_sized([88.0, 36.0], egui::Button::new("取消").corner_radius(8.0)).clicked() {
-                    self.choice = Some(Choice::Cancel);
-                }
-                if ui.add_sized([88.0, 36.0], egui::Button::new("恢复默认").corner_radius(8.0)).clicked() {
-                    self.settings = Settings::default();
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_sized([64.0, 36.0], theme::quiet("退出")).clicked() {
+                        self.choice = Some(Choice::Cancel);
+                    }
+                    if ui.add_sized([88.0, 36.0], theme::quiet("恢复默认")).clicked() {
+                        self.settings = Settings::default();
+                    }
+                });
             });
         });
 
         let frame =
-            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 0 });
+            egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: side, right: side, top: 26, bottom: 0 });
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Peregrine").size(28.0).strong().color(Color32::WHITE));
-                ui.add_space(6.0);
-                ui.label(RichText::new("安卓模拟器").size(15.0).color(MUTED));
+                ui.label(RichText::new("Peregrine").size(26.0).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .corner_radius(theme::RADIUS)
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| ui.label(RichText::new(&self.instance_name).size(12.0).color(MUTED)));
+                });
             });
-            ui.label(RichText::new(format!("实例：{}", self.instance_name)).color(MUTED));
-            ui.add_space(16.0);
+            ui.label(RichText::new("安卓模拟器").size(13.0).color(MUTED));
+            ui.add_space(20.0);
 
-            let quick = egui::Button::new(RichText::new("快速启动").size(21.0).strong().color(Color32::WHITE))
-                .fill(ACCENT)
-                .corner_radius(10.0);
             let width = ui.available_width();
-            if ui.add_enabled_ui(self.missing_image.is_none(), |ui| ui.add_sized([width, 54.0], quick)).inner.clicked()
+            let quick = theme::primary("快速启动", 19.0).corner_radius(theme::RADIUS_LARGE);
+            if ui.add_enabled_ui(self.missing_image.is_none(), |ui| ui.add_sized([width, 52.0], quick)).inner.clicked()
             {
                 self.choice = Some(Choice::Start);
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             if let Some(image) = &self.missing_image {
                 let text = format!(
                     "{} 里还没有安卓系统镜像，先在终端运行 peregrine image fetch 下载（约 1.3 GB），再打开这里",
                     image.display()
                 );
-                ui.label(RichText::new(text).size(13.0).color(WARNING));
+                ui.label(RichText::new(text).size(12.0).color(WARNING));
             }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (i, part) in self.summary().into_iter().enumerate() {
                     if i > 0 {
-                        ui.label(RichText::new("·").size(13.0).color(MUTED));
+                        ui.label(RichText::new("·").size(12.0).color(MUTED));
                     }
-                    ui.label(RichText::new(part).size(13.0).color(MUTED));
+                    ui.label(RichText::new(part).size(12.0).color(MUTED));
                 }
             });
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(RichText::new("设置").size(18.0).strong().color(Color32::WHITE));
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.settings_grid(ui));
+            ui.add_space(22.0);
+            ui.label(RichText::new("设置").size(12.0).color(MUTED));
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(theme::RADIUS_LARGE)
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.settings_grid(ui);
+                    });
+                ui.add_space(8.0);
+                let path = self.instance.join(crate::settings::FILE);
+                ui.label(
+                    RichText::new(format!("设置保存在 {}，命令行参数优先", path.display())).size(11.0).color(MUTED),
+                );
+            });
         });
     }
 
     fn settings_grid(&mut self, ui: &mut egui::Ui) {
-        let combo_width = 300.0;
-        egui::Grid::new("settings").num_columns(2).spacing([18.0, 12.0]).show(ui, |ui| {
+        let combo_width = (ui.available_width() - 90.0).clamp(220.0, 320.0);
+        egui::Grid::new("settings").num_columns(2).spacing([20.0, 14.0]).show(ui, |ui| {
             ui.label("清晰度");
             ui.vertical(|ui| {
                 let current = self.clarity_text(self.settings.clarity);
@@ -393,90 +387,16 @@ impl Page {
             }
             ui.end_row();
         });
-        ui.add_space(10.0);
-        let path = self.instance.join(crate::settings::FILE);
-        ui.label(RichText::new(format!("设置保存在 {}，命令行参数优先", path.display())).size(11.0).color(MUTED));
     }
-}
-
-fn setup_style(ctx: &egui::Context) {
-    install_fonts(ctx);
-    ctx.set_theme(egui::ThemePreference::Dark);
-    ctx.all_styles_mut(|style| {
-        style.text_styles = [
-            (TextStyle::Heading, FontId::proportional(22.0)),
-            (TextStyle::Body, FontId::proportional(15.0)),
-            (TextStyle::Button, FontId::proportional(15.0)),
-            (TextStyle::Monospace, FontId::monospace(14.0)),
-            (TextStyle::Small, FontId::proportional(12.0)),
-        ]
-        .into();
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.interact_size.y = 30.0;
-        style.visuals.selection.bg_fill = ACCENT;
-        style.visuals.panel_fill = BACKGROUND;
-        style.visuals.window_fill = Color32::from_rgb(0x1e, 0x22, 0x2a);
-    });
-}
-
-/// egui 自带的字体没有中文：用系统里的中文字体，排在最前面。
-fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    match chinese_font() {
-        Some((path, bytes)) => {
-            log::debug!("启动器字体：{}", path.display());
-            let tweak = egui::FontTweak { y_offset_factor: centering_offset(&bytes), ..Default::default() };
-            let data = FontData { font: Cow::Owned(bytes), index: 0, tweak };
-            fonts.font_data.insert("chinese".into(), Arc::new(data));
-            for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().insert(0, "chinese".into());
-            }
-        }
-        None => log::warn!("没找到中文字体，启动器里的中文会显示成方框"),
-    }
-    ctx.set_fonts(fonts);
-}
-
-/// egui 的行高 = 字高 + 行距，字画在行的最上面：行距大的字体（冬青黑体、微软雅黑都是）字会偏上半个行距。
-/// 往下挪这么多（以字号为单位），字就在行的正中。
-fn centering_offset(bytes: &[u8]) -> f32 {
-    use ab_glyph::Font;
-    let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(bytes, 0) else { return 0.0 };
-    let height = font.ascent_unscaled() - font.descent_unscaled();
-    if height <= 0.0 {
-        return 0.0;
-    }
-    (font.line_gap_unscaled() / height / 2.0).clamp(0.0, 0.4)
-}
-
-fn chinese_font() -> Option<(PathBuf, Vec<u8>)> {
-    let candidates: Vec<PathBuf> = if cfg!(target_os = "macos") {
-        ["Hiragino Sans GB.ttc", "STHeiti Medium.ttc", "STHeiti Light.ttc"]
-            .iter()
-            .map(|name| Path::new("/System/Library/Fonts").join(name))
-            .collect()
-    } else if cfg!(windows) {
-        let windows = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        ["msyh.ttc", "msyhl.ttc", "Deng.ttf", "simhei.ttf", "simsun.ttc"]
-            .iter()
-            .map(|name| windows.join("Fonts").join(name))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    candidates.into_iter().find_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
 }
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
 
 struct LauncherApp {
     page: Page,
-    ctx: egui::Context,
-    state: Option<egui_winit::State>,
+    canvas: Canvas,
     window: Option<Arc<Window>>,
     surface: Option<Surface>,
-    raster: Raster,
-    next_repaint: Option<Instant>,
     error: Option<String>,
     frames: u32,
     /// 测试用（环境变量 `PEREGRINE_LAUNCHER_AUTOSTART=1`）：画完两帧自己点「快速启动」，
@@ -486,16 +406,11 @@ struct LauncherApp {
 
 impl LauncherApp {
     fn new(page: Page) -> LauncherApp {
-        let ctx = egui::Context::default();
-        setup_style(&ctx);
         LauncherApp {
             page,
-            ctx,
-            state: None,
+            canvas: Canvas::new(),
             window: None,
             surface: None,
-            raster: Raster::default(),
-            next_repaint: None,
             error: None,
             frames: 0,
             autostart: std::env::var_os("PEREGRINE_LAUNCHER_AUTOSTART").is_some_and(|v| v == "1"),
@@ -519,48 +434,28 @@ impl LauncherApp {
         let window = Arc::new(event_loop.create_window(attributes)?);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow!("创建绘图上下文失败: {e}"))?;
         let surface = Surface::new(&context, window.clone()).map_err(|e| anyhow!("创建绘图表面失败: {e}"))?;
-        let state = egui_winit::State::new(
-            self.ctx.clone(),
-            ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            None,
-            Some(8192),
-        );
+        self.canvas.attach(&window);
         window.request_redraw();
-        self.state = Some(state);
         self.surface = Some(surface);
         self.window = Some(window);
         Ok(())
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        let (Some(window), Some(state), Some(surface)) = (&self.window, &mut self.state, &mut self.surface) else {
-            return Ok(());
-        };
-        let input = state.take_egui_input(window);
+        let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return Ok(()) };
         let page = &mut self.page;
-        let output = self.ctx.run(input, |ctx| page.ui(ctx));
-        state.handle_platform_output(window, output.platform_output);
+        self.canvas.run(window, |ctx| page.ui(ctx));
         if self.page.choice.is_some() {
             self.close(event_loop);
             return Ok(());
         }
-        self.raster.update(&output.textures_delta);
-        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let size = window.inner_size();
         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             let started = Instant::now();
             surface.resize(w, h).map_err(|e| anyhow!("调整绘图表面大小失败: {e}"))?;
             let mut buffer = surface.buffer_mut().map_err(|e| anyhow!("取绘图缓冲区失败: {e}"))?;
-            buffer.fill(pack(BACKGROUND));
-            self.raster.paint(
-                &mut buffer,
-                size.width as usize,
-                size.height as usize,
-                output.pixels_per_point,
-                &primitives,
-            );
+            buffer.fill(theme::pack(BG));
+            self.canvas.paint(&mut buffer, size.width as usize, size.height as usize);
             buffer.present().map_err(|e| anyhow!("显示失败: {e}"))?;
             self.frames += 1;
             let level = if self.frames == 1 { log::Level::Info } else { log::Level::Debug };
@@ -571,15 +466,12 @@ impl LauncherApp {
                 window.request_redraw();
             }
         }
-        self.raster.free(&output.textures_delta);
-        let delay = output.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
-        self.next_repaint = (delay < Duration::from_secs(10)).then(|| Instant::now() + delay);
         Ok(())
     }
 
     fn close(&mut self, event_loop: &ActiveEventLoop) {
         // 先把窗口放掉：事件循环一停，窗口要马上消失，不能等播放器窗口出来。
-        self.state = None;
+        self.canvas.detach();
         self.surface = None;
         self.window = None;
         event_loop.exit();
@@ -596,33 +488,37 @@ impl ApplicationHandler<UserEvent> for LauncherApp {
         }
     }
 
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        // 启动器这一页只认「退出」（菜单栏、Dock）；别的命令要等安卓开起来。
+        if let UserEvent::Command(Command::Quit) = event {
+            self.page.choice = Some(Choice::Cancel);
+            self.close(event_loop);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let (Some(window), Some(state)) = (&self.window, &mut self.state) else { return };
-        let response = state.on_window_event(window, &event);
+        let Some(window) = self.window.clone() else { return };
+        let repaint = self.canvas.on_event(&window, &event);
         match event {
             WindowEvent::CloseRequested => {
                 self.page.choice = Some(Choice::Cancel);
                 self.close(event_loop);
-                return;
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw(event_loop) {
                     self.error = Some(format!("{e:#}"));
                     self.close(event_loop);
                 }
-                return;
             }
+            _ if repaint => window.request_redraw(),
             _ => {}
-        }
-        if response.repaint {
-            window.request_redraw();
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match self.next_repaint {
+        match self.canvas.next_repaint {
             Some(at) if at <= Instant::now() => {
-                self.next_repaint = None;
+                self.canvas.next_repaint = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

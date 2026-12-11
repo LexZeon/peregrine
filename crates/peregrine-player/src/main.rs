@@ -7,20 +7,34 @@ mod app;
 #[cfg(target_arch = "aarch64")]
 mod file_drop;
 #[cfg(target_arch = "aarch64")]
+mod foreground;
+#[cfg(target_arch = "aarch64")]
+mod gamepad;
+#[cfg(target_arch = "aarch64")]
 mod icon;
+#[cfg(target_arch = "aarch64")]
+mod keymap_ui;
 #[cfg(target_arch = "aarch64")]
 mod keys;
 #[cfg(target_arch = "aarch64")]
 mod launcher;
 #[cfg(target_arch = "aarch64")]
 mod logging;
+#[cfg(target_arch = "aarch64")]
+mod menu;
 mod notice;
+#[cfg(target_arch = "aarch64")]
+mod profiles;
 #[cfg(target_arch = "aarch64")]
 mod scale;
 #[cfg(target_arch = "aarch64")]
 mod screen;
 #[cfg(target_arch = "aarch64")]
 mod settings;
+#[cfg(target_arch = "aarch64")]
+mod sidebar;
+#[cfg(target_arch = "aarch64")]
+mod ui;
 #[cfg(target_arch = "aarch64")]
 mod window;
 

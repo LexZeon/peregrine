@@ -1,0 +1,24 @@
+{
+  "name": "动作游戏模板",
+  "description": "WASD 或手柄左摇杆走位；按 Alt 进入鼠标视角（鼠标转镜头、左键攻击、右键闪避），手柄右摇杆随时能转镜头。按钮位置是横屏动作手游（绝区零、原神一类）的常见布局，请在键位编辑里拖到游戏里对应的按钮上。",
+  "aspect": 1.7778,
+  "mappings": [
+    { "type": "joystick", "up": "W", "down": "S", "left": "A", "right": "D", "center": { "x": 0.16, "y": 0.72 }, "radius": 0.13, "walk_key": "Ctrl", "stick": "left" },
+    { "type": "look", "toggle": "Alt", "origin": { "x": 0.6, "y": 0.42 }, "sensitivity": 1.0, "stick": "right" },
+    { "type": "tap", "key": "MouseLeft", "pos": { "x": 0.875, "y": 0.79 } },
+    { "type": "tap", "key": "J", "pos": { "x": 0.875, "y": 0.79 } },
+    { "type": "tap", "key": "PadX", "pos": { "x": 0.875, "y": 0.79 } },
+    { "type": "tap", "key": "MouseRight", "pos": { "x": 0.78, "y": 0.86 } },
+    { "type": "tap", "key": "Shift", "pos": { "x": 0.78, "y": 0.86 } },
+    { "type": "tap", "key": "PadA", "pos": { "x": 0.78, "y": 0.86 } },
+    { "type": "tap", "key": "E", "pos": { "x": 0.79, "y": 0.66 } },
+    { "type": "tap", "key": "PadY", "pos": { "x": 0.79, "y": 0.66 } },
+    { "type": "tap", "key": "Q", "pos": { "x": 0.905, "y": 0.6 } },
+    { "type": "tap", "key": "PadRB", "pos": { "x": 0.905, "y": 0.6 } },
+    { "type": "tap", "key": "Space", "pos": { "x": 0.95, "y": 0.43 } },
+    { "type": "tap", "key": "PadB", "pos": { "x": 0.95, "y": 0.43 } },
+    { "type": "tap", "key": "F", "pos": { "x": 0.68, "y": 0.55 } },
+    { "type": "tap", "key": "M", "pos": { "x": 0.09, "y": 0.12 } },
+    { "type": "tap", "key": "PadStart", "pos": { "x": 0.95, "y": 0.06 } }
+  ]
+}

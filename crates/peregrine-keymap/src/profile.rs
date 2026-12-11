@@ -21,6 +21,20 @@ impl Pos {
     pub const CENTER: Pos = Pos { x: 0.5, y: 0.5 };
 }
 
+/// 手柄上的哪根摇杆。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stick {
+    Left,
+    Right,
+}
+
+impl Stick {
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// 一份键位方案，通常对应一个游戏。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
@@ -69,6 +83,9 @@ pub enum Mapping {
         walk_key: Option<Key>,
         #[serde(default = "default_walk_ratio")]
         walk_ratio: f32,
+        /// 也可以用手柄的这根摇杆推（推多少就是多少，不止八个方向）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stick: Option<Stick>,
     },
 
     /// 鼠标视角（射击游戏）。按 `toggle` 进入/退出：进入后鼠标被捕获，
@@ -85,6 +102,9 @@ pub enum Mapping {
         /// 进入方案时是否默认开启视角模式。
         #[serde(default)]
         default_on: bool,
+        /// 也可以用手柄的这根摇杆转视角（推着不动就一直转，推得越多转得越快）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stick: Option<Stick>,
     },
 
     /// 方向性技能（MOBA）。按住时在技能键上按下手指，
@@ -156,6 +176,91 @@ fn default_tap_hold() -> u32 {
     40
 }
 
+impl Stick {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stick::Left => "左",
+            Stick::Right => "右",
+        }
+    }
+}
+
+impl Mapping {
+    /// 用到的手柄摇杆。
+    pub fn stick(&self) -> Option<Stick> {
+        match self {
+            Mapping::Joystick { stick, .. } | Mapping::Look { stick, .. } => *stick,
+            _ => None,
+        }
+    }
+
+    /// 这条映射在画面上的位置（编辑、提示时画在这里）。
+    pub fn anchor(&self) -> Pos {
+        match self {
+            Mapping::Tap { pos, .. } | Mapping::RepeatTap { pos, .. } | Mapping::Skill { pos, .. } => *pos,
+            Mapping::Joystick { center, .. } => *center,
+            Mapping::Look { origin, .. } => *origin,
+            Mapping::Swipe { from, .. } => *from,
+            Mapping::Macro { steps, .. } => steps
+                .iter()
+                .find_map(|s| match s {
+                    MacroStep::Tap { pos, .. } => Some(*pos),
+                    MacroStep::Swipe { from, .. } => Some(*from),
+                    MacroStep::Wait { .. } => None,
+                })
+                .unwrap_or(Pos::CENTER),
+        }
+    }
+
+    /// 把这条映射整体挪到 `to`（滑动、宏里的各点跟着平移）。
+    pub fn move_to(&mut self, to: Pos) {
+        let from = self.anchor();
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        let shift = |p: &mut Pos| {
+            p.x = (p.x + dx).clamp(0.0, 1.0);
+            p.y = (p.y + dy).clamp(0.0, 1.0);
+        };
+        match self {
+            Mapping::Tap { pos, .. } | Mapping::RepeatTap { pos, .. } | Mapping::Skill { pos, .. } => shift(pos),
+            Mapping::Joystick { center, .. } => shift(center),
+            Mapping::Look { origin, .. } => shift(origin),
+            Mapping::Swipe { from, to, .. } => {
+                shift(from);
+                shift(to);
+            }
+            Mapping::Macro { steps, .. } => {
+                for step in steps {
+                    match step {
+                        MacroStep::Tap { pos, .. } => shift(pos),
+                        MacroStep::Swipe { from, to, .. } => {
+                            shift(from);
+                            shift(to);
+                        }
+                        MacroStep::Wait { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// 绑定的按键（摇杆是上、下、左、右，再加慢走键）。
+    pub fn keys(&self) -> Vec<Key> {
+        match self {
+            Mapping::Tap { key, .. }
+            | Mapping::RepeatTap { key, .. }
+            | Mapping::Skill { key, .. }
+            | Mapping::Swipe { key, .. }
+            | Mapping::Macro { key, .. } => vec![*key],
+            Mapping::Joystick { up, down, left, right, walk_key, .. } => {
+                let mut keys = vec![*up, *down, *left, *right];
+                keys.extend(walk_key.iter().copied());
+                keys
+            }
+            Mapping::Look { toggle, .. } => vec![*toggle],
+        }
+    }
+}
+
 impl Profile {
     pub fn from_json(text: &str) -> Result<Profile, serde_json::Error> {
         serde_json::from_str(text)
@@ -224,6 +329,11 @@ impl Profile {
         }
         if self.mappings.iter().filter(|m| matches!(m, Mapping::Look { .. })).count() > 1 {
             problems.push("一份方案里只能有一个视角（look）映射".into());
+        }
+        for stick in [Stick::Left, Stick::Right] {
+            if self.mappings.iter().filter(|m| m.stick() == Some(stick)).count() > 1 {
+                problems.push(format!("手柄的{}摇杆同时用在了几条映射上", stick.name()));
+            }
         }
         problems
     }

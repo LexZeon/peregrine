@@ -1,6 +1,6 @@
 //! 把 egui 的三角形网格画进一块 0RGB 像素缓冲区（softbuffer 的格式）。
 //!
-//! 启动器只有一页表单，有输入才重画，在 CPU 上画就够快，换来不依赖任何显卡接口：Mac、Windows x64 和
+//! 界面（启动器、侧边栏、键位编辑）都很简单，在 CPU 上画就够快，换来不依赖任何显卡接口：Mac、Windows x64 和
 //! ARM64 上画出来一模一样，也能不开窗口直接画成 PNG（测试和文档用）。
 //! 颜色按 egui 的约定：顶点色和纹理都是预乘 alpha 的 sRGB，直接在 gamma 空间里混合。
 
@@ -68,10 +68,8 @@ impl Raster {
     }
 
     /// 画完之后：释放 egui 不再用的纹理。
-    pub fn free(&mut self, delta: &TexturesDelta) {
-        for id in &delta.free {
-            self.textures.remove(id);
-        }
+    pub fn free(&mut self, id: TextureId) {
+        self.textures.remove(&id);
     }
 
     /// 按顺序画所有网格（后画的盖在上面）。`frame` 是 `width × height` 的 0RGB 像素，已经铺好底色。

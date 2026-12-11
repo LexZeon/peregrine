@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use crate::{Key, MacroStep, Mapping, Pos, Profile};
+use crate::{Key, MacroStep, Mapping, Pos, Profile, Stick};
 
 /// 同时存在的触点上限（安卓多点触控协议 B 的 slot 数）。
 pub const MAX_SLOTS: usize = 10;
@@ -20,6 +20,10 @@ const JOYSTICK_TRAVEL_MS: f32 = 28.0;
 const LOOK_IDLE_MS: f32 = 120.0;
 /// 连点时手指按住的最长时间。
 const REPEAT_HOLD_MS: f32 = 30.0;
+/// 手柄摇杆的死区：推不到这么多算没推（摇杆回中时总有一点漂移）。
+const STICK_DEADZONE: f32 = 0.15;
+/// 手柄摇杆推满时转视角的速度，单位和鼠标一样（每秒多少个鼠标计数）。
+const STICK_LOOK_SPEED: f32 = 1400.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
@@ -27,6 +31,8 @@ pub enum InputEvent {
     Key { key: Key, down: bool },
     /// 光标在客户机画面里的归一化位置（光标未被捕获时）。
     PointerMove { x: f32, y: f32 },
+    /// 手柄摇杆的位置，x 向右、y 向下，各在 [-1, 1]。
+    Stick { stick: Stick, x: f32, y: f32 },
     /// 鼠标相对位移（光标被捕获时），单位是主机鼠标计数。
     PointerDelta { dx: f32, dy: f32 },
 }
@@ -89,6 +95,8 @@ pub struct Engine {
     direct_down: bool,
     look_on: bool,
     look_index: Option<usize>,
+    /// 两根手柄摇杆现在的位置（已经去掉死区、按推的程度归一化）。
+    sticks: [(f32, f32); 2],
 }
 
 impl Engine {
@@ -146,6 +154,7 @@ impl Engine {
             direct_down: false,
             look_on,
             look_index,
+            sticks: [(0.0, 0.0); 2],
         }
     }
 
@@ -156,6 +165,11 @@ impl Engine {
     /// 当前是否处于鼠标视角模式（光标应当被捕获）。
     pub fn cursor_captured(&self) -> bool {
         self.look_on
+    }
+
+    /// 退出鼠标视角模式、放开光标（不影响别的按键）。播放器里按 Esc 时这样做，像电脑游戏那样先把光标还给用户。
+    pub fn leave_look(&mut self, out: &mut Vec<Output>) {
+        self.set_look(false, out);
     }
 
     /// 抬起所有手指、退出视角模式。切换方案、窗口失焦时调用。
@@ -184,6 +198,7 @@ impl Engine {
             out.push(Output::PassKey { key, down: false });
         }
         self.pressed.clear();
+        self.sticks = [(0.0, 0.0); 2];
         if self.look_on {
             self.look_on = false;
             out.push(Output::CaptureCursor(false));
@@ -202,6 +217,17 @@ impl Engine {
                 self.steer_skills(out);
             }
             InputEvent::PointerDelta { dx, dy } => self.look_move(dx, dy, out),
+            InputEvent::Stick { stick, x, y } => {
+                self.sticks[stick.index()] = deadzone(x, y);
+                // 推摇杆的那一刻就动，不等下一次 tick。
+                for i in 0..self.profile.mappings.len() {
+                    if let Mapping::Joystick { stick: Some(s), .. } = self.profile.mappings[i] {
+                        if s == stick {
+                            self.joystick_advance(i, 8.0, out);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -311,6 +337,14 @@ impl Engine {
     pub fn tick(&mut self, dt: Duration, out: &mut Vec<Output>) {
         let dt_ms = dt.as_secs_f32() * 1000.0;
         for i in 0..self.states.len() {
+            if let Mapping::Look { stick: Some(stick), .. } = self.profile.mappings[i] {
+                let (x, y) = self.sticks[stick.index()];
+                if (x, y) != (0.0, 0.0) {
+                    let counts = STICK_LOOK_SPEED * dt.as_secs_f32();
+                    self.look_step(i, x * counts, y * counts, out);
+                    continue;
+                }
+            }
             match &self.states[i] {
                 State::Joystick { .. } => self.joystick_advance(i, dt_ms, out),
                 State::RepeatTap { held: true, .. } => self.repeat_advance(i, dt_ms, out),
@@ -324,7 +358,7 @@ impl Engine {
     // ---- 摇杆 ----
 
     fn joystick_advance(&mut self, i: usize, dt_ms: f32, out: &mut Vec<Output>) {
-        let Mapping::Joystick { up, down, left, right, center, radius, walk_key, walk_ratio } =
+        let Mapping::Joystick { up, down, left, right, center, radius, walk_key, walk_ratio, stick } =
             self.profile.mappings[i].clone()
         else {
             return;
@@ -333,11 +367,19 @@ impl Engine {
         let mut dx = held(right) - held(left);
         let mut dy = held(down) - held(up);
         let len = (dx * dx + dy * dy).sqrt();
-        let active = len > 0.0;
+        let mut active = len > 0.0;
         if active {
             let scale = if walk_key.is_some_and(|k| self.pressed.contains(&k)) { walk_ratio } else { 1.0 };
             dx = dx / len * radius * scale;
             dy = dy / len * radius * scale;
+        } else if let Some(stick) = stick {
+            // 键盘没按时听手柄的：推多少就是多少。
+            let (x, y) = self.sticks[stick.index()];
+            if (x, y) != (0.0, 0.0) {
+                active = true;
+                dx = x * radius;
+                dy = y * radius;
+            }
         }
         let aspect = self.profile.aspect;
         let State::Joystick { slot, cur } = &mut self.states[i] else { return };
@@ -427,6 +469,11 @@ impl Engine {
             return;
         }
         let Some(i) = self.look_index else { return };
+        self.look_step(i, dx, dy, out);
+    }
+
+    /// 视角拖动一步。手柄摇杆转视角时不用先进入鼠标视角模式，直接走这里。
+    fn look_step(&mut self, i: usize, dx: f32, dy: f32, out: &mut Vec<Output>) {
         let Mapping::Look { origin, sensitivity, range, .. } = self.profile.mappings[i] else { return };
         let aspect = self.profile.aspect;
         let step = (dx * sensitivity * 0.001, dy * sensitivity * 0.001);
@@ -583,6 +630,16 @@ fn alloc_slot(slots: &mut [bool; MAX_SLOTS]) -> Option<u8> {
     Some(i as u8)
 }
 
+/// 去掉死区，再把剩下的行程拉回 0..1：刚过死区时是 0，推满是 1，方向不变。
+fn deadzone(x: f32, y: f32) -> (f32, f32) {
+    let len = (x * x + y * y).sqrt();
+    if len <= STICK_DEADZONE {
+        return (0.0, 0.0);
+    }
+    let scaled = ((len - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0);
+    (x / len * scaled, y / len * scaled)
+}
+
 fn touch(slot: u8, phase: TouchPhase, at: Pos) -> Output {
     Output::Touch(Touch { slot, phase, x: at.x.clamp(0.0, 1.0), y: at.y.clamp(0.0, 1.0) })
 }
@@ -666,6 +723,7 @@ mod tests {
             radius: 0.1,
             walk_key: Some(Key::Shift),
             walk_ratio: 0.5,
+            stick: Some(Stick::Left),
         }
     }
 
@@ -732,7 +790,52 @@ mod tests {
     }
 
     fn look() -> Mapping {
-        Mapping::Look { toggle: Key::Backquote, origin: Pos::new(0.7, 0.5), sensitivity: 1.0, range: 0.2, default_on: false }
+        Mapping::Look {
+            toggle: Key::Backquote,
+            origin: Pos::new(0.7, 0.5),
+            sensitivity: 1.0,
+            range: 0.2,
+            default_on: false,
+            stick: Some(Stick::Right),
+        }
+    }
+
+    fn stick(e: &mut Engine, stick: Stick, x: f32, y: f32) -> Vec<Output> {
+        let mut out = Vec::new();
+        e.handle(InputEvent::Stick { stick, x, y }, &mut out);
+        out
+    }
+
+    #[test]
+    fn gamepad_stick_pushes_joystick_proportionally() {
+        let mut e = Engine::new(profile(vec![wasd()]));
+        // 死区里的漂移不算推。
+        assert!(stick(&mut e, Stick::Left, 0.1, 0.05).is_empty());
+        let out = touches(&stick(&mut e, Stick::Left, 0.575, 0.0));
+        assert_eq!(out[0].phase, TouchPhase::Down);
+        let last = *touches(&tick(&mut e, 200)).last().unwrap();
+        // 0.575 去掉 0.15 的死区后是一半行程：半径 0.1 的一半，宽高比 2 → x 方向 0.025。
+        assert!(close(last.x, 0.225) && close(last.y, 0.7), "{last:?}");
+        // 右摇杆不推左边的虚拟摇杆。
+        assert!(stick(&mut e, Stick::Right, 1.0, 0.0).iter().all(|o| !matches!(o, Output::Touch(_))));
+        let out = touches(&stick(&mut e, Stick::Left, 0.0, 0.0));
+        assert_eq!(out.last().unwrap().phase, TouchPhase::Up);
+    }
+
+    #[test]
+    fn gamepad_stick_turns_view_without_look_mode() {
+        let mut e = Engine::new(profile(vec![look()]));
+        assert!(!e.cursor_captured());
+        stick(&mut e, Stick::Right, 1.0, 0.0);
+        let out = touches(&tick(&mut e, 10));
+        assert_eq!(out[0].phase, TouchPhase::Down);
+        assert!(close(out[0].x, 0.7));
+        let x1 = out.last().unwrap().x;
+        let x2 = touches(&tick(&mut e, 10)).last().unwrap().x;
+        assert!(x2 > x1 && x1 > 0.7, "推着不动就一直往右转");
+        stick(&mut e, Stick::Right, 0.0, 0.0);
+        let out = touches(&tick(&mut e, 200));
+        assert_eq!(out.last().unwrap().phase, TouchPhase::Up, "松开摇杆一会儿后抬起手指");
     }
 
     #[test]

@@ -97,7 +97,7 @@ fn open(path: &Path) -> Option<File> {
 }
 
 /// 现在的 UTC 时间，形如 2026-12-11 09:55:59（不为这一行引入日期库）。
-fn utc_now() -> String {
+pub fn utc_now() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (days, rest) = (secs / 86_400, secs % 86_400);
     let (y, m, d) = civil_from_days(days as i64);

@@ -1,4 +1,4 @@
-//! 与平台无关的按键标识。配置文件里用名字（"W"、"Space"、"MouseLeft"）。
+//! 与平台无关的按键标识。配置文件里用名字（"W"、"Space"、"MouseLeft"、"PadA"）。
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -43,6 +43,11 @@ keys! {
     MouseLeft => "MouseLeft", MouseRight => "MouseRight", MouseMiddle => "MouseMiddle",
     MouseBack => "MouseBack", MouseForward => "MouseForward",
     WheelUp => "WheelUp", WheelDown => "WheelDown",
+    // 手柄按钮按 Xbox 的布局起名（PlayStation 手柄的 ✕ ○ □ △ 分别对应 A B X Y）。
+    PadA => "PadA", PadB => "PadB", PadX => "PadX", PadY => "PadY",
+    PadLB => "PadLB", PadRB => "PadRB", PadLT => "PadLT", PadRT => "PadRT",
+    PadSelect => "PadSelect", PadStart => "PadStart", PadL3 => "PadL3", PadR3 => "PadR3",
+    PadUp => "PadUp", PadDown => "PadDown", PadLeft => "PadLeft", PadRight => "PadRight",
 }
 
 impl Key {
@@ -66,7 +71,15 @@ impl Key {
             Backquote => 41, Minus => 12, Equal => 13, BracketLeft => 26, BracketRight => 27,
             Semicolon => 39, Quote => 40, Comma => 51, Period => 52, Slash => 53, Backslash => 43,
             MouseLeft | MouseRight | MouseMiddle | MouseBack | MouseForward | WheelUp | WheelDown => return None,
+            // 手柄按钮不走键盘，见 `is_gamepad`。
+            PadA | PadB | PadX | PadY | PadLB | PadRB | PadLT | PadRT | PadSelect | PadStart | PadL3 | PadR3
+            | PadUp | PadDown | PadLeft | PadRight => return None,
         })
+    }
+
+    /// 手柄按钮（没被映射占用时交给安卓的虚拟手柄，而不是键盘）。
+    pub fn is_gamepad(self) -> bool {
+        (Key::PadA as usize..=Key::PadRight as usize).contains(&(self as usize))
     }
 
     pub fn is_mouse_button(self) -> bool {
@@ -112,7 +125,7 @@ mod tests {
         for &k in Key::ALL {
             match k.linux_code() {
                 Some(code) => assert!(seen.insert(code), "{} 的编码 {code} 与别的键重复", k.name()),
-                None => assert!(k.is_mouse_button() || matches!(k, Key::WheelUp | Key::WheelDown)),
+                None => assert!(k.is_mouse_button() || k.is_gamepad() || matches!(k, Key::WheelUp | Key::WheelDown)),
             }
         }
         assert_eq!(Key::W.linux_code(), Some(17));

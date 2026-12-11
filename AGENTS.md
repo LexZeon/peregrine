@@ -213,6 +213,20 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`
 （`PEREGRINE_HOME` 可以改这个根目录）。播放器里的安卓同样开着控制通道，上面那些命令对它也能用。
 
+播放器窗口右侧是侧边栏：键位（打开键位编辑）、提示（在画面上标出每个按钮绑的键，存在 `player.json` 的
+`key_hints`）、返回、主页、任务、应用（安卓的「所有应用」列表：命令行和拖入装的应用桌面上不一定有图标，都在这里）、
+截图（存到「图片」里的 `Peregrine` 文件夹）、全屏、退出。macOS 上同样的操作在菜单栏里（编辑键位 ⌘K、所有应用 ⇧⌘A）；
+F11 全屏，Windows 上 Ctrl+Shift+K 打开键位编辑。没绑到键位上的 Esc 是安卓的「返回」；鼠标视角模式下第一次按 Esc
+先放开鼠标。所有退出方式（菜单、Dock、注销关机、侧边栏、关窗口、Ctrl-C）都先让安卓落盘。
+
+键位方案按应用存在 `~/.peregrine/keymaps/<包名>.json`（`PEREGRINE_HOME` 下的 `keymaps`），前台应用一换就自动换方案
+（`logcat -b events` 的 `wm_set_resumed_activity`）；`--profile <文件>` 指定的方案固定不换。编辑界面里点「＋ 添加」放
+按钮，点按钮再按一个键（键盘、鼠标右键 / 中键 / 侧键、手柄按钮都行）就绑定，一个位置可以绑好几个键；拖动挪位置，
+Esc 一层层退出（先停止绑定、再取消选中、再关闭，有没保存的改动时提示），Backspace 删除选中的按钮。
+认得的游戏（绝区零、原神、崩坏：星穹铁道、鸣潮、和平精英……）第一次打开编辑时先套对应的模板。保存一个空方案就是删除它。
+手柄用 gilrs（macOS 走 IOKit，Windows 走 Windows.Gaming.Input），左摇杆对应方案里的摇杆、右摇杆对应视角，
+按钮在方案里叫 `PadA`、`PadB`、`PadLB`、`PadRT` 这类名字。
+
 Windows 上播放器是窗口程序：双击打开时不带控制台窗口，出错时弹对话框；从 cmd / PowerShell 里启动时终端不等它退出
 （日志和报错照样打在那个终端里），要等它就用 `start /wait`；输出重定向到文件时照常写进文件、不弹对话框。
 自动化测试更适合用 `peregrine boot`。

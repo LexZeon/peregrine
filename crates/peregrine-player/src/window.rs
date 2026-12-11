@@ -1,5 +1,10 @@
-//! 播放器窗口：显示客户机画面，把鼠标和键盘变成触摸和按键。
+//! 播放器窗口：左边是安卓画面，右边一条侧边栏；把鼠标、键盘、手柄变成触摸和按键。
+//!
+//! 用显卡渲染时，画面由渲染器直接画进窗口里的一个子视图（不经过 CPU），侧边栏由 CPU 画在旁边，互不遮挡。
+//! 要在画面上面画东西（键位编辑、按键提示）时，把子视图挪到窗口外面，改由 CPU 把每帧拷进窗口、再把界面盖上去；
+//! 关掉后挪回来。
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -7,24 +12,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use peregrine_keymap::{Engine, InputEvent, Key, Output, Profile, TouchPhase as MapPhase};
 use peregrine_vmm::display::Display;
-use peregrine_vmm::virtio::input::{Keyboard, TouchPhase, TouchPoint, TouchScreen};
+use peregrine_vmm::virtio::input::{codes, Keyboard, TouchPhase, TouchPoint, TouchScreen};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::file_drop::{self, Action, Dropper, Status};
-use crate::keys;
+use crate::gamepad::Gamepads;
+use crate::keymap_ui::{self, Editor};
+use crate::menu::Command;
+use crate::profiles::{self, Store};
 use crate::scale::{Scaler, Viewport};
+use crate::ui::Canvas;
+use crate::{keys, sidebar};
 
-/// 拖入文件的结果在标题栏上留多久。
+/// 标题栏上的提示（拖入文件的结果、截图存在哪）留多久。
 const STATUS_SHOWN: Duration = Duration::from_secs(8);
 
 /// 键位引擎的推进间隔。摇杆平滑、连点、宏都靠它驱动；4 毫秒对应 250 Hz，高于任何屏幕的刷新率。
@@ -38,6 +48,12 @@ pub enum UserEvent {
     MachineExited(String),
     /// 拖进来的文件处理到哪了。
     Drop(Status),
+    /// 菜单栏、Dock 上的命令（见 menu.rs）。
+    Command(Command),
+    /// 安卓的前台换了应用（包名）。
+    Foreground(String),
+    /// 在标题栏上显示一会儿的一句话。
+    Notice(String),
 }
 
 pub struct Session {
@@ -49,17 +65,23 @@ pub struct Session {
     pub touch: Arc<Mutex<TouchScreen>>,
     pub keyboard: Arc<Keyboard>,
     pub profile: Profile,
+    /// `--profile` 指定了键位方案：一直用它，不跟着前台应用换。
+    pub pinned_profile: bool,
+    /// 这台安卓的数据目录（记住「按键提示」开没开）；Linux 调试时没有。
+    pub instance: Option<PathBuf>,
+    /// 画面上标出按键（上次的选择）。
+    pub key_hints: bool,
     /// 性能保持：有输入时告诉它，让它马上开（见 `peregrine_hv::HostBoost::poke`）。
     pub boost: Option<Arc<peregrine_hv::HostBoost>>,
     /// 安卓用的是显卡渲染（gfxstream）：试着让渲染器直接画到窗口上，画面不经过 CPU。
     pub gpu_direct: bool,
     /// 窗口默认大小 = 安卓的像素 × 这个比例（逻辑点）。密度按分辨率提高时它变小，窗口大小不变。
     pub ui_scale: f64,
-    /// 安卓的 adb 地址；拖进窗口的文件经它装进安卓。没有时不接受拖入。
+    /// 安卓的 adb 地址：拖进窗口的文件经它装进安卓，也靠它知道前台是哪个应用。没有时这两样都不做。
     pub adb: Option<SocketAddr>,
     /// 一启动就当作拖了进来的文件（`--drop`，自动化测试用）。
     pub dropped: Vec<PathBuf>,
-    /// 关窗口时调用，用来停掉虚拟机。
+    /// 关窗口时调用，用来停掉虚拟机（先让安卓把数据落盘）。
     pub on_close: Box<dyn FnMut()>,
 }
 
@@ -68,6 +90,7 @@ type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
 struct App {
     session: Session,
     engine: Engine,
+    proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     surface: Option<Surface>,
     scaler: Scaler,
@@ -80,13 +103,38 @@ struct App {
     error: Option<String>,
     /// 画面由渲染器直接画在窗口的子视图里。
     direct: bool,
-    /// 上次按多大的窗口放子视图、涂边（物理像素）；没变就什么都不用做。
+    /// 上次按多大的窗口放子视图（物理像素）；没变就不用再放。
     direct_size: Option<(u32, u32)>,
+    /// 刚从显卡直接画切到 CPU 拷贝：手上的像素可能是旧的，先等显卡读一份新的。
+    need_fresh: bool,
     dropper: Option<Dropper>,
     /// 正拖在窗口上方、还没松手的文件。
     hovered: Vec<PathBuf>,
-    /// 标题栏上拖入文件的进度，以及（做完了的话）什么时候撤掉。
+    /// 标题栏上的提示，以及（做完了的话）什么时候撤掉。
     status: Option<(String, Option<Instant>)>,
+
+    canvas: Canvas,
+    /// 界面要重新排一遍（鼠标在侧边栏上动了、开关了编辑……）。
+    ui_dirty: bool,
+    /// 排好的界面还没画进窗口。
+    ui_unpainted: bool,
+    /// 侧边栏、菜单点了、还没执行的命令。
+    commands: Vec<Command>,
+    editor: Option<Editor>,
+    editor_action: Option<keymap_ui::Action>,
+    hints: bool,
+    /// 光标在侧边栏上：鼠标归界面，不给安卓。
+    pointer_on_bar: bool,
+    /// 按下时给了键位引擎的鼠标键：松开也要给它（哪怕那时光标已经挪到侧边栏上）。
+    engine_buttons: HashSet<Key>,
+    /// 这次 Esc 只用来退出了鼠标视角：松开时也别给安卓。
+    esc_used: bool,
+    modifiers: ModifiersState,
+    store: Store,
+    /// 安卓现在的前台应用。
+    foreground: Option<String>,
+    gamepads: Gamepads,
+    pad_events: Vec<InputEvent>,
 }
 
 /// 运行窗口事件循环直到窗口关闭或虚拟机停机。`setup` 拿到的代理可以从别的线程往窗口发事件。
@@ -121,11 +169,19 @@ pub fn run(
             dropper.drop_file(path.clone());
         }
     }
+    if let Some(adb) = session.adb {
+        let proxy = event_loop.create_proxy();
+        crate::foreground::watch(adb, move |package| {
+            let _ = proxy.send_event(UserEvent::Foreground(package));
+        });
+    }
 
     let engine = Engine::new(session.profile.clone());
+    let hints = session.key_hints;
+    crate::menu::set_checked(Command::Hints, hints);
     let mut app = App {
-        session,
         engine,
+        proxy: event_loop.create_proxy(),
         window: None,
         surface: None,
         scaler: Scaler::default(),
@@ -136,46 +192,69 @@ pub fn run(
         last_tick: Instant::now(),
         captured: false,
         error: None,
-        direct: false,
+        direct: session.gpu_direct,
         direct_size: None,
+        need_fresh: false,
         dropper,
         hovered: Vec::new(),
         status: None,
+        canvas: Canvas::new(),
+        ui_dirty: true,
+        ui_unpainted: false,
+        commands: Vec::new(),
+        editor: None,
+        editor_action: None,
+        hints,
+        pointer_on_bar: false,
+        engine_buttons: HashSet::new(),
+        esc_used: false,
+        modifiers: ModifiersState::empty(),
+        store: Store::load(),
+        foreground: None,
+        gamepads: Gamepads::new(),
+        pad_events: Vec::new(),
+        session,
     };
-    app.direct = app.session.gpu_direct;
     event_loop.run_app_on_demand(&mut app)?;
+    app.canvas.detach();
     match app.error {
         Some(e) => Err(anyhow!(e)),
         None => Ok(()),
     }
 }
 
+/// 侧边栏占多少物理像素。
+fn bar_pixels(scale: f64) -> u32 {
+    (sidebar::WIDTH as f64 * scale).round() as u32
+}
+
 impl App {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let (pixels_w, pixels_h) = (self.session.display.width(), self.session.display.height());
         let (width, height) = (pixels_w as f64 * self.session.ui_scale, pixels_h as f64 * self.session.ui_scale);
-        // 初始大小：安卓界面按 240 dpi 时的大小，但不超过屏幕的 85%。
+        let bar = sidebar::WIDTH as f64;
+        // 初始大小：安卓界面按 240 dpi 时的大小（再加上侧边栏），但不超过屏幕的 85%。
         let mut scale = 1.0f64;
         let mut monitor_scale = 1.0;
         if let Some(monitor) = event_loop.primary_monitor() {
             monitor_scale = monitor.scale_factor();
             let size = monitor.size().to_logical::<f64>(monitor_scale);
             let share = crate::settings::WINDOW_SHARE;
-            scale = scale.min(size.width * share / width).min(size.height * share / height);
+            scale = scale.min((size.width * share - bar) / width).min(size.height * share / height);
         }
-        let logical = LogicalSize::new(width * scale, height * scale);
         // 实际像素和安卓的分辨率差不多时干脆一比一：画面不缩放最清楚（自动清晰度就是按这个算的）。
-        let physical = logical.to_physical::<f64>(monitor_scale);
-        let size: winit::dpi::Size = if (physical.height - pixels_h as f64).abs() <= pixels_h as f64 * 0.08 {
-            PhysicalSize::new(pixels_w, pixels_h).into()
+        let physical_height = height * scale * monitor_scale;
+        let size: winit::dpi::Size = if (physical_height - pixels_h as f64).abs() <= pixels_h as f64 * 0.08 {
+            PhysicalSize::new(pixels_w + bar_pixels(monitor_scale), pixels_h).into()
         } else {
-            logical.into()
+            LogicalSize::new(width * scale + bar, height * scale).into()
         };
         let attributes = Window::default_attributes()
             .with_title(&self.session.title)
             .with_active(self.session.take_focus)
             .with_window_icon(crate::icon::window_icon())
-            .with_inner_size(size);
+            .with_inner_size(size)
+            .with_min_inner_size(LogicalSize::new(bar + 240.0, 240.0));
         // Windows 的任务栏按钮用窗口的大图标（with_window_icon 设的是标题栏的小图标）。
         #[cfg(windows)]
         let attributes = {
@@ -185,53 +264,362 @@ impl App {
         let window = Arc::new(event_loop.create_window(attributes)?);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow!("创建绘图上下文失败: {e}"))?;
         let surface = Surface::new(&context, window.clone()).map_err(|e| anyhow!("创建绘图表面失败: {e}"))?;
+        self.canvas.attach(&window);
         self.surface = Some(surface);
         self.window = Some(window);
         Ok(())
     }
 
+    fn redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// 界面变了：下次画的时候重新排一遍。
+    fn ui_changed(&mut self) {
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 画面上面要不要画东西（要的话画面得经过 CPU）。
+    fn overlay(&self) -> bool {
+        self.editor.is_some() || (self.hints && !self.engine.profile().mappings.is_empty())
+    }
+
+    /// 按要不要在画面上画东西，在「显卡直接画」和「CPU 拷贝」之间切换。
+    fn sync_render_path(&mut self, window: &Window) {
+        if !self.session.gpu_direct {
+            return;
+        }
+        let overlay = self.overlay();
+        if overlay != self.direct {
+            return;
+        }
+        let display = (self.session.display.width(), self.session.display.height());
+        if overlay {
+            if self.direct_size.is_some() {
+                // 挪到窗口外面（大小不变，回来时只是挪一下，不用重建交换链）。
+                attach_gpu_window(window, self.viewport, display, true);
+            }
+            self.direct = false;
+            self.need_fresh = true;
+            self.session.display.set_pixels_on_demand(false);
+        } else {
+            self.direct = true;
+            self.session.display.set_pixels_on_demand(true);
+        }
+        self.direct_size = None;
+    }
+
     fn render(&mut self) {
         self.redraw_pending.store(false, Ordering::Release);
-        let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return };
+        let Some(window) = self.window.clone() else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        let area = (size.width.saturating_sub(bar_pixels(window.scale_factor())), size.height);
+        let display = (self.session.display.width(), self.session.display.height());
+        self.viewport = Viewport::fit(display, area);
+        self.sync_render_path(&window);
+        if self.ui_dirty {
+            self.ui_dirty = false;
+            self.run_ui(&window);
+        }
+        let Some(surface) = &mut self.surface else { return };
         if surface.resize(w, h).is_err() {
             return;
         }
         if self.direct {
-            let display = (self.session.display.width(), self.session.display.height());
-            self.viewport = Viewport::fit(display, (size.width, size.height));
-            if self.direct_size == Some((size.width, size.height)) {
-                return;
-            }
-            if attach_gpu_window(window, self.viewport, display) {
-                // 子视图盖住画面那一块，四周留的边涂黑。
-                if let Ok(mut buffer) = surface.buffer_mut() {
-                    buffer.fill(0);
-                    let _ = buffer.present();
+            let moved = self.direct_size != Some((size.width, size.height));
+            if moved {
+                if attach_gpu_window(&window, self.viewport, display, false) {
+                    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+                    ANNOUNCED.call_once(|| log::info!("画面由 GPU 直接画到窗口上（不经过 CPU 拷贝）"));
+                    self.direct_size = Some((size.width, size.height));
+                } else {
+                    log::warn!("渲染器没法直接画到这个窗口上，改用 CPU 把画面拷到窗口");
+                    self.direct = false;
+                    self.session.gpu_direct = false;
+                    self.session.display.set_pixels_on_demand(false);
                 }
-                static ANNOUNCED: std::sync::Once = std::sync::Once::new();
-                ANNOUNCED.call_once(|| log::info!("画面由 GPU 直接画到窗口上（不经过 CPU 拷贝）"));
-                self.direct_size = Some((size.width, size.height));
+            }
+            if self.direct {
+                // 子视图盖住画面那一块；这里只画侧边栏和四周的黑边，界面变了才画。
+                if moved || self.ui_unpainted {
+                    if let Ok(mut buffer) = surface.buffer_mut() {
+                        buffer.fill(0);
+                        self.canvas.paint(&mut buffer, w.get() as usize, h.get() as usize);
+                        let _ = buffer.present();
+                    }
+                    self.ui_unpainted = false;
+                }
                 return;
             }
-            log::warn!("渲染器没法直接画到这个窗口上，改用 CPU 把画面拷到窗口");
-            self.direct = false;
-            self.session.display.set_pixels_on_demand(false);
         }
         let Ok(mut buffer) = surface.buffer_mut() else { return };
         {
-            let frame = self.session.display.frame();
-            // 画面还没出来时按配置的分辨率占位，这样点击坐标从一开始就是对的。
-            let frame_size = if frame.width > 0 {
-                (frame.width, frame.height)
+            let frame = if std::mem::take(&mut self.need_fresh) {
+                self.session.display.fresh_frame(Duration::from_millis(50))
             } else {
-                (self.session.display.width(), self.session.display.height())
+                self.session.display.frame()
             };
-            self.viewport = Viewport::fit(frame_size, (size.width, size.height));
-            self.scaler.blit(&frame.pixels, (frame.width, frame.height), &mut buffer, (size.width, size.height), self.viewport);
+            // 画面还没出来时按配置的分辨率占位，这样点击坐标从一开始就是对的。
+            let frame_size = if frame.width > 0 { (frame.width, frame.height) } else { display };
+            self.viewport = Viewport::fit(frame_size, area);
+            self.scaler.blit(
+                &frame.pixels,
+                (frame.width, frame.height),
+                &mut buffer,
+                (size.width, size.height),
+                self.viewport,
+            );
         }
+        self.canvas.paint(&mut buffer, w.get() as usize, h.get() as usize);
+        self.ui_unpainted = false;
         let _ = buffer.present();
+    }
+
+    /// 跑一遍侧边栏、键位编辑、按键提示的界面代码。
+    fn run_ui(&mut self, window: &Window) {
+        let ppp = window.scale_factor() as f32;
+        let vp = egui::Rect::from_min_size(
+            egui::pos2(self.viewport.x as f32 / ppp, self.viewport.y as f32 / ppp),
+            egui::vec2(self.viewport.width as f32 / ppp, self.viewport.height as f32 / ppp),
+        );
+        let state = sidebar::State {
+            editor: self.editor.is_some(),
+            hints: self.hints,
+            has_keymap: !self.engine.profile().mappings.is_empty(),
+            gamepad: self.gamepads.connected(),
+        };
+        let show_hints = self.hints && self.editor.is_none();
+        let profile = self.engine.profile();
+        let editor = &mut self.editor;
+        let commands = &mut self.commands;
+        let mut action = None;
+        self.canvas.run(window, |ctx| {
+            sidebar::show(ctx, &state, commands);
+            match editor.as_mut() {
+                Some(editor) => {
+                    if let Some(a) = editor.ui(ctx, vp) {
+                        action = Some(a);
+                    }
+                }
+                None if show_hints => keymap_ui::hints(ctx, profile, vp),
+                None => {}
+            }
+        });
+        if action.is_some() {
+            self.editor_action = action;
+        }
+        self.ui_unpainted = true;
+    }
+
+    /// 画完一帧后执行界面上点出来的事（要用到事件循环，所以不在画的时候做）。
+    fn after_render(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(action) = self.editor_action.take() {
+            self.close_editor(Some(action));
+        }
+        for command in std::mem::take(&mut self.commands) {
+            self.command(event_loop, command);
+        }
+    }
+
+    fn command(&mut self, event_loop: &ActiveEventLoop, command: Command) {
+        match command {
+            Command::Quit => self.quit(event_loop),
+            Command::Editor if self.editor.is_some() => self.close_editor(None),
+            Command::Editor => self.open_editor(),
+            Command::Hints => self.toggle_hints(),
+            Command::Fullscreen => {
+                if let Some(window) = &self.window {
+                    let full = window.fullscreen().is_some();
+                    window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+                }
+            }
+            Command::Back => self.press(codes::KEY_BACK),
+            Command::Home => self.press(codes::KEY_HOMEPAGE),
+            Command::Recents => self.press(codes::KEY_APPSELECT),
+            Command::Apps => self.show_all_apps(),
+            Command::Screenshot => self.screenshot(),
+        }
+    }
+
+    /// 退出：和关窗口一样，先让安卓把数据写回磁盘再停。
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        log::info!("退出：先让安卓把数据写回磁盘再停");
+        if let Some(window) = &self.window {
+            // 落盘要一小会儿（通常不到一秒）：窗口先收起来，看上去马上就退了。
+            window.set_visible(false);
+        }
+        (self.session.on_close)();
+        if crate::menu::system_quit_pending() {
+            peregrine_vmm::gfxstream::exit(0);
+        }
+        event_loop.exit();
+    }
+
+    fn press(&mut self, code: u16) {
+        if let Some(boost) = &self.session.boost {
+            boost.poke();
+        }
+        self.session.keyboard.key(code, true);
+        self.session.keyboard.key(code, false);
+    }
+
+    /// 打开安卓的「所有应用」列表：命令行、拖入装的应用桌面上不一定有图标，都在这里。
+    fn show_all_apps(&mut self) {
+        let Some(adb) = self.session.adb else { return };
+        let spawned = std::thread::Builder::new().name("all-apps".into()).spawn(move || {
+            let shown = peregrine_adb::Adb::connect_tcp(adb, Duration::from_secs(3))
+                .and_then(|adb| adb.shell("input keyevent 284")); // KEYCODE_ALL_APPS
+            if let Err(e) = shown {
+                log::warn!("打开应用列表失败：{e}");
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("打开应用列表失败：{e}");
+        }
+    }
+
+    fn screenshot(&mut self) {
+        let display = self.session.display.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
+            let text = match save_screenshot(&display) {
+                Ok(path) => {
+                    log::info!("截图存到了 {}", path.display());
+                    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    format!("截图存好了：「图片」里的 Peregrine 文件夹，{name}")
+                }
+                Err(e) => {
+                    log::warn!("截图失败：{e:#}");
+                    format!("截图失败：{e:#}")
+                }
+            };
+            let _ = proxy.send_event(UserEvent::Notice(text));
+        });
+        if let Err(e) = spawned {
+            self.notice(format!("截图失败：{e}"));
+        }
+    }
+
+    fn notice(&mut self, text: String) {
+        self.status = Some((text, Some(Instant::now() + STATUS_SHOWN)));
+        self.update_title();
+    }
+
+    fn toggle_hints(&mut self) {
+        self.hints = !self.hints;
+        crate::menu::set_checked(Command::Hints, self.hints);
+        if let Some(instance) = &self.session.instance {
+            let mut settings = crate::settings::Settings::load(instance);
+            settings.key_hints = self.hints;
+            if let Err(e) = settings.save(instance) {
+                log::warn!("记不住按键提示的开关：{e:#}");
+            }
+        }
+        if self.hints && self.engine.profile().mappings.is_empty() {
+            self.notice("这个应用还没有键位：点右边的「键位」设置".into());
+        }
+        self.ui_changed();
+    }
+
+    fn display_aspect(&self) -> f32 {
+        self.session.display.width() as f32 / self.session.display.height().max(1) as f32
+    }
+
+    fn open_editor(&mut self) {
+        self.release_everything();
+        let current = self.engine.profile();
+        let mut note = None;
+        let profile = if !current.mappings.is_empty() {
+            current.clone()
+        } else {
+            let package = self.foreground.clone();
+            let name = package.as_deref().map_or_else(|| "我的键位".to_string(), profiles::display_name);
+            let mut profile = profiles::empty(&name, package.clone(), self.display_aspect());
+            // 认得的游戏先套上同类的模板，用户只要把钮拖到位。
+            let template = package.as_deref().and_then(profiles::suggested_template);
+            if let Some(template) = template.and_then(|t| profiles::templates().into_iter().nth(t)) {
+                note = Some(format!("先套用了「{}」：把每个钮拖到游戏里对应的按钮上，再点保存", template.name));
+                profile.mappings = template.mappings;
+                profile.description = template.description;
+            }
+            profile
+        };
+        let mut editor = Editor::new(profile);
+        if let Some(note) = note {
+            editor.note(note);
+        }
+        self.editor = Some(editor);
+        self.ui_changed();
+    }
+
+    /// 关上键位编辑；`Save` 的话存下来并马上用上。
+    fn close_editor(&mut self, action: Option<keymap_ui::Action>) {
+        if self.editor.take().is_none() {
+            return;
+        }
+        if let Some(keymap_ui::Action::Save(profile)) = action {
+            let saved = match &profile.package {
+                // 清空后保存：删掉这个游戏的方案，回到不映射（键盘原样给安卓）。
+                Some(package) if profile.mappings.is_empty() => self.store.remove(package).map(|()| None),
+                _ => self.store.save(&profile).map(Some),
+            };
+            match saved {
+                Ok(None) => self.notice(format!("{} 的键位已清空", profile.name)),
+                Ok(Some(path)) => {
+                    log::info!("键位方案存到了 {}", path.display());
+                    self.notice(format!("键位已保存：{}", profile.name));
+                }
+                Err(e) => {
+                    log::warn!("键位方案没存上：{e:#}");
+                    self.notice(format!("键位没存上（这次照样能用）：{e:#}"));
+                }
+            }
+            self.switch_profile(profile);
+        }
+        self.ui_changed();
+    }
+
+    fn switch_profile(&mut self, profile: Profile) {
+        self.release_everything();
+        self.engine = Engine::new(profile);
+        // 「进游戏就用鼠标转视角」的方案：窗口在前台时马上抓住光标。
+        if self.engine.cursor_captured() && self.window.as_ref().is_some_and(|w| w.has_focus()) {
+            self.set_capture(true);
+        }
+        self.ui_changed();
+    }
+
+    fn on_foreground(&mut self, package: String) {
+        if self.foreground.as_deref() == Some(package.as_str()) {
+            return;
+        }
+        log::info!("前台应用：{package}");
+        self.foreground = Some(package.clone());
+        if self.session.pinned_profile || self.editor.is_some() {
+            return;
+        }
+        let next = self
+            .store
+            .for_package(&package)
+            .cloned()
+            .unwrap_or_else(|| profiles::empty("默认", None, self.display_aspect()));
+        if next == *self.engine.profile() {
+            return;
+        }
+        let name = (!next.mappings.is_empty()).then(|| next.name.clone());
+        self.switch_profile(next);
+        match name {
+            Some(name) => self.notice(format!("键位：{name}")),
+            None => {
+                if let Some(game) = profiles::game_name(&package) {
+                    self.notice(format!("{game}还没有键位：点右边的「键位」设置"));
+                }
+            }
+        }
     }
 
     /// 把一个输入事件交给键位引擎，并执行它的输出。
@@ -264,7 +652,9 @@ impl App {
                 }),
                 Output::CaptureCursor(on) => capture = Some(on),
                 Output::PassKey { key, down } => {
-                    if let Some(code) = key.linux_code() {
+                    // Esc 是安卓的返回键：一层层往回退，最多退到桌面（模拟器本身不会因此退出）。
+                    let code = if key == Key::Escape { Some(codes::KEY_BACK) } else { key.linux_code() };
+                    if let Some(code) = code {
                         self.session.keyboard.key(code, down);
                     }
                 }
@@ -295,8 +685,7 @@ impl App {
         }
     }
 
-    /// 松开所有按键和触点（窗口失焦时，避免客户机里留下「粘住」的输入）。
-    /// 标题栏：拖着文件时说松手后会怎样，否则显示拖入文件的进度或结果。
+    /// 标题栏：拖着文件时说松手后会怎样，否则显示最近的提示（拖入文件的进度、截图存在哪……）。
     fn update_title(&self) {
         let Some(window) = &self.window else { return };
         let base = &self.session.title;
@@ -326,34 +715,159 @@ impl App {
         }
     }
 
+    /// 松开所有按键和触点（窗口失焦、换方案、打开键位编辑时，避免客户机里留下「粘住」的输入）。
     fn release_everything(&mut self) {
         self.engine.reset(&mut self.outputs);
         self.apply_outputs();
         self.session.touch.lock().unwrap().release_all();
+        self.engine_buttons.clear();
+        self.esc_used = false;
         self.set_capture(false);
+    }
+
+    /// 方案里有没有用到这个键。
+    fn bound(&self, key: Key) -> bool {
+        self.engine.profile().mappings.iter().any(|m| m.keys().contains(&key))
+    }
+
+    /// 播放器自己的快捷键（按下、松开都吃掉，不给安卓）。macOS 上的其余命令在菜单栏里，带 ⌘ 的快捷键由菜单处理。
+    fn shortcut(&self, code: KeyCode) -> Option<Command> {
+        match code {
+            KeyCode::F11 => Some(Command::Fullscreen),
+            #[cfg(not(target_os = "macos"))]
+            KeyCode::KeyK if self.modifiers.control_key() && self.modifiers.shift_key() => Some(Command::Editor),
+            _ => None,
+        }
+    }
+
+    fn keyboard(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, down: bool) {
+        if let Some(command) = self.shortcut(code) {
+            if down {
+                self.command(event_loop, command);
+            }
+            return;
+        }
+        let Some(key) = keys::from_keycode(code) else { return };
+        if let Some(editor) = &mut self.editor {
+            // 编辑时按键都归编辑器（改键、Esc 一层层退），不给安卓。
+            if down {
+                self.editor_action = editor.key(key);
+                self.ui_changed();
+            }
+            return;
+        }
+        if key == Key::Escape && !self.bound(Key::Escape) {
+            // 鼠标视角里按 Esc 先把光标还回来（像电脑游戏那样），再按才是安卓的返回。
+            if down && self.engine.cursor_captured() {
+                self.engine.leave_look(&mut self.outputs);
+                self.apply_outputs();
+                self.esc_used = true;
+                return;
+            }
+            if !down && std::mem::take(&mut self.esc_used) {
+                return;
+            }
+        }
+        self.feed(InputEvent::Key { key, down });
+    }
+
+    fn mouse_button(&mut self, window: &Window, event: &WindowEvent) {
+        let WindowEvent::MouseInput { state, button, .. } = *event else { return };
+        let key = keys::from_mouse_button(button);
+        let down = state == ElementState::Pressed;
+        if let Some(editor) = &mut self.editor {
+            // 左键用来拖、点界面；别的键在等新按键时就是新按键。
+            if let Some(key) = key.filter(|&k| down && k != Key::MouseLeft) {
+                self.editor_action = editor.key(key);
+                self.ui_dirty = true;
+            }
+            if self.canvas.on_event(window, event) {
+                self.ui_dirty = true;
+            }
+            if self.ui_dirty {
+                window.request_redraw();
+            }
+            return;
+        }
+        match key {
+            Some(key) if !down && self.engine_buttons.remove(&key) => self.feed(InputEvent::Key { key, down }),
+            Some(key) if down && (self.captured || !self.pointer_on_bar) => {
+                self.engine_buttons.insert(key);
+                self.feed(InputEvent::Key { key, down });
+            }
+            _ => {
+                if self.canvas.on_event(window, event) {
+                    self.ui_changed();
+                }
+            }
+        }
+    }
+
+    fn gamepad(&mut self) {
+        if self.gamepads.poll(&mut self.pad_events) {
+            self.ui_dirty = true;
+            self.redraw();
+        }
+        if self.pad_events.is_empty() {
+            return;
+        }
+        let mut events = std::mem::take(&mut self.pad_events);
+        for event in events.drain(..) {
+            match (&mut self.editor, event) {
+                (Some(editor), InputEvent::Key { key, down: true }) => {
+                    self.editor_action = editor.key(key);
+                    self.ui_dirty = true;
+                }
+                (Some(_), _) => {}
+                (None, event) => self.feed(event),
+            }
+        }
+        self.pad_events = events;
+        if self.ui_dirty {
+            self.redraw();
+        }
     }
 }
 
-/// 让渲染器在窗口里画面那一块（`viewport`，物理像素）放一个子视图直接画上去。
-fn attach_gpu_window(window: &Window, viewport: Viewport, display: (u32, u32)) -> bool {
+/// 截图存进「图片/Peregrine」，返回文件路径。
+fn save_screenshot(display: &Display) -> Result<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("找不到主目录")?;
+    let dir = PathBuf::from(home).join("Pictures").join("Peregrine");
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建 {}", dir.display()))?;
+    let frame = display.snapshot();
+    if frame.width == 0 {
+        bail!("安卓还没有画面");
+    }
+    // 按顺序编号：不为文件名里的本地时间引入日期库，编号也一样好找。
+    let path = (1..).map(|n| dir.join(format!("截图 {n}.png"))).find(|p| !p.exists()).context("截图编号用完了")?;
+    crate::ui::save_png(&frame.pixels, frame.width as usize, frame.height as usize, &path)?;
+    Ok(path)
+}
+
+/// 让渲染器在窗口里画面那一块（`viewport`，物理像素）放一个子视图直接画上去；`hidden` 时放到窗口外面（大小不变）。
+fn attach_gpu_window(window: &Window, viewport: Viewport, display: (u32, u32), hidden: bool) -> bool {
     let Some(renderer) = peregrine_vmm::gfxstream::current() else { return false };
     let Some(native) = native_window(window) else { return false };
     // macOS 按点（point）摆子视图、按 dpr 出像素；Windows 的子窗口直接按物理像素建。
     let scale = if cfg!(target_os = "macos") { window.scale_factor() } else { 1.0 };
     let to = |v: u32| (v as f64 / scale).round() as i32;
+    let width = to(viewport.width).max(1);
     let at = peregrine_vmm::gfxstream::WindowRect {
-        x: to(viewport.x),
+        x: if hidden { -width - 16 } else { to(viewport.x) },
         y: to(viewport.y),
-        width: to(viewport.width).max(1),
+        width,
         height: to(viewport.height).max(1),
         scale: scale as f32,
     };
     // SAFETY：窗口活着（self.window 持有它），这里是事件循环所在的界面线程。
     let Some(exact) = (unsafe { renderer.attach_window(native, at, display.0, display.1) }) else { return false };
     if !exact {
-        log::info!(
-            "这个 gfxstream 库不支持按屏幕缩放比例画（没打 scripts/gfxstream-patches 的补丁），高分屏上会糊一点"
-        );
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::info!(
+                "这个 gfxstream 库不支持按屏幕缩放比例画（没打 scripts/gfxstream-patches 的补丁），高分屏上会糊一点"
+            )
+        });
     }
     true
 }
@@ -397,11 +911,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Frame => {
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
+            UserEvent::Frame => self.redraw(),
             UserEvent::MachineExited(reason) => {
                 if !reason.is_empty() {
                     self.error = Some(reason);
@@ -418,26 +928,35 @@ impl ApplicationHandler<UserEvent> for App {
                 });
                 self.update_title();
             }
+            UserEvent::Command(command) => self.command(event_loop, command),
+            UserEvent::Foreground(package) => self.on_foreground(package),
+            UserEvent::Notice(text) => self.notice(text),
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(window) = self.window.clone() else { return };
         match event {
-            WindowEvent::CloseRequested => {
-                (self.session.on_close)();
-                event_loop.exit();
+            WindowEvent::CloseRequested => self.quit(event_loop),
+            WindowEvent::RedrawRequested => {
+                self.render();
+                self.after_render(event_loop);
             }
-            WindowEvent::RedrawRequested => self.render(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 // 挪到缩放比例不同的屏幕上时像素尺寸可能没变，但子视图要按新的比例重新摆。
                 if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
                     self.direct_size = None;
                 }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.canvas.on_event(&window, &event);
+                self.ui_changed();
             }
-            WindowEvent::Focused(false) => self.release_everything(),
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.release_everything();
+                }
+                self.canvas.on_event(&window, &event);
+            }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::HoveredFile(path) => {
                 self.hovered.push(path);
                 self.update_title();
@@ -458,27 +977,42 @@ impl ApplicationHandler<UserEvent> for App {
                 self.update_title();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if !self.captured {
+                let width = window.inner_size().width;
+                let on_bar = position.x >= width.saturating_sub(bar_pixels(window.scale_factor())) as f64;
+                // 光标离开侧边栏时也告诉界面一声，按钮的悬停效果才会撤掉。
+                if (self.editor.is_some() || on_bar || self.pointer_on_bar) && self.canvas.on_event(&window, &event) {
+                    self.ui_changed();
+                }
+                self.pointer_on_bar = on_bar;
+                if !self.captured && self.editor.is_none() {
                     let (x, y) = self.viewport.normalize(position.x, position.y);
                     self.feed(InputEvent::PointerMove { x, y });
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                if let Some(key) = keys::from_mouse_button(button) {
-                    self.feed(InputEvent::Key { key, down: state == ElementState::Pressed });
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer_on_bar = false;
+                if self.canvas.on_event(&window, &event) {
+                    self.ui_changed();
                 }
             }
+            WindowEvent::MouseInput { .. } => self.mouse_button(&window, &event),
             WindowEvent::MouseWheel { delta, .. } => {
                 let amount = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
+                if amount == 0.0 || self.pointer_on_bar {
+                    return;
+                }
                 // 滚轮没有「松开」，按一下再立刻放开。
                 let key = if amount > 0.0 { Key::WheelUp } else { Key::WheelDown };
-                if amount != 0.0 {
-                    self.feed(InputEvent::Key { key, down: true });
-                    self.feed(InputEvent::Key { key, down: false });
+                if let Some(editor) = &mut self.editor {
+                    self.editor_action = editor.key(key);
+                    self.ui_changed();
+                    return;
                 }
+                self.feed(InputEvent::Key { key, down: true });
+                self.feed(InputEvent::Key { key, down: false });
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 // 系统的按键自动重复不要：游戏里按住就是按住。
@@ -486,9 +1020,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if let Some(key) = keys::from_keycode(code) {
-                        self.feed(InputEvent::Key { key, down: event.state == ElementState::Pressed });
-                    }
+                    self.keyboard(event_loop, code, event.state == ElementState::Pressed);
                 }
             }
             _ => {}
@@ -498,7 +1030,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         // 光标被捕获后窗口收不到位置变化，改用鼠标的原始位移（视角控制用）。
         if let DeviceEvent::MouseMotion { delta } = event {
-            if self.captured {
+            if self.captured && self.editor.is_none() {
                 self.feed(InputEvent::PointerDelta { dx: delta.0 as f32, dy: delta.1 as f32 });
             }
         }
@@ -510,6 +1042,11 @@ impl ApplicationHandler<UserEvent> for App {
             self.status = None;
             self.update_title();
         }
+        self.gamepad();
+        if self.canvas.next_repaint.is_some_and(|at| now >= at) {
+            self.canvas.next_repaint = None;
+            self.ui_changed();
+        }
         let elapsed = now - self.last_tick;
         if elapsed >= TICK {
             self.last_tick = now;
@@ -517,6 +1054,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.engine.tick(elapsed.min(Duration::from_millis(50)), &mut self.outputs);
             self.apply_outputs();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_tick + TICK));
+        let mut wake = self.last_tick + TICK;
+        if let Some(at) = self.canvas.next_repaint {
+            wake = wake.min(at);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 }

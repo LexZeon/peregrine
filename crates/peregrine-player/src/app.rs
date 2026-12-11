@@ -132,17 +132,7 @@ fn save_png(frame: &Frame, path: &Path) -> Result<()> {
     if frame.width == 0 {
         bail!("客户机还没有输出任何画面");
     }
-    let file = std::fs::File::create(path).with_context(|| format!("创建 {}", path.display()))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), frame.width, frame.height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header()?;
-    let mut rgb = Vec::with_capacity(frame.pixels.len() * 3);
-    for p in &frame.pixels {
-        rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
-    }
-    writer.write_image_data(&rgb)?;
-    Ok(())
+    crate::ui::save_png(&frame.pixels, frame.width as usize, frame.height as usize, path)
 }
 
 pub fn main() {
@@ -357,7 +347,16 @@ fn run(mut args: Args) -> Result<()> {
     if !check.available {
         bail!("{}不可用：{}{}", check.backend, check.detail, check.fix.map(|f| format!("\n修复方法：{f}")).unwrap_or_default());
     }
-    let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    // macOS 的菜单栏换成自己的（中文、⌘Q 先让安卓落盘再退出），见 menu.rs。
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_default_menu(false);
+    }
+    let mut event_loop = builder.build()?;
+    crate::menu::install(event_loop.create_proxy());
+    let mut instance_dir = None;
     if args.kernel.is_none() {
         let instance = match &args.instance {
             Some(dir) => dir.clone(),
@@ -371,6 +370,7 @@ fn run(mut args: Args) -> Result<()> {
         if !apply_settings(&mut args, &instance, &image, &mut event_loop)? {
             return Ok(());
         }
+        instance_dir = Some(instance);
     }
     let (width, height) = parse_size(args.size.as_deref().unwrap_or("1280x720"))?;
     let density = args.density.unwrap_or_else(|| settings::density_for(width.min(height)));
@@ -383,14 +383,8 @@ fn run(mut args: Args) -> Result<()> {
             }
             profile
         }
-        // 没有方案时：鼠标左键直接点击画面，键盘原样传给安卓。
-        None => Profile {
-            name: "默认".into(),
-            package: None,
-            description: String::new(),
-            aspect: width as f32 / height as f32,
-            mappings: Vec::new(),
-        },
+        // 没有方案时：鼠标左键直接点击画面，键盘原样传给安卓；之后跟着前台应用换成它的方案。
+        None => crate::profiles::empty("默认", None, width as f32 / height as f32),
     };
 
     let running = match &args.kernel {
@@ -409,6 +403,9 @@ fn run(mut args: Args) -> Result<()> {
         touch,
         keyboard,
         profile,
+        pinned_profile: args.profile.is_some(),
+        key_hints: instance_dir.as_deref().is_some_and(|dir| Settings::load(dir).key_hints),
+        instance: instance_dir,
         boost: _android.as_ref().map(|vm| vm.boost.clone()),
         gpu_direct: !args.copy_frames && _android.as_ref().is_some_and(|vm| vm.gpu == "gfxstream"),
         // 安卓的界面按 240 dpi 时的大小显示：清晰度高的画面不会把窗口撑大，只是更细。

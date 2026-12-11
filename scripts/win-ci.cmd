@@ -20,6 +20,12 @@ set "INST=%LOCALAPPDATA%\Peregrine\instances\ci"
 set GIT_TERMINAL_PROMPT=0
 set MODE=%1
 
+rem A run that never got to ALL_DONE (a step hung, or the computer restarted) leaves its log behind, and maybe its
+rem programs too: a running peregrine.exe would also keep the build below from replacing it. Keep that log and the
+rem list of those programs for the next publish, then stop what that run started (nothing outside the CI instances).
+if exist "%OUT%" del /q "%OUT%\unfinished*" 2>nul
+if exist "%LOG%" call :unfinished
+
 call :build > "%LOG%" 2>&1
 call :publish
 if /i "%MODE%"=="android" (
@@ -205,6 +211,14 @@ ping -n 4 127.0.0.1 >nul
 tasklist /fi "imagename eq peregrine-player.exe" | findstr /i /c:"peregrine-player" >nul && echo PLAYER_STILL_RUNNING
 echo == player log
 type "%TEMP%\peregrine-player.log"
+exit /b 0
+
+:unfinished
+findstr /c:"ALL_DONE" "%LOG%" >nul && exit /b 0
+if not exist "%OUT%" mkdir "%OUT%"
+copy /y "%LOG%" "%OUT%\unfinished.log" >nul
+rem Everything except this run itself (this cmd and the processes above it) that mentions this script or a CI instance.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$all = Get-CimInstance Win32_Process; $mine = @(); $id = $PID; while ($id -and $mine -notcontains $id) { $mine += $id; $id = ($all | Where-Object ProcessId -eq $id).ParentProcessId }; $old = @($all | Where-Object { $mine -notcontains $_.ProcessId -and ($_.CommandLine -like '*win-ci*' -or $_.CommandLine -match 'instances\\ci') }); 'peregrine processes:'; $all | Where-Object Name -like 'peregrine*' | Format-List ProcessId,ParentProcessId,Name,CreationDate,CommandLine | Out-String -Width 400; 'left by the unfinished run: ' + $old.Count; $old | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; 'stopped ' + $_.ProcessId + ' ' + $_.Name }" > "%OUT%\unfinished-processes.txt" 2>&1
 exit /b 0
 
 :publish
