@@ -85,6 +85,14 @@ echo == boot log
 ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
+rem Same fresh-instance boot with 8 vCPUs, to see how boot time scales with cores here.
+echo == boot cpus8
+set "INST8=%LOCALAPPDATA%\Peregrine\instances\ci8"
+if exist "%INST8%" rmdir /s /q "%INST8%"
+start "" /b cmd /c "%EXE% --instance "%INST8%" boot --cpus 8 --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot8.log" 2>&1"
+%EXE% --instance "%INST8%" wait-boot --timeout 300
+%EXE% --instance "%INST8%" shell "nproc; logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110"
+%EXE% --instance "%INST8%" stop
 exit /b 0
 
 :publish
