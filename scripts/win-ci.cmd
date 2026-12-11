@@ -84,6 +84,10 @@ call :publish
 echo == bench
 %EXE% --instance "%INST%" bench
 echo BENCH_EXIT=%ERRORLEVEL%
+rem Same bench with idle host cores kept busy at the lowest priority: if waking a vCPU out of WFI is slow because
+rem its host core sank into a deep idle state, the disk random read and the short guest sleep get faster here.
+echo == bench host-spin
+%EXE% --instance "%INST%" bench --host-spin 16
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
 echo == boot log
@@ -103,6 +107,11 @@ rem Guest FLUSH completes without a host flush (experiment only): how much of th
 call :cmpboot noflush PEREGRINE_BLK_FLUSH 0 --no-serial-logcat
 rem Writable disks write through, so the 4 queue workers land their writes in parallel instead of a flush doing it serially.
 call :cmpboot through PEREGRINE_WRITE_THROUGH 1 --no-serial-logcat
+rem Guest idles by spinning instead of WFI (burns every vCPU core; experiment only): the upper bound on what
+rem slow wakeups out of WFI cost.
+set "CI_CMDLINE=nohlt"
+call :cmpboot nohlt PEREGRINE_CI 1 --no-serial-logcat
+set "CI_CMDLINE="
 exit /b 0
 
 :publish
@@ -132,7 +141,7 @@ for %%n in (1 2 3) do (
 exit /b 0
 
 :oneboot
-start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --cmdline log_buf_len=4M --timeout 300 > "%TEMP%\peregrine-boot-%1-%RANDOM%.log" 2>&1"
+start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --cmdline "log_buf_len=4M %CI_CMDLINE%" --timeout 300 > "%TEMP%\peregrine-boot-%1-%RANDOM%.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_|sf_stop_bootanim' | cut -c19-110; getprop | grep -E 'ro.boottime.(init|vold|zygote|adbd)]'; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
 rem Full kernel log with timestamps (the big buffer keeps it from wrapping), one file per boot.
