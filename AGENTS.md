@@ -194,6 +194,10 @@ peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x7
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`
 （`PEREGRINE_HOME` 可以改这个根目录）。播放器里的安卓同样开着控制通道，上面那些命令对它也能用。
 
+Windows 上播放器是窗口程序：双击打开时不带控制台窗口，出错时弹对话框；从 cmd / PowerShell 里启动时终端不等它退出
+（日志和报错照样打在那个终端里），要等它就用 `start /wait`；输出重定向到文件时照常写进文件、不弹对话框。
+自动化测试更适合用 `peregrine boot`。
+
 ### 在 Windows 真机上自检
 
 ```bat

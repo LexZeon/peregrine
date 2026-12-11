@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Peregrine 安装脚本（Windows 11，x64 或 ARM64）。macOS 请用 scripts/install.sh。
 
@@ -34,6 +34,8 @@ param(
     [switch]$WithGpu
 )
 
+# 这个文件带 UTF-8 BOM：Windows PowerShell 5.1 按系统的 ANSI 代码页读不带 BOM 的脚本，中文系统（936）上中文字符串会
+# 吃掉后面的引号，整个脚本解析失败。irm 下载时会去掉 BOM，所以 irm | iex 不受影响。
 $ErrorActionPreference = 'Stop'
 $Repo = if ($env:PEREGRINE_REPO) { $env:PEREGRINE_REPO } else { 'https://github.com/LexZeon/peregrine.git' }
 

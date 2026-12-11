@@ -71,8 +71,13 @@ rem natively with llvm-mingw (scripts\build-gfxstream.ps1). The library is then 
 rem target\release\peregrine.exe too, so every boot below uses the GPU through the default --gpu auto.
 rem (The first GPU run, with a library cross-compiled on macOS: GLES fill 3221 fps and shader 4696 fps against
 rem 188 and 119 with software rendering, touch-to-frame 7.1 ms against 13.4 ms.)
+rem install.ps1 has a UTF-8 BOM (Windows PowerShell 5.1 reads BOM-less scripts in the ANSI code page, and with 936
+rem the Chinese strings break the parse). A BOM left at the start of a string breaks [ScriptBlock]::Create and iex,
+rem so check that irm drops it, served the way raw.githubusercontent.com serves the script.
 echo == powershell
-powershell -NoProfile -Command "$s=[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('scripts\build-gfxstream.ps1')); 'first char U+{0:X4}' -f [int]$s[0]; try { [void][ScriptBlock]::Create($s); 'scriptblock with BOM ok' } catch { 'scriptblock with BOM failed: ' + $_.Exception.Message }; 'version ' + $PSVersionTable.PSVersion; 'culture ' + (Get-Culture).Name; 'ansi codepage ' + [Text.Encoding]::Default.CodePage"
+start "" /b python scripts\win-ci-serve.py scripts\install.ps1 47123
+ping -n 3 127.0.0.1 >nul
+powershell -NoProfile -Command "$s = irm http://127.0.0.1:47123/install.ps1; 'irm first char U+{0:X4}' -f [int]$s[0]; try { [void][ScriptBlock]::Create($s); 'irm then iex: parses' } catch { 'irm then iex: PARSE FAILED' }; 'version ' + $PSVersionTable.PSVersion + ', culture ' + (Get-Culture).Name + ', ansi codepage ' + [Text.Encoding]::Default.CodePage"
 echo == install -WithGpu
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Edition all -WithGpu
 echo INSTALL_EXIT=%ERRORLEVEL%

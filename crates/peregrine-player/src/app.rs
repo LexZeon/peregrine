@@ -150,7 +150,7 @@ pub fn main() {
     let code = match run(args) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("错误: {e:#}");
+            crate::notice::fatal(&format!("{e:#}"));
             1
         }
     };
