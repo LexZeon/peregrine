@@ -87,8 +87,10 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-call :cmpboot io0 PEREGRINE_IO_PERF 0
-call :cmpboot poll200 PEREGRINE_BLK_POLL_US 200
+call :cmpboot mmap0 PEREGRINE_DISK_MMAP 0
+call :cmpboot mmap1 PEREGRINE_DISK_MMAP 1
+call :cmpboot mmap2 PEREGRINE_DISK_MMAP 2
+call :cmpboot nohlt PEREGRINE_UNUSED 0 --cmdline nohlt
 exit /b 0
 
 :publish
@@ -100,13 +102,13 @@ git -C "%OUT%" -c user.name=peregrine-ci -c user.email=peregrine-ci@users.norepl
 git -C "%OUT%" push -q --force "%REMOTE%" HEAD:refs/heads/ci-logs/%COMPUTERNAME% >nul 2>&1
 exit /b 0
 
-rem call :cmpboot NAME VARIABLE VALUE  -- fresh-instance boot with VARIABLE=VALUE, print boot
+rem call :cmpboot NAME VARIABLE VALUE [BOOT ARGS]  -- fresh-instance boot with VARIABLE=VALUE, print boot
 rem timing, guest disk stats and the VMM's own disk counters.
 :cmpboot
 echo == boot %1
 set "INSTX=%LOCALAPPDATA%\Peregrine\instances\ci-%1"
 if exist "%INSTX%" rmdir /s /q "%INSTX%"
-start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
+start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; grep -E ' vda ' /proc/diskstats"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"

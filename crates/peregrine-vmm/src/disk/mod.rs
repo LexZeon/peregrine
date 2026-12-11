@@ -23,7 +23,7 @@ mod testutil;
 
 pub use composite::{CompositeDisk, Guid, Partition, PartitionInfo};
 pub use cow::{CowDisk, CowOptions};
-pub use file::FileDisk;
+pub use file::{FileDisk, Mapping};
 pub use sparse::SparseImage;
 
 /// 一段主机可直接访问的缓冲区。布局与 POSIX `struct iovec` 相同，可以原样交给内核。

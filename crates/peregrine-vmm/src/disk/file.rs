@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use super::{Disk, IoBuf};
+use super::{total_len, Disk, IoBuf};
 
 /// 直接用一个主机文件（raw 镜像）当磁盘。
 pub struct FileDisk {
@@ -72,6 +72,79 @@ impl Disk for FileDisk {
     }
 }
 
+/// 一个只读文件整个映射进本进程的地址空间。读变成一次内存拷贝：不进内核，也不经过
+/// 系统的文件缓存接口（Windows 的缓存管理器在几 GB 的文件里随机读，要反复建立映射视图）。
+///
+/// 映射期间文件不能被截短：被截掉的部分一读就是 SIGBUS / 访问违例。所以只给镜像目录里
+/// 只读的系统镜像用——本程序从不改它们，Windows 上被映射着的文件也删不掉、截不短。
+pub struct Mapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// 只读的映射，可以在线程间共享。
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    pub fn new(file: &File) -> io::Result<Mapping> {
+        let len = usize::try_from(file.metadata()?.len()).map_err(|_| io::Error::other("文件太大，映射不下"))?;
+        if len == 0 {
+            return Err(io::Error::other("空文件不用映射"));
+        }
+        let ptr = os::map_readonly(file, len)?;
+        Ok(Mapping { ptr, len })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY：映射在 self 活着期间一直有效、只读。
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// 告诉系统马上要读 `[offset, offset+len)`：一次把这些页备好，而不是读的时候逐页缺页。
+    pub fn prefetch(&self, offset: u64, len: usize) {
+        let Ok(offset) = usize::try_from(offset) else { return };
+        if offset >= self.len {
+            return;
+        }
+        let len = len.min(self.len - offset);
+        // SAFETY：范围在映射之内；这只是给系统的提示，不改内存。
+        unsafe { os::prefetch(self.ptr.add(offset), len) }
+    }
+
+    /// 从 `offset` 起依次填满各段缓冲区。
+    ///
+    /// # Safety
+    /// 每段缓冲区在调用期间必须是有效、可写的内存。
+    pub unsafe fn read_into(&self, offset: u64, bufs: &[IoBuf]) -> io::Result<()> {
+        let end = offset.checked_add(total_len(bufs)).ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        if end > self.len as u64 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut src = self.ptr.add(offset as usize);
+        for b in bufs {
+            std::ptr::copy_nonoverlapping(src, b.ptr, b.len);
+            src = src.add(b.len);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY：ptr/len 正是 map_readonly 给的那一段，之后不再用。
+        unsafe { os::unmap(self.ptr, self.len) }
+    }
+}
+
 /// 把一段主机侧的缓冲区读满 / 写完。只给打开镜像、落盘元数据这些冷路径用。
 pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     unsafe { os::rw_all(file, &[IoBuf { ptr: buf.as_mut_ptr(), len: buf.len() }], offset, false) }
@@ -93,6 +166,26 @@ mod os {
     /// APFS、ext4 等文件系统上，没写过的区域本来就不占空间，不需要额外标记。
     pub fn mark_sparse(_file: &File) -> io::Result<()> {
         Ok(())
+    }
+
+    pub fn map_readonly(file: &File, len: usize) -> io::Result<*mut u8> {
+        // SAFETY：只读、共享映射整个文件；描述符在调用期间有效（映射建好后不再依赖它）。
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(p.cast())
+    }
+
+    pub unsafe fn unmap(ptr: *mut u8, len: usize) {
+        libc::munmap(ptr.cast(), len);
+    }
+
+    pub unsafe fn prefetch(ptr: *mut u8, len: usize) {
+        // madvise 要求起点按页对齐。
+        let page = (libc::sysconf(libc::_SC_PAGESIZE) as usize).max(4096);
+        let start = ptr as usize & !(page - 1);
+        libc::madvise(start as *mut libc::c_void, len + (ptr as usize - start), libc::MADV_WILLNEED);
     }
 
     fn check(n: isize) -> Option<io::Result<usize>> {
@@ -195,6 +288,39 @@ mod os {
     }
 
     const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+
+    pub fn map_readonly(file: &File, len: usize) -> io::Result<*mut u8> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
+        let _ = len;
+        // SAFETY：句柄在 `file` 存活期间有效；大小填 0 表示整个文件。
+        let mapping = unsafe {
+            CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null())
+        };
+        if mapping.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+        let error = io::Error::last_os_error();
+        // 视图自己持有映射对象，句柄可以先关。
+        unsafe { CloseHandle(mapping) };
+        if view.Value.is_null() {
+            return Err(error);
+        }
+        Ok(view.Value.cast())
+    }
+
+    pub unsafe fn unmap(ptr: *mut u8, _len: usize) {
+        use windows_sys::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: ptr.cast() });
+    }
+
+    pub unsafe fn prefetch(ptr: *mut u8, len: usize) {
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let range = WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: ptr.cast(), NumberOfBytes: len };
+        PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+    }
 
     /// 让 NTFS 把这个文件当稀疏文件：没写过的区域不分配簇。
     pub fn mark_sparse(file: &File) -> io::Result<()> {
@@ -337,6 +463,30 @@ mod tests {
         let ro = FileDisk::open(&path, true).unwrap();
         assert!(ro.read_only());
         assert_eq!(read_vec(&ro, 512, 4), b"head");
+    }
+
+    #[test]
+    fn a_mapping_reads_the_same_bytes_as_the_file() {
+        let dir = TempDir::new("file-map");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, &data).unwrap();
+        let map = Mapping::new(&File::open(&path).unwrap()).unwrap();
+        assert_eq!(map.len(), data.len());
+        assert_eq!(map.as_slice(), &data[..]);
+        let (mut a, mut b) = (vec![0u8; 5000], vec![0u8; 70_001]);
+        let bufs = [IoBuf { ptr: a.as_mut_ptr(), len: a.len() }, IoBuf { ptr: b.as_mut_ptr(), len: b.len() }];
+        map.prefetch(12_345, 75_001);
+        unsafe { map.read_into(12_345, &bufs).unwrap() };
+        assert_eq!(a, data[12_345..17_345]);
+        assert_eq!(b, data[17_345..87_346]);
+        // 越过文件末尾要报错。
+        assert!(unsafe { map.read_into(data.len() as u64 - 4000, &bufs) }.is_err());
+        map.prefetch(u64::MAX, 10);
+        assert!(Mapping::new(&File::open(dir.path().join("empty")).or_else(|_| {
+            std::fs::write(dir.path().join("empty"), b"")?;
+            File::open(dir.path().join("empty"))
+        }).unwrap()).is_err());
     }
 
     #[test]

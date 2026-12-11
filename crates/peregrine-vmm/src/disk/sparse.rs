@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use super::cursor::Cursor;
-use super::file::{read_exact_at, rw_all};
+use super::file::{read_exact_at, rw_all, Mapping};
 use super::{check_range, invalid, total_len, write_denied, Disk, IoBuf};
 
 const MAGIC: u32 = 0xed26_ff3a;
@@ -45,6 +45,10 @@ struct Extent {
 /// 只读的 Android sparse 镜像，对外是展开后的 raw 盘。
 pub struct SparseImage {
     file: File,
+    /// 整个镜像文件的只读映射；有它就直接从映射里拷，不调 read。
+    map: Option<Mapping>,
+    /// 拷之前先让系统把这一段一次备好。
+    prefetch: bool,
     size: u64,
     /// 按展开后的偏移排序，首尾相接地覆盖 `[0, size)`，最后一项是哨兵。
     extents: Box<[Extent]>,
@@ -179,8 +183,29 @@ impl SparseImage {
             )));
         }
         extents.push(Extent { start: size, kind: Kind::End });
-        Ok(SparseImage { file, size, extents: extents.into_boxed_slice() })
+        let mut image = SparseImage { file, map: None, prefetch: false, size, extents: extents.into_boxed_slice() };
+        match mmap_mode() {
+            0 => {}
+            mode => {
+                if let Err(e) = image.map_file(mode == 2) {
+                    log::debug!("sparse 镜像映射不了（{e}），照常用读文件");
+                }
+            }
+        }
+        Ok(image)
     }
+
+    /// 改为从整个文件的只读映射里读。`prefetch`：每次读之前先让系统把那一段一次备好。
+    fn map_file(&mut self, prefetch: bool) -> io::Result<()> {
+        self.map = Some(Mapping::new(&self.file)?);
+        self.prefetch = prefetch;
+        Ok(())
+    }
+}
+
+/// `PEREGRINE_DISK_MMAP`：0 读文件，1 从映射里拷，2 先预取再从映射里拷（对照试验用）。
+fn mmap_mode() -> u8 {
+    std::env::var("PEREGRINE_DISK_MMAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 impl Disk for SparseImage {
@@ -208,7 +233,15 @@ impl Disk for SparseImage {
             match extent.kind {
                 Kind::Raw { file_offset } => {
                     let at = file_offset + within;
-                    cursor.take(len, |delta, iov| rw_all(&self.file, iov, at + delta, false))?;
+                    match &self.map {
+                        Some(map) => cursor.take(len, |delta, iov| {
+                            if self.prefetch {
+                                map.prefetch(at + delta, total_len(iov) as usize);
+                            }
+                            map.read_into(at + delta, iov)
+                        })?,
+                        None => cursor.take(len, |delta, iov| rw_all(&self.file, iov, at + delta, false))?,
+                    }
                 }
                 Kind::Fill(pattern) => cursor.fill(len, pattern, (within % 4) as usize)?,
                 Kind::Zero => cursor.zero(len)?,
@@ -324,6 +357,23 @@ mod tests {
         assert_eq!(read_vec(&disk, 0, expanded.len()), expanded);
         // 相邻的同类区段合并了：零、RAW、零、图样、RAW、RAW、图样、零，外加哨兵。
         assert_eq!(disk.extents.len(), 9);
+    }
+
+    #[test]
+    fn mapped_reads_match_file_reads() {
+        let dir = TempDir::new("sparse-map");
+        let (image, expanded) = sample();
+        let path = write(&dir, "s.img", &image);
+        for prefetch in [false, true] {
+            let mut disk = SparseImage::open(&path).unwrap();
+            disk.map_file(prefetch).unwrap();
+            assert_eq!(read_vec(&disk, 0, expanded.len()), expanded);
+            let size = expanded.len();
+            for boundary in (BLOCK..size).step_by(BLOCK) {
+                let (start, end) = (boundary.saturating_sub(513), (boundary + 4099).min(size));
+                assert_eq!(read_vec(&disk, start as u64, end - start), expanded[start..end], "{start}..{end}");
+            }
+        }
     }
 
     #[test]
