@@ -702,7 +702,7 @@ mod tests {
     #[test]
     fn msix_delivers_per_queue_messages_without_isr() {
         use crate::pci::msix::testing::RecordingMsi;
-        const DOORBELL: u64 = 0x0800_0040;
+        const DOORBELL: u64 = 0x0802_0040;
 
         let mem = GuestMemory::new(RAM, 1 << 20).unwrap();
         let sink = Arc::new(RecordingSink::default());
