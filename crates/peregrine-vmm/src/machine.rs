@@ -398,8 +398,17 @@ impl Machine {
         self.join();
     }
 
+    /// 等所有 vCPU 线程退出。只在已经请求停机之后调用。
     fn join(&self) {
         let handles: Vec<_> = self.threads.lock().unwrap().drain(..).collect();
+        // 「踢出客户机」的请求如果恰好落在 vCPU 线程检查完停机标志、还没进客户机的空档里，
+        // 有的后端会把它丢掉。所以在线程全部退出之前反复踢，而不是踢一次就死等。
+        let mut pause = Duration::from_micros(200);
+        while handles.iter().any(|h| !h.is_finished()) {
+            self.shared.vm.kick_all();
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
+        }
         for h in handles {
             let _ = h.join();
         }
@@ -427,32 +436,38 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
     drop(ready);
 
     let slot = &shared.cpus[index as usize];
+    // 有的后端（Windows 的 arm64）在 hypervisor 里处理 PSCI：从核一创建就停在「等待启动」，
+    // 客户机调 CPU_ON 时由 hypervisor 设好入口放行。这时从核直接进 run() 去等，
+    // 我们不能（也不需要）给它设寄存器，也收不到任何 PSCI 调用。
+    let started_by_hypervisor = shared.vm.caps().psci && index != 0;
     'power: loop {
-        // 等上电（启动核立刻就绪，其余核等 CPU_ON）。
-        let (entry, context) = {
-            let mut power = slot.power.lock().unwrap();
-            loop {
-                if shared.stopping.load(Ordering::SeqCst) {
-                    return;
+        if !started_by_hypervisor {
+            // 等上电（启动核立刻就绪，其余核等 CPU_ON）。
+            let (entry, context) = {
+                let mut power = slot.power.lock().unwrap();
+                loop {
+                    if shared.stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Power::Starting { entry, context } = *power {
+                        *power = Power::On;
+                        break (entry, context);
+                    }
+                    power = slot.cv.wait(power).unwrap();
                 }
-                if let Power::Starting { entry, context } = *power {
-                    *power = Power::On;
-                    break (entry, context);
+            };
+            let init = (|| {
+                vcpu.set_reg(Reg::Pc, entry)?;
+                vcpu.set_reg(Reg::X(0), context)?;
+                for r in 1..=3 {
+                    vcpu.set_reg(Reg::X(r), 0)?;
                 }
-                power = slot.cv.wait(power).unwrap();
+                vcpu.set_reg(Reg::Pstate, layout::PSTATE_EL1H_MASKED)
+            })();
+            if let Err(e) = init {
+                shared.request_exit(ExitReason::Error(format!("vcpu{index} 初始化寄存器失败: {e}")));
+                return;
             }
-        };
-        let init = (|| {
-            vcpu.set_reg(Reg::Pc, entry)?;
-            vcpu.set_reg(Reg::X(0), context)?;
-            for r in 1..=3 {
-                vcpu.set_reg(Reg::X(r), 0)?;
-            }
-            vcpu.set_reg(Reg::Pstate, layout::PSTATE_EL1H_MASKED)
-        })();
-        if let Err(e) = init {
-            shared.request_exit(ExitReason::Error(format!("vcpu{index} 初始化寄存器失败: {e}")));
-            return;
         }
 
         loop {
