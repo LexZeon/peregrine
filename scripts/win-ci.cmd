@@ -84,31 +84,30 @@ call :publish
 echo == bench
 %EXE% --instance "%INST%" bench
 echo BENCH_EXIT=%ERRORLEVEL%
-rem Same bench with N idle host cores kept busy at the lowest priority. Last run: 16 spinners halved
-rem touch-to-frame and nearly doubled software GLES, so host cores sinking into deep idle (and clocking down)
-rem is what slows the guest. Sweep N to find how few spinners buy most of that.
-for %%n in (2 4 8 16) do (
-  echo == bench host-spin %%n
-  %EXE% --instance "%INST%" bench --host-spin %%n
-)
+rem The bench above ran with the host boost on its default (auto: one lowest-priority spinner while the VM is
+rem busy and the machine is on AC power). Left alone, the VM should go idle and the boost switch itself off.
+ping -n 21 127.0.0.1 >nul
+echo == boost after 20 s idle
+%EXE% --instance "%INST%" info
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
+rem Same bench on a second fresh instance with the boost off: what the boost buys.
+echo == bench boost off
+set "INSTO=%LOCALAPPDATA%\Peregrine\instances\ci-boostoff"
+if exist "%INSTO%" rmdir /s /q "%INSTO%"
+start "" /b cmd /c "set PEREGRINE_HOST_BOOST=off&& %EXE% --instance "%INSTO%" boot --quiet --no-serial-logcat --timeout 900 > "%TEMP%\peregrine-boot-off.log" 2>&1"
+%EXE% --instance "%INSTO%" wait-boot --timeout 300
+%EXE% --instance "%INSTO%" bench
+%EXE% --instance "%INSTO%" stop
 echo == boot log
 ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-rem (Last run settled the others: write-through made a fresh boot 31 s instead of 8 s, skipping host flushes and
-rem pinning device threads changed nothing.)
+rem (Earlier runs settled the others: write-through made a fresh boot 31 s instead of 8 s, skipping host flushes
+rem and pinning device threads changed nothing, a guest that never WFIs boots 0.5 s faster but burns every core.)
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
-rem The VMM keeps N lowest-priority spinners on the host for the whole boot.
-call :cmpboot spin4 PEREGRINE_HOST_SPIN 4 --no-serial-logcat
-call :cmpboot spin16 PEREGRINE_HOST_SPIN 16 --no-serial-logcat
-rem Guest idles by spinning instead of WFI (burns every vCPU core; experiment only): the upper bound on what
-rem slow wakeups out of WFI cost.
-set "CI_CMDLINE=nohlt"
-call :cmpboot nohlt PEREGRINE_CI 1 --no-serial-logcat
-set "CI_CMDLINE="
+call :cmpboot boostoff PEREGRINE_HOST_BOOST off --no-serial-logcat
 exit /b 0
 
 :publish

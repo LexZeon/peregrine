@@ -259,6 +259,7 @@ mod server {
         pub stage: Arc<std::sync::atomic::AtomicU8>,
         /// 实际用的渲染方式（`"gfxstream"` 或 `"software"`）。
         pub gpu: &'static str,
+        pub boost: Arc<peregrine_hv::HostBoost>,
     }
 
     /// 开始监听。返回的 [`RunInfo`] 由调用方写进实例目录。
@@ -354,6 +355,14 @@ mod server {
                     "writes": p.writes, "write_ns": p.write_nanos,
                     "flushes": p.flushes, "flush_ns": p.flush_nanos,
                 });
+                let b = t.boost.status();
+                let boost = json!({
+                    "mode": b.mode.as_str(),
+                    "allowed": b.allowed,
+                    "active": b.active,
+                    "load": (b.load * 100.0).round() / 100.0,
+                    "active_secs": (b.active_time.as_secs_f64() * 10.0).round() / 10.0,
+                });
                 Ok((
                     json!({
                         "width": t.display.width(),
@@ -361,6 +370,7 @@ mod server {
                         "frames": t.display.generation(),
                         "adb": t.adb.map(|a| a.to_string()),
                         "gpu": t.gpu,
+                        "host_boost": boost,
                         "booted": stage >= crate::provision::STAGE_BOOTED,
                         "ready": stage >= crate::provision::STAGE_READY,
                         "pid": std::process::id(),

@@ -13,12 +13,17 @@ log.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 
+[target.'cfg(unix)'.dependencies]
+# 性能保持（boost.rs）读进程和线程的 CPU 时间。
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 # 只用来加载 WinHvPlatform.dll 和做主机自检；WHV 的结构体和常量在 whpx/abi 里手写
 # （windows-sys 里的 WHV 定义只有 x64 版，在 arm64 上是错的）。版本与 peregrine-vmm 对齐。
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

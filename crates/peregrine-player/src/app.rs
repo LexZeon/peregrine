@@ -62,6 +62,10 @@ struct Args {
     #[arg(long)]
     copy_frames: bool,
 
+    /// 性能保持：安卓忙时让电脑保持高性能状态。auto（Windows 上插着电时开）、on、off
+    #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
+    host_boost: String,
+
     /// 运行这么多秒后把画面存成 PNG 并退出（自动化测试用）
     #[arg(long, requires = "screenshot")]
     exit_after: Option<u64>,
@@ -186,6 +190,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     // 普通用户用不上串口里的 logcat，省下的陷出留给游戏。
     config.provision.serial_logcat = false;
     config.gpu_window = !args.copy_frames;
+    config.host_boost = args.host_boost.parse().map_err(anyhow::Error::msg)?;
     config.gpu = match args.gpu.as_str() {
         "gfxstream" => peregrine_runtime::GpuMode::Gfxstream { library: None },
         "software" => peregrine_runtime::GpuMode::Software,

@@ -70,6 +70,10 @@ pub struct BootArgs {
     /// software（客户机里用 CPU）。库默认和 peregrine 放在一起，也可以用 PEREGRINE_GFXSTREAM_LIB 指定
     #[arg(long, default_value = "auto", value_parser = ["auto", "gfxstream", "software"])]
     gpu: String,
+    /// 性能保持：安卓忙时让主机保持高性能状态，不被电源管理降频。auto（Windows 上插着电时开，其他系统不开）、
+    /// on（忙就开）、off
+    #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
+    host_boost: String,
 }
 
 fn save_png(frame: &Frame, path: &Path) -> Result<()> {
@@ -118,6 +122,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
         "software" => peregrine_runtime::GpuMode::Software,
         _ => peregrine_runtime::GpuMode::Auto,
     };
+    config.host_boost = args.host_boost.parse().map_err(anyhow::Error::msg)?;
     for item in &args.bootconfig {
         let (key, value) = item.split_once('=').with_context(|| format!("--bootconfig 的格式是 键=值：{item}"))?;
         config.bootconfig.push((key.to_string(), value.to_string()));

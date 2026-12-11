@@ -117,6 +117,9 @@ pub struct AndroidConfig {
     /// 有窗口要显示画面（播放器）：主机 GPU 渲染时让渲染器准备好直接画到窗口上，
     /// 画面不用每帧从显存读回再由 CPU 拷到窗口。
     pub gpu_window: bool,
+    /// 性能保持：虚拟机忙时不让主机的电源管理降频（见 `peregrine_hv::HostBoost`）。
+    /// 环境变量 `PEREGRINE_HOST_BOOST`（auto / on / off）优先。
+    pub host_boost: peregrine_hv::BoostMode,
 }
 
 /// 安卓的图形渲染方式。
@@ -161,6 +164,7 @@ impl AndroidConfig {
             extra_cmdline: String::new(),
             gpu: GpuMode::Auto,
             gpu_window: false,
+            host_boost: peregrine_hv::BoostMode::Auto,
         }
     }
 }
@@ -184,8 +188,9 @@ pub struct AndroidVm {
     pub control: RunInfo,
     /// 实际用的渲染方式：`"gfxstream"`（主机 GPU）或 `"software"`。
     pub gpu: &'static str,
+    /// 性能保持的状态。
+    pub boost: Arc<peregrine_hv::HostBoost>,
     _run_file: RunFile,
-    _spinners: Option<peregrine_hv::IdleSpinners>,
 }
 
 impl AndroidVm {
@@ -242,15 +247,12 @@ fn open_log(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
 
 /// 组装并启动。返回时虚拟机已经在跑，安卓进到桌面还需要一段时间。
 pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
-    // 对照试验：环境变量 PEREGRINE_HOST_SPIN=N 时虚拟机整个生命期里在主机上开 N 个最低优先级的空转线程。
-    let spinners = std::env::var("PEREGRINE_HOST_SPIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .map(peregrine_hv::IdleSpinners::start);
-    if let Some(s) = &spinners {
-        log::info!("主机上开着 {} 个最低优先级的空转线程（PEREGRINE_HOST_SPIN）", s.count());
-    }
+    let boost_mode = match std::env::var("PEREGRINE_HOST_BOOST") {
+        Ok(v) => v.parse().map_err(|e: String| anyhow::anyhow!("环境变量 PEREGRINE_HOST_BOOST：{e}"))?,
+        Err(_) => config.host_boost,
+    };
+    // 从开机就开始看：开机是最忙的时候。
+    let boost = Arc::new(peregrine_hv::HostBoost::start(boost_mode));
     let check = peregrine_hv::check_host();
     if !check.available {
         bail!(
@@ -430,6 +432,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         adb,
         stage: stage.clone(),
         gpu,
+        boost: boost.clone(),
     })
     .context("打开控制通道")?;
     control.write(&config.instance_dir).context("写 run.json")?;
@@ -455,8 +458,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         logs,
         control,
         gpu,
+        boost,
         _run_file: run_file,
-        _spinners: spinners,
     })
 }
 

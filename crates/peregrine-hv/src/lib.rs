@@ -12,6 +12,9 @@
 
 use std::time::Duration;
 
+mod boost;
+pub use boost::{BoostMode, BoostStatus, HostBoost};
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

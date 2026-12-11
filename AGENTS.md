@@ -115,6 +115,11 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 `--with-gpu` 构建，细节见 [docs/research/gpu.md](docs/research/gpu.md)。用显卡时播放器的画面由显卡直接画到窗口上；
 显示不对时给 `peregrine-player` 加 `--copy-frames` 换回由 CPU 拷贝画面。截图（`screenshot`、`--screenshot`）两种情况都能用。
 
+性能保持：`boot` 和 `peregrine-player` 默认 `--host-boost auto`。Windows 上安卓在忙、电脑插着电时，主机上开一个
+最低优先级的空转线程，不让电源管理把芯片降到省电状态；闲下来 3 秒后停掉。macOS 上实测没有区别，auto 不开。
+`on` 是忙了就开（不管电源和系统），`off` 是不开。现在的状态看 `info` 的 `host_boost`：
+`active` 是不是开着，`load` 是安卓最近用了几个核（不算空转线程），`active_secs` 是一共开了多久。
+
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到
 三百次左右；日志改用 `peregrine -i <实例> shell logcat -d` 取。
@@ -142,6 +147,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `PEREGRINE_BLK_POLL_US` | 200 | 磁盘工作线程处理完一批请求后原地等多少微秒再睡 |
 | `PEREGRINE_IO_HANDLES` | 8 | 仅 Windows：每个镜像文件多开几个句柄，让几个线程同时读写时不在同一个文件对象上排队，1..32 |
 | `PEREGRINE_IO_PERF` | — | 0 不提升设备线程的调度等级，2 像以前那样把设备线程也限定在性能核上（会和 vCPU 抢核） |
+| `PEREGRINE_HOST_BOOST` | auto | 同 `--host-boost`，优先于命令行参数 |
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
