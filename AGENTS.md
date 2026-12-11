@@ -67,7 +67,7 @@ peregrine doctor --json
 
 ## 启动和操作安卓
 
-Apple Silicon 的 Mac 上可以正常用。Windows 11 ARM64 上能启动到桌面并联网（桌面约 11 秒，Mac 约 4 秒，还在优化）；
+Apple Silicon 的 Mac 上可以正常用。Windows 11 ARM64 上能启动到桌面并联网（全新实例第一次开机到桌面约 8.5 秒，Mac 约 6 秒，还在优化）；
 Windows x64 还不能启动安卓。
 
 系统镜像用 AOSP 的 Cuttlefish 版（arm64 主机用 `aosp_cf_arm64_only_phone-userdebug`）。一条命令下载并解压

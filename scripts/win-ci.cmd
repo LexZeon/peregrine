@@ -87,10 +87,8 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-call :cmpboot iopin PEREGRINE_IO_PERF 2
-call :cmpboot iofree PEREGRINE_IO_PERF 1
-call :cmpboot iopin PEREGRINE_IO_PERF 2
-call :cmpboot iofree PEREGRINE_IO_PERF 1
+call :cmpboot a PEREGRINE_UNUSED 0
+call :cmpboot b PEREGRINE_UNUSED 0
 exit /b 0
 
 :publish
@@ -102,15 +100,23 @@ git -C "%OUT%" -c user.name=peregrine-ci -c user.email=peregrine-ci@users.norepl
 git -C "%OUT%" push -q --force "%REMOTE%" HEAD:refs/heads/ci-logs/%COMPUTERNAME% >nul 2>&1
 exit /b 0
 
-rem call :cmpboot NAME VARIABLE VALUE [BOOT ARGS]  -- fresh-instance boot with VARIABLE=VALUE, print boot
-rem timing, guest disk stats and the VMM's own disk counters.
+rem call :cmpboot NAME VARIABLE VALUE [BOOT ARGS]  -- boot a fresh instance with VARIABLE=VALUE,
+rem then boot the same instance a second time (what a user sees every day after the first boot).
+rem Prints boot timing, guest disk stats and the VMM's own counters for each.
 :cmpboot
-echo == boot %1
 set "INSTX=%LOCALAPPDATA%\Peregrine\instances\ci-%1"
 if exist "%INSTX%" rmdir /s /q "%INSTX%"
+echo == boot %1 fresh
+call :oneboot %1 %2 %3 %4 %5
+echo == boot %1 again
+call :oneboot %1 %2 %3 %4 %5
+exit /b 0
+
+:oneboot
 start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; grep -E ' vda ' /proc/diskstats"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
 %EXE% --instance "%INSTX%" stop
+ping -n 2 127.0.0.1 >nul
 exit /b 0
