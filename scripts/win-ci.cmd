@@ -87,8 +87,9 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-call :cmpboot msix PEREGRINE_MSIX 1
-call :cmpboot intx PEREGRINE_MSIX 0
+call :cmpboot h8 PEREGRINE_IO_HANDLES 8 --no-serial-logcat
+call :cmpboot h1 PEREGRINE_IO_HANDLES 1 --no-serial-logcat
+call :cmpboot logcat PEREGRINE_IO_HANDLES 8
 exit /b 0
 
 :publish
@@ -100,7 +101,7 @@ git -C "%OUT%" -c user.name=peregrine-ci -c user.email=peregrine-ci@users.norepl
 git -C "%OUT%" push -q --force "%REMOTE%" HEAD:refs/heads/ci-logs/%COMPUTERNAME% >nul 2>&1
 exit /b 0
 
-rem call :cmpboot NAME VARIABLE VALUE [BOOT ARGS]  -- boot a fresh instance with VARIABLE=VALUE,
+rem call :cmpboot NAME VARIABLE VALUE [BOOT ARGS, e.g. --no-serial-logcat]  -- boot a fresh instance with VARIABLE=VALUE,
 rem then boot the same instance a second time (what a user sees every day after the first boot).
 rem Prints boot timing, guest disk stats and the VMM's own counters for each.
 :cmpboot
@@ -113,7 +114,7 @@ call :oneboot %1 %2 %3 %4 %5
 exit /b 0
 
 :oneboot
-start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
+start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"

@@ -210,11 +210,13 @@ fn host_file_read_us() -> Result<f64> {
 /// 同一组偏移先读一遍不计时，保证都在系统的文件缓存里。开机时客户机读系统分区就是这个样子：
 /// 大文件、随机、块不小。Windows ARM64 上实测 28 微秒（Mac 9 微秒）；整个文件映射后再拷反而
 /// 更慢（39 微秒，先预取 44 微秒），所以磁盘后端还是读文件。
-fn host_image_read_us() -> Result<f64> {
+fn host_image_read_us() -> Result<ImageRead> {
     const BLOCK: usize = 128 << 10;
     const READS: usize = 1000;
+    const THREADS: usize = 4;
     let path = peregrine_runtime::paths::default_image_dir().context("找不到主目录")?.join("super.img");
-    let file = std::fs::File::open(&path).with_context(|| format!("打不开 {}", path.display()))?;
+    let open = || std::fs::File::open(&path).with_context(|| format!("打不开 {}", path.display()));
+    let file = open()?;
     let len = file.metadata()?.len() as usize;
     anyhow::ensure!(len > BLOCK * 16, "{} 太小", path.display());
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -226,30 +228,64 @@ fn host_image_read_us() -> Result<f64> {
             x as usize % (len / BLOCK - 1) * BLOCK
         })
         .collect();
-    let mut buf = vec![0u8; BLOCK];
-    let read = |buf: &mut [u8], offset: usize| -> Result<()> {
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(&file, buf, offset as u64)?;
-        #[cfg(windows)]
-        {
-            let mut done = 0;
-            while done < buf.len() {
-                let n = std::os::windows::fs::FileExt::seek_read(&file, &mut buf[done..], (offset + done) as u64)?;
-                anyhow::ensure!(n > 0, "读短了");
-                done += n;
-            }
+    // 依次读完 `offsets`，返回平均每次的微秒数。
+    let read_all = |file: &std::fs::File, offsets: &[usize]| -> Result<f64> {
+        let mut buf = vec![0u8; BLOCK];
+        let started = Instant::now();
+        for &offset in offsets {
+            read_exact_at(file, &mut buf, offset as u64)?;
         }
-        Ok(())
+        Ok(started.elapsed().as_secs_f64() * 1e6 / offsets.len() as f64)
     };
-    for &offset in &offsets {
-        read(&mut buf, offset)?;
+    read_all(&file, &offsets)?; // 先读一遍，确保都在系统缓存里
+    let single = read_all(&file, &offsets)?;
+    // 几个线程同时读（像磁盘的几个队列那样）：共用一个句柄，或者各自打开。
+    let parallel = |separate: bool| -> Result<f64> {
+        let per_thread = std::thread::scope(|s| {
+            let workers: Vec<_> = offsets
+                .chunks(READS / THREADS)
+                .map(|chunk| {
+                    s.spawn(|| -> Result<f64> {
+                        let own;
+                        let file = if separate {
+                            own = open()?;
+                            &own
+                        } else {
+                            &file
+                        };
+                        read_all(file, chunk)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().expect("读盘线程崩了")).collect::<Result<Vec<f64>>>()
+        })?;
+        Ok(per_thread.iter().sum::<f64>() / per_thread.len() as f64)
+    };
+    Ok(ImageRead { single, shared: parallel(false)?, separate: parallel(true)? })
+}
+
+/// 在 super.img 里随机读 128 KiB，每次的微秒数。
+struct ImageRead {
+    single: f64,
+    /// 4 个线程同时读，共用一个句柄。
+    shared: f64,
+    /// 4 个线程同时读，各自打开文件。
+    separate: f64,
+}
+
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)?;
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[done..], offset + done as u64)?;
+            anyhow::ensure!(n > 0, "读短了");
+            done += n;
+        }
     }
-    let per_read = |started: Instant| started.elapsed().as_secs_f64() * 1e6 / READS as f64;
-    let started = Instant::now();
-    for &offset in &offsets {
-        read(&mut buf, offset)?;
-    }
-    Ok(per_read(started))
+    Ok(())
 }
 
 /// 客户机里所有虚拟磁盘累计的（读完成次数，读花的毫秒），来自 /proc/diskstats。
@@ -422,7 +458,9 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "host_cpu_ms": host.map(|(before, _)| round(before, 0)),
         "host_cpu_ms_high_qos": host.map(|(_, after)| round(after, 0)),
         "host_file_read_us": host_read.map(|us| round(us, 1)),
-        "host_image_read_us": image_read.map(|us| round(us, 1)),
+        "host_image_read_us": image_read.as_ref().map(|r| round(r.single, 1)),
+        "host_image_read_4t_shared_us": image_read.as_ref().map(|r| round(r.shared, 1)),
+        "host_image_read_4t_separate_us": image_read.as_ref().map(|r| round(r.separate, 1)),
         "host_chase_ns": host_chase.map(|ns| round(ns, 0)),
         "guest_compute_ms": probe.as_ref().map(|p| p["compute_ms"].clone()),
         "guest_chase_ns": probe.as_ref().map(|p| p["chase_ns"].clone()),
@@ -485,6 +523,11 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
     );
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("主机读系统镜像  每次 {} 微秒（super.img 里随机读 128 KiB，在系统缓存里）", show("host_image_read_us"));
+    println!(
+        "主机并发读镜像  4 个线程同时读：共用一个句柄每次 {} 微秒，各开各的句柄 {} 微秒",
+        show("host_image_read_4t_shared_us"),
+        show("host_image_read_4t_separate_us")
+    );
     println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));
     println!("陷出往返        {} 微秒（其中 VMM 处理 {} 微秒）", show("exit_round_trip_us"), show("exit_vmm_us"));
     println!("内存写入        首次 {} MiB/s，再次 {} MiB/s（256 MiB）", show("mem_first_touch_mib_s"), show("mem_rewrite_mib_s"));

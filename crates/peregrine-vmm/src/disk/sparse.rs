@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use super::cursor::Cursor;
-use super::file::{read_exact_at, rw_all};
+use super::file::{read_exact_at, rw_all, HostFile};
 use super::{check_range, invalid, total_len, write_denied, Disk, IoBuf};
 
 const MAGIC: u32 = 0xed26_ff3a;
@@ -44,7 +44,7 @@ struct Extent {
 
 /// 只读的 Android sparse 镜像，对外是展开后的 raw 盘。
 pub struct SparseImage {
-    file: File,
+    file: HostFile,
     size: u64,
     /// 按展开后的偏移排序，首尾相接地覆盖 `[0, size)`，最后一项是哨兵。
     extents: Box<[Extent]>,
@@ -75,7 +75,7 @@ impl SparseImage {
     }
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<SparseImage> {
-        let file = File::open(path)?;
+        let file = HostFile::new(File::open(path)?, false);
         let file_len = file.metadata()?.len();
         let mut header = [0u8; FILE_HEADER_LEN];
         if file_len < header.len() as u64 {

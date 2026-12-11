@@ -35,14 +35,13 @@
 //! 里落盘了；还是 0 的位回退到基础镜像，相当于丢掉了客户机还没 flush 的写入——这正是
 //! 带写缓存的磁盘在掉电时允许的行为。
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::cursor::Cursor;
-use super::file::{self, open_sparse, read_exact_at, rw_all, write_all_at};
+use super::file::{self, open_sparse, read_exact_at, rw_all, write_all_at, HostFile};
 use super::{align_up, check_range, crc32, invalid, total_len, Disk, IoBuf};
 
 const MAGIC: [u8; 8] = *b"PGRNCOW\0";
@@ -83,7 +82,7 @@ struct Alloc {
 
 pub struct CowDisk {
     base: Arc<dyn Disk>,
-    overlay: File,
+    overlay: HostFile,
     size: u64,
     /// log2(簇大小)。
     shift: u32,
@@ -160,7 +159,7 @@ impl CowDisk {
         let file_len = fresh.data_off.checked_add(size).ok_or_else(|| fail("盘太大".into()))?;
 
         // 新文件直接建成最终长度的稀疏文件，这时里面全是零。
-        let overlay = open_sparse(path, file_len)?;
+        let overlay = HostFile::new(open_sparse(path, file_len)?, true);
         let actual_len = overlay.metadata()?.len();
         let mut first = [0u8; BITMAP_OFFSET as usize];
         let have = actual_len.min(BITMAP_OFFSET) as usize;

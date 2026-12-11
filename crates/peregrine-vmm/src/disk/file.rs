@@ -2,20 +2,70 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::ops::Deref;
 use std::path::Path;
 
 use super::{Disk, IoBuf};
 
+/// 磁盘后端打开的一个主机文件。冷路径（元数据、改长度）直接当 [`File`] 用。
+///
+/// Windows 上同步打开的句柄，每次读写都要先拿这个文件对象的锁：几个 IO 线程在同一个句柄上
+/// 读写，实际是排着队一个个做。所以 Windows 上再用 `ReOpenFile` 给同一个文件开几个独立的
+/// 文件对象（「车道」），每个 IO 线程固定走其中一条。数据都在同一份系统缓存里，
+/// 从哪个句柄读写都一样。环境变量 `PEREGRINE_IO_HANDLES` 设车道数（默认 8，1 = 只用一个句柄）。
+/// 其它系统的 pread / pwrite 本来就不加锁，只用一个句柄。
+pub(crate) struct HostFile {
+    file: File,
+    #[cfg(windows)]
+    lanes: Box<[File]>,
+}
+
+impl HostFile {
+    pub(crate) fn new(file: File, writable: bool) -> HostFile {
+        #[cfg(windows)]
+        {
+            let lanes = (1..os::lane_count()).map_while(|_| os::reopen(&file, writable)).collect();
+            HostFile { file, lanes }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = writable;
+            HostFile { file }
+        }
+    }
+
+    /// 当前线程该用的句柄。
+    #[inline]
+    fn lane(&self) -> &File {
+        #[cfg(windows)]
+        {
+            let i = os::thread_lane() % (self.lanes.len() + 1);
+            if i > 0 {
+                return &self.lanes[i - 1];
+            }
+        }
+        &self.file
+    }
+}
+
+impl Deref for HostFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
 /// 直接用一个主机文件（raw 镜像）当磁盘。
 pub struct FileDisk {
-    file: File,
+    file: HostFile,
     size: u64,
     read_only: bool,
 }
 
 impl FileDisk {
     pub fn open(path: impl AsRef<Path>, read_only: bool) -> io::Result<FileDisk> {
-        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
+        let file = HostFile::new(OpenOptions::new().read(true).write(!read_only).open(path)?, !read_only);
         let size = file.metadata()?.len();
         Ok(FileDisk { file, size, read_only })
     }
@@ -25,7 +75,7 @@ impl FileDisk {
     /// 给 `userdata`、`metadata`、`misc` 这类「出厂是空的、由安卓自己格式化」的分区用。
     /// 已经存在的文件原样打开、不改大小：里面是用户的数据，尺寸以文件为准。
     pub fn open_or_create(path: impl AsRef<Path>, size: u64) -> io::Result<FileDisk> {
-        let file = open_sparse(path.as_ref(), size)?;
+        let file = HostFile::new(open_sparse(path.as_ref(), size)?, true);
         let size = file.metadata()?.len();
         Ok(FileDisk { file, size, read_only: false })
     }
@@ -73,15 +123,27 @@ impl Disk for FileDisk {
 }
 
 /// 把一段主机侧的缓冲区读满 / 写完。只给打开镜像、落盘元数据这些冷路径用。
-pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    unsafe { os::rw_all(file, &[IoBuf { ptr: buf.as_mut_ptr(), len: buf.len() }], offset, false) }
+pub(crate) fn read_exact_at(file: &HostFile, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    unsafe { rw_all(file, &[IoBuf { ptr: buf.as_mut_ptr(), len: buf.len() }], offset, false) }
 }
 
-pub(crate) fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
-    unsafe { os::rw_all(file, &[IoBuf { ptr: buf.as_ptr().cast_mut(), len: buf.len() }], offset, true) }
+pub(crate) fn write_all_at(file: &HostFile, buf: &[u8], offset: u64) -> io::Result<()> {
+    unsafe { rw_all(file, &[IoBuf { ptr: buf.as_ptr().cast_mut(), len: buf.len() }], offset, true) }
 }
 
-pub(crate) use os::{flush, rw_all};
+/// 在 `offset` 处把 `bufs` 依次读满或写完。
+///
+/// # Safety
+/// 每个 [`IoBuf`] 在调用期间都必须指向有效、可写（读时）的内存。
+#[inline]
+pub(crate) unsafe fn rw_all(file: &HostFile, bufs: &[IoBuf], offset: u64, write: bool) -> io::Result<()> {
+    os::rw_all(file.lane(), bufs, offset, write)
+}
+
+/// 见各平台的 `os::flush`。刷的是整个文件在系统缓存里的数据，和用哪个句柄写的无关。
+pub(crate) fn flush(file: &HostFile) -> io::Result<()> {
+    os::flush(&file.file)
+}
 
 #[cfg(unix)]
 mod os {
@@ -195,6 +257,47 @@ mod os {
     }
 
     const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReOpenFile(original: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    /// 和 Rust 标准库打开文件时的默认共享方式一样，新句柄才能和已有的句柄共存。
+    const SHARE_ALL: u32 = 1 | 2 | 4;
+
+    pub fn lane_count() -> usize {
+        static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *COUNT.get_or_init(|| {
+            std::env::var("PEREGRINE_IO_HANDLES").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 32)
+        })
+    }
+
+    /// 给同一个文件再开一个独立的文件对象。失败（比如共享方式不允许）就少一条车道，不算错误。
+    pub fn reopen(file: &File, writable: bool) -> Option<File> {
+        use std::os::windows::io::FromRawHandle;
+        let access = GENERIC_READ | if writable { GENERIC_WRITE } else { 0 };
+        // SAFETY：`file` 的句柄在调用期间有效；返回的是一个新句柄，交给 File 管理关闭。
+        let handle = unsafe { ReOpenFile(file.as_raw_handle().cast(), access, SHARE_ALL, 0) };
+        if handle.is_null() || handle as isize == -1 {
+            log::debug!("ReOpenFile 失败：{}", io::Error::last_os_error());
+            return None;
+        }
+        Some(unsafe { File::from_raw_handle(handle.cast()) })
+    }
+
+    /// 当前线程的车道号：每个线程第一次用时领一个递增的序号。
+    #[inline]
+    pub fn thread_lane() -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::thread_local! {
+            static LANE: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        LANE.with(|lane| *lane)
+    }
 
 
     /// 让 NTFS 把这个文件当稀疏文件：没写过的区域不分配簇。
@@ -343,7 +446,7 @@ mod tests {
     #[test]
     fn host_buffer_helpers_round_trip() {
         let dir = TempDir::new("file-helpers");
-        let file = open_sparse(&dir.path().join("f.bin"), 8192).unwrap();
+        let file = HostFile::new(open_sparse(&dir.path().join("f.bin"), 8192).unwrap(), true);
         write_all_at(&file, b"peregrine", 4090).unwrap();
         let mut buf = [0u8; 9];
         read_exact_at(&file, &mut buf, 4090).unwrap();
@@ -351,6 +454,31 @@ mod tests {
         // 读到文件末尾之外要报错，而不是悄悄返回一半。
         let mut past = [0u8; 16];
         assert!(read_exact_at(&file, &mut past, 8190).is_err());
+        flush(&file).unwrap();
+    }
+
+    #[test]
+    fn every_thread_sees_the_same_file() {
+        let dir = TempDir::new("file-lanes");
+        let file = HostFile::new(open_sparse(&dir.path().join("f.bin"), 1 << 20).unwrap(), true);
+        // 几个线程各自写一段（各走各的车道），再互相读对方写的。
+        std::thread::scope(|s| {
+            for t in 0..6u8 {
+                let file = &file;
+                s.spawn(move || write_all_at(file, &[t + 1; 4096], t as u64 * 4096).unwrap());
+            }
+        });
+        std::thread::scope(|s| {
+            for t in 0..6u8 {
+                let file = &file;
+                s.spawn(move || {
+                    let other = (t + 3) % 6;
+                    let mut buf = [0u8; 4096];
+                    read_exact_at(file, &mut buf, other as u64 * 4096).unwrap();
+                    assert!(buf.iter().all(|&b| b == other + 1));
+                });
+            }
+        });
         flush(&file).unwrap();
     }
 }
