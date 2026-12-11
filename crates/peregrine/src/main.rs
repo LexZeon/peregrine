@@ -5,6 +5,8 @@ mod boot;
 mod bench;
 mod ctl;
 mod doctor;
+#[cfg(target_arch = "aarch64")]
+mod hvbench;
 mod image;
 mod logger;
 mod mcp;
@@ -53,6 +55,10 @@ enum Command {
     Bench(bench::BenchArgs),
     /// 以 MCP 服务的形式运行（标准输入输出），让 AI agent 直接操作安卓
     Mcp,
+    /// 不进客户机，量 hypervisor 的寄存器读写和发中断各要多久（开发用）
+    #[cfg(target_arch = "aarch64")]
+    #[command(hide = true)]
+    HvBench,
     #[command(flatten)]
     Ctl(ctl::Ctl),
 }
@@ -69,6 +75,8 @@ fn main() {
         Command::Image { command } => image::run(command),
         Command::Bench(args) => bench::run(cli.target, args),
         Command::Mcp => mcp::run(cli.target),
+        #[cfg(target_arch = "aarch64")]
+        Command::HvBench => hvbench::run(),
         Command::Ctl(command) => ctl::run(cli.target, command),
     };
     let code = match result {

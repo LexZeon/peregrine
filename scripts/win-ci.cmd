@@ -44,6 +44,9 @@ echo == doctor
 %EXE% doctor
 echo DOCTOR_EXIT=%ERRORLEVEL%
 %EXE% doctor --json
+echo == hv-bench
+%EXE% hv-bench
+echo HVBENCH_EXIT=%ERRORLEVEL%
 exit /b 0
 
 :test
@@ -60,7 +63,8 @@ echo == boot
 rem A fresh instance every time, so one run cannot be affected by what an earlier one left behind.
 if exist "%INST%" rmdir /s /q "%INST%"
 set PEREGRINE_MMIO_PROFILE=1
-start "" /b cmd /c "%EXE% -v --instance "%INST%" boot --quiet --no-serial-logcat --timeout 900 --stats > "%TEMP%\peregrine-boot.log" 2>&1"
+rem PEREGRINE_MMIO_PROFILE: the --stats summary at the end also lists the 30 busiest MMIO addresses.
+start "" /b cmd /c "set PEREGRINE_MMIO_PROFILE=1&& %EXE% -v --instance "%INST%" boot --quiet --no-serial-logcat --timeout 900 --stats > "%TEMP%\peregrine-boot.log" 2>&1"
 set PEREGRINE_MMIO_PROFILE=
 %EXE% --instance "%INST%" wait-boot --timeout 300
 echo WAITBOOT_EXIT=%ERRORLEVEL%
@@ -87,10 +91,8 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-call :cmpboot base PEREGRINE_BLK_POLL_US 200 --no-serial-logcat
+call :cmpboot poll200 PEREGRINE_BLK_POLL_US 200 --no-serial-logcat
 call :cmpboot poll1000 PEREGRINE_BLK_POLL_US 1000 --no-serial-logcat
-rem Last: if WHP does not treat every assert as an edge, interrupts get lost and this boot hangs.
-call :cmpboot assert PEREGRINE_WHPX_EDGE assert --no-serial-logcat
 exit /b 0
 
 :publish
@@ -103,21 +105,26 @@ git -C "%OUT%" push -q --force "%REMOTE%" HEAD:refs/heads/ci-logs/%COMPUTERNAME%
 exit /b 0
 
 rem call :cmpboot NAME VARIABLE VALUE [BOOT ARGS, e.g. --no-serial-logcat]  -- boot a fresh instance with VARIABLE=VALUE,
-rem then boot the same instance a second time (what a user sees every day after the first boot).
+rem then boot the same instance three more times (what a user sees every day after the first boot;
+rem three because one boot on a machine somebody is using is too noisy to compare).
 rem Prints boot timing, guest disk stats and the VMM's own counters for each.
 :cmpboot
 set "INSTX=%LOCALAPPDATA%\Peregrine\instances\ci-%1"
 if exist "%INSTX%" rmdir /s /q "%INSTX%"
 echo == boot %1 fresh
 call :oneboot %1 %2 %3 %4 %5
-echo == boot %1 again
-call :oneboot %1 %2 %3 %4 %5
+for %%n in (1 2 3) do (
+  echo == boot %1 again %%n
+  call :oneboot %1 %2 %3 %4 %5
+)
 exit /b 0
 
 :oneboot
-start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
+start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --cmdline log_buf_len=4M --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_|sf_stop_bootanim' | cut -c19-110; getprop | grep -E 'ro.boottime.(init|vold|zygote|adbd)]'; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
+rem Full kernel log with timestamps (the big buffer keeps it from wrapping); the second boot of a pair overwrites the first.
+%EXE% --instance "%INSTX%" shell dmesg > "%OUT%\dmesg-%1.txt"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
 %EXE% --instance "%INSTX%" stop
 ping -n 2 127.0.0.1 >nul
