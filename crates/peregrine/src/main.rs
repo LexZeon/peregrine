@@ -99,5 +99,5 @@ fn main() {
         }
     };
     term::restore();
-    std::process::exit(code);
+    peregrine_vmm::gfxstream::exit(code);
 }

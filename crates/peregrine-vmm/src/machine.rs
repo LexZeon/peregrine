@@ -23,7 +23,7 @@ use crate::pci::{self, PciHost};
 use crate::sampler::{PcSampleConfig, PcSampler};
 use crate::virtio::mmio::VirtioMmio;
 use crate::virtio::pci::VirtioPci;
-use crate::virtio::VirtioDevice;
+use crate::virtio::{GuestMapper, VirtioDevice};
 #[cfg(windows)]
 use crate::wake::Wake;
 use crate::wake::Doorbells;
@@ -334,11 +334,22 @@ impl Machine {
         }
         let pci_slots = assign_pci_slots(&transports)?;
         let has_pci = pci_slots.iter().any(Option::is_some);
+        // 有 PCI 设备要共享内存区时才开 64 位窗口：客户机物理地址空间因此变大，
+        // 虚拟化层可能要用更宽的 IPA。
+        let has_mmio64 =
+            cfg.virtio.iter().zip(&pci_slots).any(|(v, slot)| slot.is_some() && v.device.shared_memory().is_some());
 
         let mem = GuestMemory::new(layout::RAM_BASE, cfg.mem_size as usize)?;
+        if has_mmio64 && mem.end() > layout::PCI_MMIO64_BASE {
+            return Err(MachineError::Config(format!(
+                "内存太大：有 GPU 共享内存区时客户机内存最多 {} MiB",
+                (layout::PCI_MMIO64_BASE - layout::RAM_BASE) >> 20
+            )));
+        }
+        let max_guest_addr = if has_mmio64 { layout::PCI_MMIO64_BASE + layout::PCI_MMIO64_SIZE } else { mem.end() };
         let vm = Vm::new(&VmConfig {
             vcpu_count: cfg.cpus,
-            max_guest_addr: mem.end(),
+            max_guest_addr,
             gic_dist_base: layout::GIC_DIST_BASE,
             gic_redist_base: layout::GIC_REDIST_BASE,
         })?;
@@ -393,6 +404,8 @@ impl Machine {
         bus.insert(layout::RTC_BASE, layout::RTC_SIZE, Arc::new(Pl031::new()))?;
 
         let doorbells = doorbells_for(&vm);
+        let mapper: Option<Arc<dyn GuestMapper>> =
+            has_mmio64.then(|| Arc::new(VmMapper(Arc::downgrade(&vm))) as Arc<dyn GuestMapper>);
         let mut slots = Vec::new();
         let mut pci_host = None;
         for (VirtioConfig { device, .. }, pci_slot) in cfg.virtio.into_iter().zip(pci_slots) {
@@ -410,12 +423,18 @@ impl Machine {
                         let lines = std::array::from_fn(|i| {
                             IrqLine::new(sink.clone(), spi_intid(layout::PCI_FIRST_SPI + i as u32))
                         });
-                        PciHost::new(layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE, lines)
+                        let host = PciHost::new(layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE, lines);
+                        if has_mmio64 {
+                            host.with_window64(layout::PCI_MMIO64_BASE, layout::PCI_MMIO64_SIZE)
+                        } else {
+                            host
+                        }
                     });
                     log::debug!("virtio 设备（类型 {}）挂在 PCI 00:{slot:02x}.0", device.device_type());
                     let transport = Arc::new(
                         VirtioPci::new(device, mem.clone(), host.intx(slot)?, msi.clone())
-                            .with_doorbells(doorbells.clone()),
+                            .with_doorbells(doorbells.clone())
+                            .with_mapper(mapper.clone()),
                     );
                     host.add_device(slot, transport.config_space(), transport)?;
                 }
@@ -425,6 +444,9 @@ impl Machine {
             let regions = host.into_regions();
             bus.insert(layout::PCI_ECAM_BASE, layout::PCI_ECAM_SIZE, regions.ecam)?;
             bus.insert(layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE, regions.window)?;
+            if let Some(window64) = regions.window64 {
+                bus.insert(layout::PCI_MMIO64_BASE, layout::PCI_MMIO64_SIZE, window64)?;
+            }
         }
 
         // 内核、initrd、设备树。
@@ -450,6 +472,7 @@ impl Machine {
             gic,
             virtio: &slots,
             pci: has_pci,
+            pci_mmio64: has_mmio64,
             msi: msi_frame,
             rng_seed,
             kaslr_seed: u64::from_le_bytes(kaslr),
@@ -589,6 +612,37 @@ impl Machine {
         for h in handles {
             let _ = h.join();
         }
+    }
+}
+
+/// 用虚拟化层的内存映射实现 [`GuestMapper`]。拿弱引用：设备活得可能比虚拟机久（关机时）。
+struct VmMapper(std::sync::Weak<Vm>);
+
+impl GuestMapper for VmMapper {
+    unsafe fn map(&self, gpa: u64, host: *mut u8, len: usize) -> Result<(), String> {
+        let vm = self.0.upgrade().ok_or("虚拟机已经关了")?;
+        vm.map_memory(gpa, host, len, MemPerm { read: true, write: true, exec: false }).map_err(|e| e.to_string())
+    }
+
+    fn unmap(&self, gpa: u64, len: usize) -> Result<(), String> {
+        let vm = self.0.upgrade().ok_or("虚拟机已经关了")?;
+        vm.unmap_memory(gpa, len).map_err(|e| e.to_string())
+    }
+
+    fn granule(&self) -> u64 {
+        host_page_size()
+    }
+}
+
+/// 主机的页大小：Apple Silicon 的 macOS 是 16 KiB，Windows 是 4 KiB。
+fn host_page_size() -> u64 {
+    #[cfg(unix)]
+    {
+        (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64
+    }
+    #[cfg(not(unix))]
+    {
+        4096
     }
 }
 

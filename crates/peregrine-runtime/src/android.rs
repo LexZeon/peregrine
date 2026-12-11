@@ -8,10 +8,11 @@ use anyhow::{bail, Context, Result};
 use peregrine_image::cuttlefish::{self, BootParams};
 use peregrine_vmm::arch::aarch64::layout;
 use peregrine_vmm::display::Display;
+use peregrine_vmm::gfxstream;
 use peregrine_vmm::machine::{Machine, MachineConfig, VirtioConfig};
 use peregrine_vmm::virtio::blk::Blk;
 use peregrine_vmm::virtio::console::{Console, ConsoleInput};
-use peregrine_vmm::virtio::gpu::Gpu;
+use peregrine_vmm::virtio::gpu::{Accel, Gpu};
 use peregrine_vmm::virtio::input::{Keyboard, TouchScreen};
 use peregrine_vmm::net::{Nat, NatConfig};
 use peregrine_vmm::virtio::net::Net;
@@ -111,6 +112,21 @@ pub struct AndroidConfig {
     pub bootconfig: Vec<(String, String)>,
     /// 追加的内核参数。
     pub extra_cmdline: String,
+    /// 安卓的图形怎么渲染。
+    pub gpu: GpuMode,
+}
+
+/// 安卓的图形渲染方式。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GpuMode {
+    /// 找得到 gfxstream 的库就用主机 GPU，找不到或初始化失败就退回软件渲染。
+    #[default]
+    Auto,
+    /// 客户机里用 CPU 渲染（SwiftShader），只需要 2D 显示。兼容性最好，但游戏跑不动。
+    Software,
+    /// 主机 GPU 渲染：客户机的 Vulkan（以及跑在 Vulkan 上的 GLES）经 virtio-gpu 交给
+    /// gfxstream。需要 `libgfxstream_backend`（`library` 为 `None` 时按默认位置找）。
+    Gfxstream { library: Option<PathBuf> },
 }
 
 /// 默认给安卓几个核：主机逻辑核的一半，至少 2 个、最多 8 个（给主机留一半：界面、
@@ -140,6 +156,7 @@ impl AndroidConfig {
             provision: Provision::default(),
             bootconfig: Vec::new(),
             extra_cmdline: String::new(),
+            gpu: GpuMode::Auto,
         }
     }
 }
@@ -161,6 +178,8 @@ pub struct AndroidVm {
     pub logs: Vec<PathBuf>,
     /// 控制通道的地址和口令；同样的内容写在实例目录的 `run.json` 里，虚拟机销毁时删掉。
     pub control: RunInfo,
+    /// 实际用的渲染方式：`"gfxstream"`（主机 GPU）或 `"software"`。
+    pub gpu: &'static str,
     _run_file: RunFile,
 }
 
@@ -260,6 +279,44 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     params.set_bootconfig("androidboot.vsock_lights_cid", GUEST_CID.to_string());
     // Thread 网络服务要求一个大于 0 的节点号（官方用实例序号）。
     params.set_bootconfig("androidboot.openthread_node_id", "1");
+    let renderer = |library: Option<PathBuf>| {
+        gfxstream::renderer(&gfxstream::Options {
+            library,
+            flags: gfxstream::RENDERER_USE_VK,
+            width: config.width,
+            height: config.height,
+        })
+    };
+    let renderer = match &config.gpu {
+        GpuMode::Software => None,
+        GpuMode::Gfxstream { library } => Some(
+            renderer(library.clone()).map_err(|e| anyhow::anyhow!("主机 GPU 渲染器（gfxstream）初始化失败：{e}"))?,
+        ),
+        GpuMode::Auto if gfxstream::default_library().is_file() => match renderer(None) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log::warn!("主机 GPU 渲染器初始化失败，改用软件渲染：{e}");
+                None
+            }
+        },
+        GpuMode::Auto => None,
+    };
+    let accel = match renderer {
+        None => None,
+        Some(renderer) => {
+            log::info!("主机 GPU 渲染：{}", renderer.path.display());
+            // 客户机的 GLES 仍用 ANGLE，只是它下面的 Vulkan 从 CPU 实现（pastel）换成 gfxstream 的
+            // 编码器（ranchu）：主机只需要 Vulkan，macOS 上没有可用的主机 GLES。
+            // 和 Cuttlefish 官方 gfxstream_guest_angle 模式的参数一致。
+            params.set_bootconfig("androidboot.hardware.vulkan", "ranchu");
+            params.set_bootconfig("androidboot.cpuvulkan.version", "0");
+            params.set_bootconfig("androidboot.hardware.gltransport", "virtio-gpu-asg");
+            Some(Accel {
+                renderer,
+                capsets: vec![gfxstream::CAPSET_GFXSTREAM_VULKAN, gfxstream::CAPSET_GFXSTREAM_COMPOSER],
+            })
+        }
+    };
     for (key, value) in &config.bootconfig {
         params.set_bootconfig(key.clone(), value.clone());
     }
@@ -273,9 +330,16 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     let (keyboard_device, keyboard) = Keyboard::new();
     let (vsock_device, vsock) = Vsock::new(GUEST_CID);
 
+    let gpu = if accel.is_some() { "gfxstream" } else { "software" };
     let mut devices: Vec<(u8, Box<dyn VirtioDevice>)> = vec![
         (SLOT_DISK, Box::new(Blk::new(plan.disk.clone(), "peregrine-system"))),
-        (SLOT_GPU, Box::new(Gpu::new(display.clone()))),
+        (
+            SLOT_GPU,
+            Box::new(match accel {
+                Some(accel) => Gpu::accelerated(display.clone(), accel),
+                None => Gpu::new(display.clone()),
+            }),
+        ),
         (SLOT_TOUCH, Box::new(touch_device)),
         (SLOT_KEYBOARD, Box::new(keyboard_device)),
         (SLOT_VSOCK, Box::new(vsock_device)),
@@ -347,6 +411,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         sensors: sensors.clone(),
         adb,
         stage: stage.clone(),
+        gpu,
     })
     .context("打开控制通道")?;
     control.write(&config.instance_dir).context("写 run.json")?;
@@ -361,7 +426,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         provision::spawn(provision, Arc::downgrade(&machine), adb, stage).context("启动开机整备线程")?;
     }
 
-    Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, _run_file: run_file })
+    Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, gpu, _run_file: run_file })
 }
 
 /// 排查性能用：环境变量 `PEREGRINE_PC_SAMPLE_US` 设成采样间隔（微秒）时，开机后定时采样

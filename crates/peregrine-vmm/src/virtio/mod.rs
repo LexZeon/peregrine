@@ -181,11 +181,40 @@ pub struct Activation {
     pub irq: VirtioIrq,
     /// 协商后的特性位。
     pub features: u64,
+    /// 设备声明了共享内存区（[`VirtioDevice::shared_memory`]）、传输层也支持时才有。
+    pub shm: Option<SharedMemory>,
+}
+
+/// virtio 共享内存区（virtio 1.2 §2.10）：客户机物理地址空间里的一段，设备往里映射主机内存，
+/// 客户机像读写内存一样直接访问，不陷出。GPU 用它让客户机直接写主机显存里的缓冲区。
+pub struct SharedMemory {
+    /// 区域起点的客户机物理地址。
+    pub base: u64,
+    pub len: u64,
+    pub mapper: std::sync::Arc<dyn GuestMapper>,
+}
+
+/// 运行中往客户机物理地址空间里映射、撤销主机内存。
+pub trait GuestMapper: Send + Sync {
+    /// 把 `host` 起的 `len` 字节映射到客户机物理地址 `gpa`（可读写，不可执行）。
+    ///
+    /// # Safety
+    /// 在 [`GuestMapper::unmap`] 之前这段主机内存必须一直有效。
+    unsafe fn map(&self, gpa: u64, host: *mut u8, len: usize) -> Result<(), String>;
+    fn unmap(&self, gpa: u64, len: usize) -> Result<(), String>;
+    /// 映射的粒度：`gpa`、`host`、`len` 都要按它对齐（Apple Silicon 上是 16 KiB）。
+    fn granule(&self) -> u64;
 }
 
 /// 一个 virtio 设备的设备相关部分。传输层的寄存器由 [`mmio::VirtioMmio`] 或 [`pci::VirtioPci`] 处理。
 pub trait VirtioDevice: Send {
     fn device_type(&self) -> u32;
+
+    /// 设备要的共享内存区：(shmid, 字节数)。传输层据此在 64 位 BAR 里留出地址范围，
+    /// 激活时通过 [`Activation::shm`] 交给设备。
+    fn shared_memory(&self) -> Option<(u8, u64)> {
+        None
+    }
 
     /// 设备相关的特性位。VERSION_1、间接描述符、EVENT_IDX 由传输层统一加上。
     fn features(&self) -> u64;

@@ -66,6 +66,10 @@ pub struct BootArgs {
     /// 结束时打印陷出统计
     #[arg(long)]
     stats: bool,
+    /// 图形渲染：auto（找得到 gfxstream 的库就用主机 GPU，否则软件渲染）、gfxstream（必须用主机 GPU）、
+    /// software（客户机里用 CPU）。库默认和 peregrine 放在一起，也可以用 PEREGRINE_GFXSTREAM_LIB 指定
+    #[arg(long, default_value = "auto", value_parser = ["auto", "gfxstream", "software"])]
+    gpu: String,
 }
 
 fn save_png(frame: &Frame, path: &Path) -> Result<()> {
@@ -109,6 +113,11 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     config.provision.skip_lock_screen = !args.keep_lock_screen;
     config.provision.stay_awake = !args.allow_sleep;
     config.provision.serial_logcat = !args.no_serial_logcat;
+    config.gpu = match args.gpu.as_str() {
+        "gfxstream" => peregrine_runtime::GpuMode::Gfxstream { library: None },
+        "software" => peregrine_runtime::GpuMode::Software,
+        _ => peregrine_runtime::GpuMode::Auto,
+    };
     for item in &args.bootconfig {
         let (key, value) = item.split_once('=').with_context(|| format!("--bootconfig 的格式是 键=值：{item}"))?;
         config.bootconfig.push((key.to_string(), value.to_string()));
@@ -123,6 +132,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     if let Some(adb) = vm.adb {
         eprintln!("adb 地址：{adb}（adb connect {adb}）");
     }
+    eprintln!("图形渲染：{}", if vm.gpu == "gfxstream" { "主机 GPU（gfxstream）" } else { "软件（客户机 CPU）" });
     eprintln!("控制通道：{}（peregrine --instance {} screenshot / tap / shell …）", vm.control.control, instance.display());
     for log in &vm.logs {
         eprintln!("日志：{}", log.display());

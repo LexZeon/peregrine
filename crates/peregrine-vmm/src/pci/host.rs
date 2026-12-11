@@ -94,6 +94,7 @@ struct Slot {
 pub struct PciHost {
     window_base: u64,
     window_size: u64,
+    window64: Option<(u64, u64)>,
     lines: Vec<Arc<SharedLine>>,
     slots: Vec<Slot>,
 }
@@ -104,6 +105,8 @@ pub struct Regions {
     pub ecam: Arc<dyn MmioDevice>,
     /// 32 位内存窗口，大小就是创建主桥时给的那段。
     pub window: Arc<dyn MmioDevice>,
+    /// 64 位可预取窗口（见 [`PciHost::with_window64`]），没开时为 `None`。
+    pub window64: Option<Arc<dyn MmioDevice>>,
 }
 
 impl PciHost {
@@ -115,12 +118,19 @@ impl PciHost {
         PciHost {
             window_base,
             window_size,
+            window64: None,
             lines: lines
                 .into_iter()
                 .map(|line| Arc::new(SharedLine { line, state: Mutex::default() }))
                 .collect(),
             slots,
         }
+    }
+
+    /// 再开一个 64 位可预取窗口（在 4 GiB 以上），给大块的 64 位 BAR 用。
+    pub fn with_window64(mut self, base: u64, size: u64) -> PciHost {
+        self.window64 = Some((base, size));
+        self
     }
 
     fn slot(&mut self, slot: u8) -> Result<&mut Slot, PciError> {
@@ -158,14 +168,20 @@ impl PciHost {
             devices.push(slot.device);
             pins.push(slot.pin);
         }
+        let window64 = self.window64;
         let inner = Arc::new(Inner {
             window_base: self.window_base,
             window_size: self.window_size,
+            window64,
             devices,
             pins,
             state: RwLock::new(State { configs, map: Vec::new() }),
         });
-        Regions { ecam: Arc::new(Ecam(inner.clone())), window: Arc::new(Window(inner)) }
+        Regions {
+            ecam: Arc::new(Ecam(inner.clone())),
+            window: Arc::new(Window { inner: inner.clone(), base: self.window_base }),
+            window64: window64.map(|(base, _)| Arc::new(Window { inner, base }) as Arc<dyn MmioDevice>),
+        }
     }
 }
 
@@ -193,7 +209,7 @@ impl State {
             decoded.clear();
             for (bar, base, size) in config.decoded_bars() {
                 // 窗口之外的地址总线不会交给我们，登记了也访问不到。
-                if base >= inner.window_base && base + size <= inner.window_base + inner.window_size {
+                if inner.in_window(base, size) {
                     self.map.push(Mapping { base, size, bar, device: device.clone() });
                     decoded.push((bar, base));
                 }
@@ -215,10 +231,18 @@ impl State {
 struct Inner {
     window_base: u64,
     window_size: u64,
+    window64: Option<(u64, u64)>,
     /// 下标是槽位号；建好之后不再变。
     devices: Vec<Option<Arc<dyn PciDevice>>>,
     pins: Vec<Option<Arc<IntxPin>>>,
     state: RwLock<State>,
+}
+
+impl Inner {
+    fn in_window(&self, base: u64, size: u64) -> bool {
+        let inside = |(start, len): (u64, u64)| base >= start && base.saturating_add(size) <= start + len;
+        inside((self.window_base, self.window_size)) || self.window64.is_some_and(inside)
+    }
 }
 
 /// 没有设备应答的访问，读出来是全 1。
@@ -270,13 +294,17 @@ impl MmioDevice for Ecam {
     }
 }
 
-struct Window(Arc<Inner>);
+/// 一个内存窗口：总线给的偏移加上窗口基址就是客户机物理地址。
+struct Window {
+    inner: Arc<Inner>,
+    base: u64,
+}
 
 impl MmioDevice for Window {
     #[inline]
     fn read(&self, offset: u64, len: u8) -> u64 {
-        let state = self.0.state.read().unwrap();
-        match state.find(self.0.window_base + offset) {
+        let state = self.inner.state.read().unwrap();
+        match state.find(self.base + offset) {
             Some((mapping, offset)) => mapping.device.read_bar(mapping.bar, offset, len),
             None => ones(len),
         }
@@ -284,17 +312,17 @@ impl MmioDevice for Window {
 
     #[inline]
     fn write(&self, offset: u64, len: u8, value: u64) {
-        let state = self.0.state.read().unwrap();
-        if let Some((mapping, offset)) = state.find(self.0.window_base + offset) {
+        let state = self.inner.state.read().unwrap();
+        if let Some((mapping, offset)) = state.find(self.base + offset) {
             mapping.device.write_bar(mapping.bar, offset, len, value);
         }
     }
 
     #[inline]
     fn uses_write_value(&self, offset: u64) -> bool {
-        let state = self.0.state.read().unwrap();
+        let state = self.inner.state.read().unwrap();
         state
-            .find(self.0.window_base + offset)
+            .find(self.base + offset)
             .is_none_or(|(mapping, offset)| mapping.device.uses_bar_write_value(mapping.bar, offset))
     }
 }
@@ -380,6 +408,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+    use crate::bus::Bus;
     use crate::irq::testing::RecordingSink;
     use crate::pci::config::CAP_ID_VENDOR;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -410,6 +439,37 @@ mod tests {
         config.add_memory_bar(1, 0x4000);
         config.set_interrupt_pin(1);
         config
+    }
+
+    #[test]
+    fn a_64_bit_bar_is_reached_through_the_64_bit_window() {
+        const W64: u64 = 0x8_0000_0000;
+        const BAR: u64 = W64 + (1 << 30);
+        let sink = Arc::new(RecordingSink::default());
+        let mut host = host(&sink).with_window64(W64, 0x8_0000_0000);
+        let mut config = ConfigSpace::new(Ids {
+            vendor: 0x1234,
+            device: 0xcccc,
+            revision: 1,
+            class: 0xff_00_00,
+            subsystem_vendor: 0,
+            subsystem: 0,
+        });
+        config.add_memory_bar64(0, 1 << 30);
+        host.add_device(4, config, Arc::new(Scratch::default())).unwrap();
+        let regions = host.into_regions();
+        let mut bus = Bus::new();
+        bus.insert(ECAM_BASE, 1 << 20, regions.ecam).unwrap();
+        bus.insert(WINDOW_BASE, WINDOW_SIZE, regions.window).unwrap();
+        bus.insert(W64, 0x8_0000_0000, regions.window64.expect("开了 64 位窗口")).unwrap();
+
+        // 像 Linux 那样写低、高两半，再打开内存译码。
+        config_write(&bus, 4, 0x10, 4, BAR & 0xffff_ffff);
+        config_write(&bus, 4, 0x14, 4, BAR >> 32);
+        config_write(&bus, 4, 0x04, 2, 0x2);
+        assert!(bus.write(BAR + 8, 4, 0x55));
+        assert_eq!(bus.read(BAR + 0x10, 4), Some(0x55 + 0x10), "访问落到 BAR0、偏移相对 BAR 基址");
+        assert_eq!(bus.read(W64, 4), Some(0xffff_ffff), "窗口里没人认领的地址读作全 1");
     }
 
     #[test]

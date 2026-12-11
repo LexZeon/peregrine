@@ -1,83 +1,95 @@
 # GPU 加速：virtio-gpu 3D + gfxstream
 
-现状：virtio-gpu 只有 2D（`crates/peregrine-vmm/src/virtio/gpu.rs`）。客户机用 ANGLE 跑在 pastel（纯 CPU 的
-Vulkan）上，所有画面都在 vCPU 上软件渲染，游戏基本跑不动。
+**现状（2026-12-11）：macOS 上能用了。** 安卓的 GLES 走 ANGLE，ANGLE 底下是 gfxstream 的 Vulkan 编码器，命令经
+virtio-gpu 送到主机，由 gfxstream 在 MoltenVK（Metal）上执行，用的是 Mac 的显卡。没有 gfxstream 的库时自动退回
+原来的软件渲染（SwiftShader，全在 vCPU 上算）。Windows 还没接。
 
-## 客户机这边已经齐了
+## 实测（M2 Max，同一台机器、同一个镜像）
 
-在 Mac 上开机实测（`aosp_cf_arm64_only_phone-userdebug`，安卓 17）：
+| 项目 | 软件渲染（SwiftShader） | 主机 GPU（gfxstream + MoltenVK） | 倍数 |
+|---|---|---|---|
+| GLES 填充：1920×1080，每帧 8 层全屏混合 | 131 帧/秒（22 亿像素/秒） | 3460 帧/秒（574 亿像素/秒） | **26×** |
+| GLES 着色器：1920×1080，每像素曼德博 64 次迭代 | 65 帧/秒 | 2843 帧/秒 | **43×** |
+| 再次开机到桌面 | 2.8–2.9 秒 | 3.0 秒 | 持平 |
+| 触摸到新画面（`bench`） | 25.8 毫秒 | 22.0 毫秒 | |
+| 截图取帧（`bench`） | 1.26 毫秒 | 1.17 毫秒 | |
 
-| 东西 | 现在用的 | 镜像里还有的 |
-|---|---|---|
-| EGL / GLES | `ro.hardware.egl=angle`（`/system/lib64/libEGL_angle.so`） | `/vendor/lib64/egl/libEGL_emulation.so`、`libGLESv2_emulation.so`（gfxstream 的 GLES 编码器） |
-| Vulkan | `ro.hardware.vulkan=pastel`（APEX `com.google.cf.vulkan.pastel`） | `/vendor/lib64/hw/vulkan.ranchu.so`（gfxstream 的 Vulkan 编码器） |
-| gralloc | `minigbm` | — |
-| hwcomposer | `ranchu`（APEX `com.android.hardware.graphics.composer.ranchu`），按 DRM 找显示 | `drm_hwcomposer` APEX |
+前两行是 `tools/guest-glbench`：在安卓里离屏（pbuffer）画，每 4 帧 `glFinish` 一次，量的是真正画完的帧，不经过
+SurfaceFlinger 和显示。`GL_RENDERER` 分别是 `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device …))` 和
+`ANGLE (Apple, Vulkan 1.4.357 (Virtio-GPU GFXStream (Apple M2 Max) …), gfxstream (MoltenVK)-26.2.99)`。
+SurfaceFlinger、开机动画、系统界面也都跑在主机 GPU 上（`dumpsys SurfaceFlinger` 的 GLES 一行同上）。
 
-这些属性都由我们给的 bootconfig 决定（`crates/peregrine-image/src/cuttlefish.rs`），换成 gfxstream 只需改
-bootconfig，不用动镜像。缺的全在主机侧。
+## 怎么用
 
-## 我们这一侧要改的
+1. 装 MoltenVK（Apache-2.0）：`brew install molten-vk`。
+2. 构建 gfxstream 的主机库（上游 https://github.com/google/gfxstream，19 秒）：
 
-1. **64 位可预取 PCI 窗口。** 现在只有 32 位内存 BAR，窗口是 `0x1000_0000`–`0x3eff_0000`（约 752 MiB，
-   `arch/aarch64/layout.rs`）。gfxstream 的主机可见内存区要几个 GiB：在内存上方加一个 64 位窗口（比如
-   `0x8_0000_0000` 起 8 GiB），设备树的 `ranges` 里加一项，`pci/config.rs` 支持 64 位 BAR（占两个 BAR 槽）。
-   HVF 的 IPA 位数按 `max_guest_addr` 算（`hvf/mod.rs`），把窗口算进去就行；WHPX 那边要核对物理地址宽度。
-2. **virtio 共享内存区能力**（`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`，cfg_type 8，带 shmid 和 64 位偏移、长度），
-   指向上面那个 64 位 BAR。virtio-gpu 的主机可见区 shmid 是 1。
-3. **virtio-gpu 3D 命令**：`CTX_CREATE` / `CTX_DESTROY` / `CTX_ATTACH_RESOURCE` / `CTX_DETACH_RESOURCE`、
-   `RESOURCE_CREATE_3D`、`TRANSFER_TO_HOST_3D` / `TRANSFER_FROM_HOST_3D`、`SUBMIT_3D`、`GET_CAPSET_INFO` /
-   `GET_CAPSET`、`RESOURCE_CREATE_BLOB`、`RESOURCE_MAP_BLOB` / `RESOURCE_UNMAP_BLOB`；按上下文的多条
-   fence 时间线（`CONTEXT_INIT` 的 ring_idx）。fence 由渲染器异步回调完成，不能在控制队列线程里同步等。
-4. **把渲染器的 blob 内存映射进客户机。** `RESOURCE_MAP_BLOB` 时拿到渲染器给的主机指针，用 hv 层的
-   `map_memory`（HVF、WHPX 都有，可以在运行中调用）映射到共享内存区里客户机指定的偏移。
-   **Mac 上的坑：** Apple Silicon 主机页是 16 KiB，`hv_vm_map` 要求按主机页对齐，而客户机按 4 KiB 分配这块区域里的
-   偏移。要么让渲染器的 blob 按 16 KiB 对齐、大小向上取整，并保证客户机给的偏移也对齐（需要看客户机驱动怎么
-   分配偏移）；要么退回到拷贝。原型阶段先量出客户机实际给的偏移再定。
-5. **显示。** 渲染结果在主机 GPU 上：要么让渲染器把扫描输出的资源读回给我们现在的 `Display`（简单，多一次
-   拷贝），要么直接把它的纹理交给窗口（Mac 上是 Metal 层，零拷贝）。原型先走读回。
-6. **开关。** `boot --gpu gfxstream`（播放器同理），默认先不变；稳定之后再改默认。
+   ```bash
+   git clone --depth 1 https://github.com/google/gfxstream && cd gfxstream
+   meson setup -Ddefault_library=shared -Dgfxstream-build=host -Dbuildtype=release build-host
+   meson compile -C build-host     # 产物 build-host/host/libgfxstream_backend.dylib
+   ```
 
-## 主机渲染器：gfxstream
+3. 把 `libgfxstream_backend.dylib` 放到 `peregrine` 旁边，或者用环境变量 `PEREGRINE_GFXSTREAM_LIB` 指过去。
+4. `peregrine boot` / `peregrine-player` 默认 `--gpu auto`：找得到库就用主机 GPU，库加载或初始化失败就打一条警告、
+   退回软件渲染。`--gpu gfxstream` 是必须用主机 GPU（失败就不开机），`--gpu software` 是强制软件渲染。
+   实际用的是哪种，开机时打印「图形渲染：…」，`peregrine info` 的 `gpu` 字段也有。
 
-2026-12 的调研结论（只读了网页，标「未核实」的没找到直接依据）：
+环境变量都会自动设好，一般不用管：`ANDROID_EMU_VK_LOADER_PATH` 指向找到的 `libMoltenVK.dylib`（依次找 peregrine
+旁边、`/opt/homebrew/lib`、`/usr/local/lib`）；`MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`，不设的话 gfxstream 合成器的
+SPIR-V 转 Metal 着色器时失败（"Argument buffer resource base type could not be determined"）。用户自己设了的不覆盖。
+
+## 实现
+
+客户机这边什么都不用改：镜像里的 pastel APEX（`/apex/com.google.cf.vulkan/lib64/hw/`）同时带着 `vulkan.pastel.so` 和
+gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、`cpuvulkan.version=0`、
+`hardware.gltransport=virtio-gpu-asg` 就换过去了（`egl=angle` 不变）。
+
+我们这边（`crates/peregrine-vmm`）：
+
+- **64 位可预取 PCI 窗口**：`0x8_0000_0000` 起 8 GiB（`layout.rs`），设备树 `ranges` 加一项；只有设备要共享内存区时才
+  开（`machine.rs`），客户机物理地址空间因此变大，HVF 的 IPA 位数按它算。`pci/config.rs` 支持 64 位 BAR（占两个槽）。
+- **virtio 共享内存区**（cfg_type 8，`virtio_pci_cap64`）：virtio-gpu 的主机可见区 shmid 1，放在 BAR2，8 GiB。
+  激活时把区域地址和一个 `GuestMapper`（运行中映射、撤销主机内存，`hv_vm_map`）交给设备。
+- **virtio-gpu 3D 命令**（`virtio/gpu.rs`）：capset、上下文、3D 资源、blob、`MAP_BLOB` / `UNMAP_BLOB`、传输、
+  `SUBMIT_3D`、`SET_SCANOUT_BLOB`；特性加 VIRGL、RESOURCE_UUID、RESOURCE_BLOB、CONTEXT_INIT。提供 capset 3（Vulkan）
+  和 9（composer）。
+- **栅栏**：有渲染器时所有带栅栏的命令都交给 gfxstream（同一条时间线上要按顺序完成），命令挂起，gfxstream 在自己的线程
+  回调完成后再把回应放回 used ring。按上下文和 ring_idx 分时间线。
+- **blob 映射**：gfxstream 按主机页（16 KiB）对齐 blob，并在 capset 里告诉客户机；客户机按 blob 大小依次分配共享内存区里
+  的偏移，所以都对得上。一次开机实测 34 次映射（大多 1 MiB 左右），全部 16 KiB 对齐，没有一次要退回。没对齐的话我们
+  拒绝这次映射并打警告（不做拷贝兜底）。
+- **显示**：扫描输出的资源每次 flush 时用 `transfer_read` 读回到 `Display`（扫描输出就是整个资源时直接读进帧缓冲，不经过中间缓冲）。
+- **渲染器接口**（`gfxstream.rs`）：自己 dlopen `stream_renderer_*`，没有用 crates.io 上的 `rutabaga_gfx`。少一层、不受它
+  的破坏性改动影响，编译时也不需要 gfxstream，库缺了只是退回软件渲染。
+- **退出**：用过 gfxstream 的进程用 `_exit` 结束（`gfxstream::exit`）。正常 `exit()` 析构 C++ 全局对象时，gfxstream
+  清理客户机进程的后台线程可能还在用它们，会段错误（播放器上遇到过）。
+
+## 还没做的
+
+- **零拷贝显示**：现在每帧读回一次（1080p 约 8 MiB）。下一步把 gfxstream 的扫描输出纹理直接交给窗口的 Metal 层。
+- **KosmicKrisp**：MoltenVK 已被 Khronos 弃用（2026-11），macOS 26 以上推荐 KosmicKrisp（Mesa 的 Vulkan-on-Metal，
+  通过 Vulkan 1.4 一致性测试）。gfxstream 用 `ANDROID_EMU_VK_ICD=kosmickrisp` 切换，要再测一遍。
+- **GLES 直通**：现在客户机 GLES 是 ANGLE 翻成 Vulkan。capset 8（gfxstream-gles）+ 主机 ANGLE 是另一条路，等有游戏
+  在 ANGLE 上出问题再做。
+- **打包**：安装脚本还不带 gfxstream 和 MoltenVK。要么安装时构建（需要 meson、ninja），要么随发行版放预编译的 dylib；
+  gfxstream 的 `third_party/` 的许可要逐个核对。
+- **Windows**：`gfxstream.rs` 的动态库加载在非 unix 上是空的。要做：`LoadLibrary`、按上游的 CMake + ClangCL 构建
+  （官方只写了 x64，ARM64 未核实）、核对 WHPX 的物理地址宽度够不够放 `0x8_0000_0000` 起 8 GiB 的窗口。
+- **游戏实测**：Vulkan 帧率测试、真实游戏；设备复位、渲染器出错时的恢复。
+
+## 调研时记下的（2026-12）
 
 - **源码**：上游在 https://github.com/google/gfxstream（AOSP 的 `hardware/google/gfxstream` main 分支 2025 年初以后
   没有新提交，别用）。客户机端已经并进 Mesa（24.3 起），主机端没有。
-- **macOS 构建**：上游 CI 在 macOS 26 arm64 上用 Meson、CMake、Bazel 都构建。Meson：
-  `meson setup -Ddefault_library=static -Dgfxstream-build=host build && meson compile -C build`（Homebrew 装
-  meson、ninja、molten-vk、vulkan-loader）；Bazel 目标 `//host:gfxstream_backend_shared`。Vulkan 是运行时
-  dlopen 的：`ANDROID_EMU_VK_ICD=moltenvk|kosmickrisp`，`ANDROID_EMU_VK_LOADER_PATH` 可直接指向 ICD 的 dylib。
-- **主机 Vulkan**：MoltenVK 已被 Khronos 弃用（2026-11）；macOS 26 以上推荐 KosmicKrisp（Mesa 里的 Vulkan-on-Metal，
-  通过了 Vulkan 1.4 一致性测试，Android Emulator 37.3.10 起支持）。
 - **主机 GLES**：gfxstream 主机端没有 GLES→Vulkan 翻译。macOS 上要么用内置翻译器走 OpenGL.framework（最高 GLES
-  3.0），要么 dlopen ANGLE。所以**第一步只做 Vulkan**：客户机 GLES 继续用 ANGLE，但 ANGLE 底下换成 gfxstream 的
-  Vulkan（Cuttlefish 叫 `gfxstream_guest_angle` 模式），主机只需要 Vulkan。
-- **C 接口**：`host/include/gfxstream/virtio-gpu-gfxstream-renderer.h`（`stream_renderer_init`、`_context_create`、
-  `_resource_create`、`_create_blob`、`_resource_attach_iov`、`_transfer_{read,write}_iov`、`_submit_cmd`、
-  `_create_fence`（带 ring_idx）、`_resource_map`、`_get_cap_set` / `_fill_caps` 等），fence 完成走初始化时给的回调。
-- **Rust 封装**：crates.io 上的 `rutabaga_gfx`（BSD-3-Clause，0.1.90，仓库已迁到 github.com/magma-gpu/rutabaga_gfx，
-  crosvm 也从 crates.io 取）。`gfxstream` feature 用 `GFXSTREAM_PATH` 或 pkg-config 找 `gfxstream_backend`。
-  API 常有破坏性改动，要锁死精确版本，外面包一层自己的接口。
+  3.0），要么 dlopen ANGLE。所以先只做 Vulkan（Cuttlefish 叫 `gfxstream_guest_angle` 模式）。
+- **C 接口**：`host/include/gfxstream/virtio-gpu-gfxstream-renderer.h`。初始化参数里 USER_DATA、RENDERER_FLAGS、
+  FENCE_CALLBACK 是必需的；只给 `USE_VK` 标志就是只有 Vulkan。`stream_renderer_resource_map` 可重复调用，返回同一个地址；
+  `transfer_read_iov` 按资源的线性布局（行宽 = 宽 × 每像素字节数）写，blob 资源不能用它读。
 - **客户机需要的设备特性**：VIRGL、EDID、RESOURCE_UUID、RESOURCE_BLOB、CONTEXT_INIT（Linux 驱动要求有 VIRGL 才开
-  context_init 和 HOST3D blob）；capset gfxstream-vulkan=3、gfxstream-gles=8、gfxstream-composer=9；主机可见区
-  shmid 1，crosvm 放在 BAR2（64 位可预取，默认 8 GiB）。没有主机可见区时客户机映射直接失败。
-- **bootconfig**（Cuttlefish `crosvm_manager.cpp` 的 `ConfigureGraphics`）：`hardware.egl=emulation`（guest-ANGLE 模式为
-  `angle`）、`hardware.vulkan=ranchu`、`hardware.gltransport=virtio-gpu-asg`、`hardware.gralloc=minigbm`、
-  `opengles.version=196609`、`cpuvulkan.version=0`，以及 `vendor.apex.com.google.cf.vulkan=com.google.cf.vulkan.gfxstream`。
-  我们的镜像 `/vendor/apex` 里只看到 pastel 的 Vulkan APEX，但 `/vendor/lib64/hw/vulkan.ranchu.so` 在，原型时核对加载路径。
-- **没有先例**：Cuttlefish 在 macOS 上只允许 guest_swiftshader 等软件模式；Android Emulator 在 macOS 上用的是它自己的
-  goldfish 设备，不是 virtio-gpu。我们会是第一个在 macOS 上走 virtio-gpu + gfxstream 的。
-- **Windows**：官方写的是 CMake + ClangCL（x64）；Windows ARM64 没有 CI 也没有文档，未核实。Android Emulator 在 Windows
-  上只支持 x64。
-- **许可**：gfxstream、aemu、MoltenVK 都是 Apache-2.0，rutabaga_gfx 是 BSD-3-Clause，KosmicKrisp 属于 Mesa（以 MIT
-  为主，逐文件看 SPDX）。gfxstream 的 `third_party/` 要逐个核对。
-
-## 原型的步骤（macOS）
-
-1. 按上游 CI 构建 gfxstream 主机库，跑它自带的 `host/vulkan` 测试，先 MoltenVK、再 KosmicKrisp。
-2. `rutabaga_gfx = "=0.1.90"`（feature `gfxstream`）接进 `peregrine-vmm`，放在 cargo feature 后面，默认不编进去。
-3. 上面「我们这一侧要改的」1–5，先只提供 capset 3（Vulkan）和 9（composer）。
-4. bootconfig 走 guest-ANGLE 模式：`egl=angle`、`vulkan=ranchu`、`gltransport=virtio-gpu-asg`。
-5. 验收：开机到桌面，`dumpsys SurfaceFlinger` 里 ANGLE 的后端是 gfxstream 的 Vulkan 而不是 pastel；一个 Vulkan
-   或 GLES 的帧率测试和软件渲染对比。
+  context_init 和 HOST3D blob）。没有主机可见区时客户机映射直接失败。
+- **Cuttlefish 的 bootconfig**（`crosvm_manager.cpp` 的 `ConfigureGraphics`）：`hardware.egl=emulation`（guest-ANGLE 模式为
+  `angle`）、`hardware.vulkan=ranchu`、`hardware.gltransport=virtio-gpu-asg`、`opengles.version=196609`、`cpuvulkan.version=0`。
+- **先例**：Cuttlefish 在 macOS 上只允许软件渲染；Android Emulator 在 macOS 上用它自己的 goldfish 设备，不是 virtio-gpu。
+- **许可**：gfxstream、aemu、MoltenVK 都是 Apache-2.0，KosmicKrisp 属于 Mesa（以 MIT 为主，逐文件看 SPDX）。

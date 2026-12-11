@@ -122,6 +122,8 @@ impl VirtioMmio {
             queues,
             irq: self.irq.clone(),
             features: s.driver_features,
+            // virtio-mmio 也能描述共享内存区，但我们只在 PCI 上实现（BAR 才放得下几个 GiB）。
+            shm: None,
         });
         s.activated = true;
     }

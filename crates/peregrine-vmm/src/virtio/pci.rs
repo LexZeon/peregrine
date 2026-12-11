@@ -17,11 +17,15 @@
 //! 0x2000  设备配置空间
 //! 0x3000  notify（每个队列 4 字节）
 //! ```
+//!
+//! 设备要共享内存区时（[`VirtioDevice::shared_memory`]），它单独占 BAR2（64 位、可预取）。
 
 use std::sync::{Arc, Mutex};
 
 use super::queue::Queue;
-use super::{device_type, feature, Activation, VirtioDevice, VirtioIrq, VirtioMsix, MSIX_NO_VECTOR};
+use super::{
+    device_type, feature, Activation, GuestMapper, SharedMemory, VirtioDevice, VirtioIrq, VirtioMsix, MSIX_NO_VECTOR,
+};
 use crate::irq::IrqLine;
 use crate::mem::GuestMemory;
 use crate::pci::config::CAP_ID_VENDOR;
@@ -53,6 +57,10 @@ const CAP_COMMON: u8 = 1;
 const CAP_NOTIFY: u8 = 2;
 const CAP_ISR: u8 = 3;
 const CAP_DEVICE: u8 = 4;
+const CAP_SHARED_MEMORY: u8 = 8;
+
+/// 共享内存区所在的 BAR（64 位，占 2、3 两个槽位）。
+const SHM_BAR: usize = 2;
 
 // common cfg 里的寄存器。
 const REG_DEVICE_FEATURE_SELECT: u64 = 0x00;
@@ -99,6 +107,8 @@ struct State {
     activated: bool,
     /// BAR0 当前的客户机物理地址（不译码时为 `None`），主桥告诉我们的。
     bar0: Option<u64>,
+    /// 共享内存区 BAR 当前的客户机物理地址。
+    shm_base: Option<u64>,
     /// 已登记的门铃（见 [`VirtioPci::with_doorbells`]），丢掉即撤销。
     bells: Vec<Box<dyn Send>>,
 }
@@ -111,6 +121,9 @@ pub struct VirtioPci {
     device_type: u32,
     queue_max: Vec<u16>,
     doorbells: Option<Arc<dyn Doorbells>>,
+    /// 设备要的共享内存区：(shmid, 字节数)。
+    shm: Option<(u8, u64)>,
+    mapper: Option<Arc<dyn GuestMapper>>,
 }
 
 /// 复位后的队列寄存器：长度从上限开始，驱动只能往小了改。
@@ -138,7 +151,10 @@ impl VirtioPci {
             Some(m) => VirtioIrq::with_msix(line, m.clone()),
             None => VirtioIrq::new(line),
         };
+        let shm = device.shared_memory();
         VirtioPci {
+            shm,
+            mapper: None,
             device_type: device.device_type(),
             irq,
             msix,
@@ -154,6 +170,7 @@ impl VirtioPci {
                 status: 0,
                 activated: false,
                 bar0: None,
+                shm_base: None,
                 bells: Vec::new(),
             }),
             queue_max,
@@ -165,6 +182,12 @@ impl VirtioPci {
     /// 客户机的通知不再陷出到 VMM。
     pub fn with_doorbells(mut self, doorbells: Option<Arc<dyn Doorbells>>) -> VirtioPci {
         self.doorbells = doorbells;
+        self
+    }
+
+    /// 设备有共享内存区时，用它往客户机里映射主机内存。没给的话共享内存区不提供给设备。
+    pub fn with_mapper(mut self, mapper: Option<Arc<dyn GuestMapper>>) -> VirtioPci {
+        self.mapper = mapper;
         self
     }
 
@@ -212,6 +235,17 @@ impl VirtioPci {
             body[0] = body.len() as u8 + 2;
             config.add_capability(CAP_ID_VENDOR, &body);
         }
+        if let Some((id, len)) = self.shm {
+            config.add_memory_bar64(SHM_BAR, len.next_power_of_two());
+            // struct virtio_pci_cap64：virtio_pci_cap 之后再跟 offset 和 length 的高 32 位。
+            let mut body = vec![0, CAP_SHARED_MEMORY, SHM_BAR as u8, id, 0, 0];
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&(len as u32).to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&((len >> 32) as u32).to_le_bytes());
+            body[0] = body.len() as u8 + 2;
+            config.add_capability(CAP_ID_VENDOR, &body);
+        }
         if let Some(m) = &self.msix {
             config.add_msix_capability(
                 m.table.vectors() as u16,
@@ -254,6 +288,10 @@ impl VirtioPci {
             queues,
             irq: self.irq.clone(),
             features: s.driver_features,
+            shm: match (self.shm, s.shm_base, &self.mapper) {
+                (Some((_, len)), Some(base), Some(mapper)) => Some(SharedMemory { base, len, mapper: mapper.clone() }),
+                _ => None,
+            },
         });
         s.activated = true;
         self.ring_doorbells(s);
@@ -406,7 +444,16 @@ impl VirtioPci {
 impl PciDevice for VirtioPci {
     fn bars_decoded(&self, bars: &[(usize, u64)]) {
         let base = bars.iter().find(|(bar, _)| *bar == BAR).map(|&(_, base)| base);
+        let shm_base = bars.iter().find(|(bar, _)| *bar == SHM_BAR).map(|&(_, base)| base);
         let mut s = self.state.lock().unwrap();
+        if s.shm_base != shm_base {
+            // 设备已经往旧地址映射过的东西不会跟着搬。Linux 只在开机枚举时分配一次 BAR，
+            // 驱动加载后不再动，所以这里只记一笔。
+            if s.activated && s.shm_base.is_some() {
+                log::warn!("virtio 设备（类型 {}）激活后共享内存区被挪到了 {shm_base:x?}", self.device_type);
+            }
+            s.shm_base = shm_base;
+        }
         if s.bar0 != base {
             s.bar0 = base;
             self.ring_doorbells(&mut s);
@@ -419,7 +466,11 @@ impl PciDevice for VirtioPci {
         }
     }
 
-    fn read_bar(&self, _bar: usize, offset: u64, len: u8) -> u64 {
+    fn read_bar(&self, bar: usize, offset: u64, len: u8) -> u64 {
+        // 共享内存区里没映射的部分：客户机驱动不该碰，读作 0。
+        if bar == SHM_BAR {
+            return 0;
+        }
         // ISR 是最热的读（每次中断读一次），不需要拿锁。读即确认：清掉读到的位并撤销中断线。
         // 读到 0 也照样确认一遍，和 Linux 的 virtio-mmio 驱动无条件写 ACK 是一个效果：
         // 共享的 INTx 线上万一留着谁的高电平，下一次中断就能放掉，不会变成中断风暴。
@@ -445,11 +496,14 @@ impl PciDevice for VirtioPci {
         0
     }
 
-    fn uses_bar_write_value(&self, _bar: usize, offset: u64) -> bool {
-        offset < NOTIFY_OFFSET
+    fn uses_bar_write_value(&self, bar: usize, offset: u64) -> bool {
+        bar != SHM_BAR && offset < NOTIFY_OFFSET
     }
 
-    fn write_bar(&self, _bar: usize, offset: u64, len: u8, value: u64) {
+    fn write_bar(&self, bar: usize, offset: u64, len: u8, value: u64) {
+        if bar == SHM_BAR {
+            return;
+        }
         // 通知是数据路径，尽量短。队列号由地址决定，写进来的值不用看（所以 WHPX 上连读都不读）。
         if offset >= NOTIFY_OFFSET {
             let queue = (offset - NOTIFY_OFFSET) / NOTIFY_MULTIPLIER as u64;
@@ -544,6 +598,83 @@ mod tests {
     use std::sync::Arc;
 
     const RAM: u64 = 0x4000_0000;
+
+    /// 要共享内存区的假设备：记下激活时拿到的区域。
+    struct ShmDevice(Arc<std::sync::Mutex<Option<(u64, u64)>>>);
+
+    impl VirtioDevice for ShmDevice {
+        fn device_type(&self) -> u32 {
+            device_type::GPU
+        }
+        fn shared_memory(&self) -> Option<(u8, u64)> {
+            Some((1, 8 << 30))
+        }
+        fn features(&self) -> u64 {
+            0
+        }
+        fn queue_sizes(&self) -> &[u16] {
+            &[16]
+        }
+        fn read_config(&self, _offset: u64, _data: &mut [u8]) {}
+        fn activate(&mut self, a: Activation) {
+            *self.0.lock().unwrap() = a.shm.map(|s| (s.base, s.len));
+        }
+        fn notify(&mut self, _queue: u16) {}
+        fn reset(&mut self) {}
+    }
+
+    struct NullMapper;
+
+    impl GuestMapper for NullMapper {
+        unsafe fn map(&self, _gpa: u64, _host: *mut u8, _len: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn unmap(&self, _gpa: u64, _len: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn granule(&self) -> u64 {
+            0x4000
+        }
+    }
+
+    #[test]
+    fn shared_memory_gets_a_64_bit_bar_and_reaches_the_device() {
+        const SHM: u64 = 0x8_0000_0000;
+        let mem = GuestMemory::new(RAM, 1 << 20).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let mut host = pci::host(&sink).with_window64(SHM, 0x8_0000_0000);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let transport = Arc::new(
+            VirtioPci::new(Box::new(ShmDevice(seen.clone())), mem.clone(), host.intx(2).unwrap(), None)
+                .with_mapper(Some(Arc::new(NullMapper))),
+        );
+        let config = transport.config_space();
+        host.add_device(2, config, transport.clone()).unwrap();
+        let bus = pci::bus(host);
+
+        // capability：cfg_type 8、BAR2、shmid 1、偏移 0、长度 8 GiB（64 位的长度拆成高低两半）。
+        let shm_cap = pci::capabilities(&bus, 2)
+            .into_iter()
+            .find(|&(at, id)| id == CAP_ID_VENDOR && pci::config_read(&bus, 2, at + 3, 1) == CAP_SHARED_MEMORY as u64)
+            .map(|(at, _)| at)
+            .expect("声明了共享内存区");
+        assert_eq!(pci::config_read(&bus, 2, shm_cap + 2, 1), 24, "virtio_pci_cap64 的长度");
+        assert_eq!(pci::config_read(&bus, 2, shm_cap + 4, 1), SHM_BAR as u64);
+        assert_eq!(pci::config_read(&bus, 2, shm_cap + 5, 1), 1, "shmid");
+        assert_eq!(pci::config_read(&bus, 2, shm_cap + 8, 4), 0);
+        assert_eq!(
+            pci::config_read(&bus, 2, shm_cap + 12, 4) | pci::config_read(&bus, 2, shm_cap + 20, 4) << 32,
+            8 << 30
+        );
+        assert_eq!(pci::config_read(&bus, 2, 0x10 + 8, 4) & 0xf, 0xc, "BAR2 是 64 位、可预取");
+
+        pci::assign_bar(&bus, 2, 0, pci::WINDOW_BASE);
+        pci::config_write(&bus, 2, 0x18, 4, 0);
+        pci::config_write(&bus, 2, 0x1c, 4, SHM >> 32);
+        let queue = Driver::new(&mem, RAM, 16);
+        t::init(&transport, &[&queue], 0);
+        assert_eq!(*seen.lock().unwrap(), Some((SHM, 8 << 30)), "激活时设备拿到共享内存区的地址和大小");
+    }
 
     /// 驱动从配置空间里找到的一个 virtio 结构。
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

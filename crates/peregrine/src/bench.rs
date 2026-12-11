@@ -211,6 +211,29 @@ fn guest_probe(target: &Target) -> Result<Value> {
     Ok(value)
 }
 
+/// 安卓里的 GLES 吞吐（tools/guest-glbench）：1080p 离屏，每帧 8 层混合的填充率、每像素 64 次迭代的着色器。
+/// 软件渲染和显卡渲染差几十倍，用它看渲染到底落在哪。返回（GL_RENDERER，填充帧率，着色器帧率）。
+fn guest_gl(target: &Target) -> Result<(String, f64, f64)> {
+    const GLBENCH: &[u8] = include_bytes!("../../../tools/guest-glbench/glbench");
+    const PATH: &str = "/data/local/tmp/peregrine-glbench";
+    let adb = target.adb(Duration::from_secs(5))?;
+    adb.push(&mut &GLBENCH[..], PATH, 0o755, 0)?;
+    let output = adb.shell(&format!("{PATH} 1920 1080 2"))?;
+    let _ = adb.shell(&format!("rm -f {PATH}"));
+    let text = output.stdout_text();
+    let renderer = text.lines().find_map(|l| l.strip_prefix("GL_RENDERER: ")).unwrap_or("?").trim().to_string();
+    let field = |key: &str| {
+        text.lines()
+            .filter_map(|l| l.strip_prefix("RESULT "))
+            .flat_map(str::split_whitespace)
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('=')?.parse::<f64>().ok())
+    };
+    match (field("fill_fps"), field("alu_fps")) {
+        (Some(fill), Some(alu)) => Ok((renderer, fill, alu)),
+        _ => bail!("guest-glbench 的输出看不懂：{}", text.trim()),
+    }
+}
+
 /// 主机自己按 4 KiB 随机读一个刚写过（在系统缓存里）的文件，每次多少微秒。
 ///
 /// 虚拟磁盘的每次读最后都落到这样一次读上；用来对照磁盘随机读里「主机读文件」那一段。
@@ -438,6 +461,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
     let exits = step(quiet, "空闲陷出（静置 10 秒）", || idle_exits(&mut control, Duration::from_secs(10)));
     let shot = step(quiet, "截图", || screenshot_ms(&mut control));
     let input = step(quiet, "触摸到画面", || touch_to_frame_ms(&target, &mut control)).flatten();
+    let gpu_mode = info(&mut control).ok().and_then(|v| v["gpu"].as_str().map(str::to_string));
+    let gl = step(quiet, "GLES 渲染", || guest_gl(&target));
 
     // 磁盘：写完要落盘（fsync）才算；读之前清掉安卓的页缓存，读的才是虚拟磁盘。
     let file = "/data/local/tmp/peregrine-bench.bin";
@@ -551,6 +576,10 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "idle_exits_per_sec": exits.map(|v| round(v, 0)),
         "screenshot_ms": shot.map(|v| round(v, 2)),
         "touch_to_frame_ms": input.map(|v| round(v, 1)),
+        "gpu": gpu_mode,
+        "gl_renderer": gl.as_ref().map(|(r, _, _)| r.clone()),
+        "gl_fill_fps": gl.as_ref().map(|(_, fill, _)| round(*fill, 0)),
+        "gl_shader_fps": gl.as_ref().map(|(_, _, alu)| round(*alu, 0)),
         "disk_write_mib_s": write.map(per_sec),
         "disk_read_mib_s": read.map(per_sec),
         "disk_random_read_us": small.as_ref().map(|(secs, _)| round(secs * 1e6, 0)),
@@ -632,6 +661,13 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
     println!("空闲陷出        每秒 {} 次", show("idle_exits_per_sec"));
     println!("截图（取帧）    {} 毫秒", show("screenshot_ms"));
     println!("触摸到新画面    {} 毫秒", show("touch_to_frame_ms"));
+    println!(
+        "GLES 渲染       1080p 填充（每帧 8 层混合）{} 帧/秒，着色器（每像素 64 次迭代）{} 帧/秒；渲染方式 {}，{}",
+        show("gl_fill_fps"),
+        show("gl_shader_fps"),
+        result["gpu"].as_str().unwrap_or("?"),
+        result["gl_renderer"].as_str().unwrap_or("")
+    );
     println!("磁盘顺序写      {} MiB/s（{mb} MiB，含 fsync）", show("disk_write_mib_s"));
     println!("磁盘顺序读      {} MiB/s（清过页缓存）", show("disk_read_mib_s"));
     println!("磁盘随机读      每次 {} 微秒（客户机里看到的一次读盘）", show("disk_random_read_us"));

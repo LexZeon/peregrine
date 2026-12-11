@@ -106,6 +106,11 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> stop [--force]` | 停机：先让安卓把数据写到磁盘再断电，等进程退出才返回（不到一秒）。`--force` 是直接拔电源，刚写的数据可能丢 |
 | `peregrine -i <实例> bench [--json]` | 量模拟器自己的开销：陷出往返、空闲陷出、截图、触摸到画面、CPU、内存、磁盘、adb 吞吐（约 1 分钟） |
 
+图形渲染：`boot` 和 `peregrine-player` 默认 `--gpu auto`，找得到 gfxstream 的库（`libgfxstream_backend`，放在
+`peregrine` 旁边或用 `PEREGRINE_GFXSTREAM_LIB` 指定）就用电脑的显卡，否则用软件渲染；`--gpu gfxstream` 要求必须用显卡，
+`--gpu software` 强制软件渲染。实际用的是哪种看 `info` 的 `gpu` 字段。目前只有 macOS 能用显卡，库要自己构建，
+步骤见 [docs/research/gpu.md](docs/research/gpu.md)。
+
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到
 三百次左右；日志改用 `peregrine -i <实例> shell logcat -d` 取。
@@ -113,6 +118,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 排查性能问题：`boot --stats` 结束时打印各类陷出的次数；再设环境变量 `PEREGRINE_MMIO_PROFILE=1`
 会按寄存器地址列出陷出最多的 30 个。`bench` 里「客户机」开头的几项是在安卓里跑同一段代码
 （`tools/guest-probe`），和主机上的结果直接对比，包括缓存维护指令、第一次执行一页代码的代价。
+`tools/guest-glbench` 在安卓里量 GLES 的填充率和着色器算力，用来对比软件渲染和显卡渲染（构建方法见它的 `build.sh`）。
 隐藏命令 `peregrine hv-bench`（只在 ARM64 主机上有）单独量 hypervisor 本身读写一次寄存器、发一次中断要多久。
 
 看客户机开机时 CPU 花在哪：开机时设 `PEREGRINE_PC_SAMPLE_US=1000`（每个 vCPU 每毫秒采一次 PC，
@@ -155,7 +161,7 @@ claude mcp add peregrine -- peregrine mcp
 ### 图形界面
 
 ```bash
-peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x720] [--density 240] [--profile 键位方案.json]
+peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x720] [--density 240] [--profile 键位方案.json] [--gpu auto]
 ```
 
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`

@@ -257,6 +257,8 @@ mod server {
         pub adb: Option<SocketAddr>,
         /// 安卓启动到哪一级了（`provision::STAGE_*`）。没开 adb 时没法知道，一直是 0。
         pub stage: Arc<std::sync::atomic::AtomicU8>,
+        /// 实际用的渲染方式（`"gfxstream"` 或 `"software"`）。
+        pub gpu: &'static str,
     }
 
     /// 开始监听。返回的 [`RunInfo`] 由调用方写进实例目录。
@@ -358,6 +360,7 @@ mod server {
                         "height": t.display.height(),
                         "frames": t.display.generation(),
                         "adb": t.adb.map(|a| a.to_string()),
+                        "gpu": t.gpu,
                         "booted": stage >= crate::provision::STAGE_BOOTED,
                         "ready": stage >= crate::provision::STAGE_READY,
                         "pid": std::process::id(),

@@ -39,6 +39,10 @@ pub const GIC_REDIST_BASE: u64 = 0x080A_0000;
 
 pub const PCI_MMIO_BASE: u64 = 0x1000_0000;
 pub const PCI_MMIO_SIZE: u64 = 0x2eff_0000;
+/// 64 位可预取窗口：放 GPU 主机可见内存区这类按 GiB 计的 BAR。只在有设备要用时才开，
+/// 开了的话客户机内存不能超过它的起点（32 GiB）。
+pub const PCI_MMIO64_BASE: u64 = 0x8_0000_0000;
+pub const PCI_MMIO64_SIZE: u64 = 0x8_0000_0000;
 pub const PCI_PIO_BASE: u64 = 0x3eff_0000;
 pub const PCI_PIO_SIZE: u64 = 0x1_0000;
 pub const PCI_ECAM_BASE: u64 = 0x3f00_0000;

@@ -42,6 +42,8 @@ pub struct FdtConfig<'a> {
     pub virtio: &'a [VirtioSlot],
     /// 是否有 PCI 主桥（地址和中断见 [`layout`]）。
     pub pci: bool,
+    /// PCI 主桥是否带 64 位可预取窗口（[`layout::PCI_MMIO64_BASE`]）。
+    pub pci_mmio64: bool,
     /// PCI 设备的 MSI 交给这个帧。`None` 表示不支持 MSI，PCI 设备只能用 INTx。
     pub msi: Option<MsiFrame>,
     /// 给内核熵池的种子。
@@ -173,7 +175,7 @@ pub fn build(cfg: &FdtConfig) -> Result<Vec<u8>, FdtError> {
     }
 
     if cfg.pci {
-        pci_host(&mut fdt, cfg.msi.is_some())?;
+        pci_host(&mut fdt, cfg.msi.is_some(), cfg.pci_mmio64)?;
     }
 
     fdt.end_node(root)?;
@@ -181,10 +183,12 @@ pub fn build(cfg: &FdtConfig) -> Result<Vec<u8>, FdtError> {
 }
 
 /// generic ECAM 主桥。节点名和各段地址照 QEMU virt 机型，见 [`layout`] 里的说明。
-fn pci_host(fdt: &mut FdtWriter, msi: bool) -> Result<(), FdtError> {
+fn pci_host(fdt: &mut FdtWriter, msi: bool, mmio64: bool) -> Result<(), FdtError> {
     // PCI 地址第一个 cell 的高位：地址空间类型。
     const SPACE_IO: u32 = 0x0100_0000;
     const SPACE_MEM32: u32 = 0x0200_0000;
+    /// 64 位内存、可预取。
+    const SPACE_MEM64_PREFETCH: u32 = 0x4300_0000;
     let cells = |v: u64| [(v >> 32) as u32, v as u32];
 
     let node = fdt.begin_node(&format!("pcie@{:x}", layout::PCI_ECAM_BASE))?;
@@ -200,10 +204,14 @@ fn pci_host(fdt: &mut FdtWriter, msi: bool) -> Result<(), FdtError> {
 
     // 每项：PCI 地址（3 cell）、CPU 地址（2）、大小（2）。内存窗口里 PCI 地址和 CPU 地址相同。
     let mut ranges = Vec::new();
-    for (space, pci_addr, cpu_addr, size) in [
+    let mut windows = vec![
         (SPACE_IO, 0, layout::PCI_PIO_BASE, layout::PCI_PIO_SIZE),
         (SPACE_MEM32, layout::PCI_MMIO_BASE, layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE),
-    ] {
+    ];
+    if mmio64 {
+        windows.push((SPACE_MEM64_PREFETCH, layout::PCI_MMIO64_BASE, layout::PCI_MMIO64_BASE, layout::PCI_MMIO64_SIZE));
+    }
+    for (space, pci_addr, cpu_addr, size) in windows {
         ranges.push(space);
         ranges.extend(cells(pci_addr));
         ranges.extend(cells(cpu_addr));
@@ -253,6 +261,7 @@ mod tests {
             gic,
             virtio: &[VirtioSlot { base: layout::VIRTIO_BASE, spi: 16 }],
             pci,
+            pci_mmio64: pci,
             msi: pci.then_some(MsiFrame { base: layout::GIC_V2M_BASE, size: 0x1000, first_intid: 160, count: 128 }),
             rng_seed: [7; 32],
             kaslr_seed: 42,
@@ -293,6 +302,7 @@ mod tests {
         }
         // 32 位内存窗口：PCI 地址和 CPU 地址都是 0x1000_0000。
         assert!(contains(&blob, &be(&[0x0200_0000, 0, 0x1000_0000, 0, 0x1000_0000, 0, 0x2eff_0000])));
+        assert!(contains(&blob, &be(&[0x4300_0000, 0x8, 0, 0x8, 0, 0x8, 0])), "64 位可预取窗口：32 GiB 起、32 GiB 长");
         // 端口窗口紧跟在内存窗口后面。
         assert!(contains(&blob, &be(&[0x0100_0000, 0, 0, 0, 0x3eff_0000, 0, 0x1_0000])));
         // 每个槽位的 INTA 独占一条线：1 号槽是 SPI 97，2 号槽是 SPI 98；掩码保留完整的槽位号。

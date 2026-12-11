@@ -54,6 +54,10 @@ struct Args {
     #[arg(long)]
     profile: Option<PathBuf>,
 
+    /// 图形渲染：auto（有 gfxstream 就用电脑的显卡，否则用 CPU）、gfxstream、software
+    #[arg(long, default_value = "auto", value_parser = ["auto", "gfxstream", "software"])]
+    gpu: String,
+
     /// 运行这么多秒后把画面存成 PNG 并退出（自动化测试用）
     #[arg(long, requires = "screenshot")]
     exit_after: Option<u64>,
@@ -130,10 +134,14 @@ pub fn main() {
         1 => log::LevelFilter::Info,
         _ => log::LevelFilter::Debug,
     });
-    if let Err(e) = run(args) {
-        eprintln!("错误: {e:#}");
-        std::process::exit(1);
-    }
+    let code = match run(args) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("错误: {e:#}");
+            1
+        }
+    };
+    peregrine_vmm::gfxstream::exit(code)
 }
 
 /// 一台已经在跑的虚拟机，和窗口要用到的那几样东西。
@@ -173,6 +181,11 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     config.refresh_hz = args.refresh;
     // 普通用户用不上串口里的 logcat，省下的陷出留给游戏。
     config.provision.serial_logcat = false;
+    config.gpu = match args.gpu.as_str() {
+        "gfxstream" => peregrine_runtime::GpuMode::Gfxstream { library: None },
+        "software" => peregrine_runtime::GpuMode::Software,
+        _ => peregrine_runtime::GpuMode::Auto,
+    };
     if args.verbose > 0 {
         config.serial_out = Box::new(std::io::stdout());
         config.kernel_log = true;

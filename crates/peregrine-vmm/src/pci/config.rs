@@ -48,8 +48,10 @@ pub struct ConfigSpace {
     bytes: [u8; SIZE],
     /// 每个字节里驱动可写的位，其余只读。
     writable: [u8; SIZE],
-    /// 0 表示没有这个 BAR。
-    bar_sizes: [u32; NUM_BARS],
+    /// 0 表示没有这个 BAR（64 位 BAR 的高半个槽位也记 0）。
+    bar_sizes: [u64; NUM_BARS],
+    /// 这个槽位是 64 位 BAR 的低半个。
+    bar64: [bool; NUM_BARS],
     /// capability 链尾的偏移，0 表示链还是空的。
     last_cap: usize,
     next_cap: usize,
@@ -63,6 +65,7 @@ impl ConfigSpace {
             bytes: [0; SIZE],
             writable: [0; SIZE],
             bar_sizes: [0; NUM_BARS],
+            bar64: [false; NUM_BARS],
             last_cap: 0,
             next_cap: FIRST_CAP,
             msix_cap: None,
@@ -86,10 +89,24 @@ impl ConfigSpace {
             index < NUM_BARS && size.is_power_of_two() && size >= 16,
             "BAR{index} 的大小 {size:#x} 不合法"
         );
-        self.bar_sizes[index] = size;
+        self.bar_sizes[index] = size as u64;
         // 低位（含类型标志）恒为 0，正好表示「32 位、不可预取、内存」。
         let at = BAR0 + index * 4;
         self.writable[at..at + 4].copy_from_slice(&(!(size - 1)).to_le_bytes());
+    }
+
+    /// 声明一个 64 位、可预取的内存 BAR，占 `index` 和 `index + 1` 两个槽位。
+    /// 给大块的、像内存一样用的区域（比如 virtio 的共享内存区），客户机会把它放进 64 位窗口。
+    pub fn add_memory_bar64(&mut self, index: usize, size: u64) {
+        assert!(index + 1 < NUM_BARS && size.is_power_of_two() && size >= 16, "BAR{index} 的大小 {size:#x} 不合法");
+        self.bar_sizes[index] = size;
+        self.bar64[index] = true;
+        let at = BAR0 + index * 4;
+        // 类型位：bit 2..1 = 0b10（64 位），bit 3 = 可预取。只读，驱动写不掉。
+        self.bytes[at] = 0x0c;
+        let mask = !(size - 1);
+        self.writable[at..at + 4].copy_from_slice(&((mask as u32) & !0xf).to_le_bytes());
+        self.writable[at + 4..at + 8].copy_from_slice(&((mask >> 32) as u32).to_le_bytes());
     }
 
     /// 在 capability 链尾追加一项，返回它的偏移。`body` 是 ID 和 next 指针之后的内容。
@@ -165,8 +182,10 @@ impl ConfigSpace {
         let enabled = self.get16(COMMAND) & COMMAND_MEMORY != 0;
         self.bar_sizes.iter().enumerate().filter(move |(_, size)| enabled && **size != 0).map(|(index, size)| {
             let at = BAR0 + index * 4;
-            let base = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap());
-            (index, base as u64, *size as u64)
+            let low = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) & !0xf;
+            let high =
+                if self.bar64[index] { u32::from_le_bytes(self.bytes[at + 4..at + 8].try_into().unwrap()) } else { 0 };
+            (index, (high as u64) << 32 | low as u64, *size)
         })
     }
 
@@ -227,6 +246,22 @@ mod tests {
         // 按字节改写也要生效（配置空间允许 1/2/4 字节访问）。
         c.write(BAR0 + 3, 1, 0x20);
         assert_eq!(c.decoded_bars().collect::<Vec<_>>(), vec![(0, 0x2001_4000, 0x4000)]);
+    }
+
+    #[test]
+    fn a_64_bit_bar_spans_two_slots() {
+        let mut c = sample();
+        c.add_memory_bar64(2, 8 << 30);
+        let (lo, hi) = (BAR0 + 8, BAR0 + 12);
+        assert_eq!(c.read(lo, 4), 0x0c, "类型位：64 位、可预取");
+        c.write(lo, 4, 0xffff_ffff);
+        c.write(hi, 4, 0xffff_ffff);
+        assert_eq!(c.read(lo, 4), 0x0000_000c, "8 GiB 的 BAR 低 32 位全是大小以内的位");
+        assert_eq!(c.read(hi, 4), 0xffff_fffe);
+        c.write(lo, 4, 0);
+        c.write(hi, 4, 0x8);
+        c.write(COMMAND, 2, COMMAND_MEMORY as u64);
+        assert_eq!(c.decoded_bars().collect::<Vec<_>>(), vec![(2, 0x8_0000_0000, 8 << 30)], "高半个槽位不单独译码");
     }
 
     #[test]

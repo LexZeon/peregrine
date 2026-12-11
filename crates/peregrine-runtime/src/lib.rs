@@ -17,7 +17,7 @@ pub mod sensors;
 mod shutdown;
 
 #[cfg(target_arch = "aarch64")]
-pub use android::{default_cpus, start, AndroidConfig, AndroidVm};
+pub use android::{default_cpus, start, AndroidConfig, AndroidVm, GpuMode};
 #[cfg(target_arch = "aarch64")]
 pub use provision::Provision;
 #[cfg(target_arch = "aarch64")]
