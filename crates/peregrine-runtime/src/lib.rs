@@ -6,6 +6,7 @@
 #[cfg(target_arch = "aarch64")]
 mod android;
 pub mod control;
+pub mod paths;
 #[cfg(target_arch = "aarch64")]
 mod provision;
 #[cfg(target_arch = "aarch64")]

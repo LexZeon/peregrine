@@ -83,17 +83,6 @@ struct Args {
     verbose: u8,
 }
 
-/// 放镜像和数据的地方：环境变量 `PEREGRINE_HOME`，没设就是主目录下的 `.peregrine`。
-fn home() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("PEREGRINE_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(dir));
-    }
-    let base = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .context("找不到主目录，请用 --image 和 --instance 指明目录")?;
-    Ok(PathBuf::from(base).join(".peregrine"))
-}
-
 struct Logger;
 
 impl log::Log for Logger {
@@ -166,15 +155,17 @@ fn default_cpus() -> u32 {
 fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     let image = match &args.image {
         Some(dir) => dir.clone(),
-        None => home()?.join("images").join("default"),
+        None => peregrine_runtime::paths::default_image_dir().context("找不到主目录，请用 --image 指明镜像目录")?,
     };
     let instance = match &args.instance {
         Some(dir) => dir.clone(),
-        None => home()?.join("instances").join("default"),
+        None => {
+            peregrine_runtime::paths::default_instance_dir().context("找不到主目录，请用 --instance 指明数据目录")?
+        }
     };
     if !image.join("boot.img").is_file() {
         bail!(
-            "{} 里没有安卓系统镜像。\n请把 AOSP Cuttlefish 的镜像包（aosp_cf_arm64_only_phone-img-*.zip，来自 ci.android.com）\n解压到这个目录，或者用 --image 指向已经解压好的目录。",
+            "{} 里没有安卓系统镜像。\n先运行 peregrine image fetch 下载（约 1.3 GB），或者用 --image 指向已经解压好的镜像目录。",
             image.display()
         );
     }

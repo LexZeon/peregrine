@@ -65,8 +65,17 @@ peregrine doctor --json
 
 目前只有 Apple Silicon 的 Mac 能跑（Windows 后端还没在真机上验证过）。
 
-系统镜像用 AOSP 的 Cuttlefish arm64 版（`aosp_cf_arm64_only_phone-userdebug`，从 ci.android.com 下载
-`aosp_cf_arm64_only_phone-img-*.zip` 解压到一个目录）。镜像目录只读，所有改动落在实例目录里。
+系统镜像用 AOSP 的 Cuttlefish 版（arm64 主机用 `aosp_cf_arm64_only_phone-userdebug`）。一条命令下载并解压
+（1.3 GB，实测 26 秒下完、共 42 秒）：
+
+```bash
+peregrine image fetch
+```
+
+它放到 `~/.peregrine/images/default`（`--dest` 可以换地方，`PEREGRINE_HOME` 可以换根目录）。
+镜像目录只读，所有改动落在实例目录里；不给 `--image` / `--instance` 时，下面所有命令都用
+`~/.peregrine/images/default` 和 `~/.peregrine/instances/default`，所以最短的用法就是
+`peregrine image fetch` → `peregrine boot --quiet` → `peregrine wait-boot` → `peregrine shell …`。
 
 ```bash
 peregrine boot --image <镜像目录> --instance <实例目录> --quiet

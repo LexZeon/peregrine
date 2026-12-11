@@ -4,6 +4,7 @@
 mod boot;
 mod ctl;
 mod doctor;
+mod image;
 mod logger;
 #[cfg(target_arch = "aarch64")]
 mod run;
@@ -41,6 +42,11 @@ enum Command {
     /// 直接启动一个 Linux 内核，串口接到当前终端（调试用）
     #[cfg(target_arch = "aarch64")]
     Run(run::RunArgs),
+    /// 系统镜像：下载、查看默认位置
+    Image {
+        #[command(subcommand)]
+        command: image::ImageCommand,
+    },
     #[command(flatten)]
     Ctl(ctl::Ctl),
 }
@@ -51,9 +57,10 @@ fn main() {
     let result = match cli.command {
         Command::Doctor { json } => doctor::run(json),
         #[cfg(target_arch = "aarch64")]
-        Command::Boot(args) => boot::run(args),
+        Command::Boot(args) => boot::run(args, &cli.target),
         #[cfg(target_arch = "aarch64")]
         Command::Run(args) => run::run(args),
+        Command::Image { command } => image::run(command),
         Command::Ctl(command) => ctl::run(cli.target, command),
     };
     let code = match result {

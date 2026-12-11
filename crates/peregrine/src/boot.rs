@@ -12,12 +12,10 @@ use peregrine_vmm::machine::ExitReason;
 
 #[derive(Args)]
 pub struct BootArgs {
-    /// 解压后的安卓系统镜像目录（含 boot.img、super.img 等）
+    /// 解压后的安卓系统镜像目录（含 boot.img、super.img 等）；
+    /// 默认 ~/.peregrine/images/default（用 peregrine image fetch 下载）
     #[arg(long)]
-    image: PathBuf,
-    /// 这台虚拟机的数据目录（用户数据、日志）；不存在会创建
-    #[arg(long)]
-    instance: PathBuf,
+    image: Option<PathBuf>,
     /// vCPU 个数
     #[arg(long, default_value_t = 4)]
     cpus: u32,
@@ -72,14 +70,25 @@ fn save_png(frame: &Frame, path: &Path) -> Result<()> {
     crate::ctl::save_png(path, frame.width, frame.height, &bgra)
 }
 
-pub fn run(args: BootArgs) -> Result<i32> {
+pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     let (width, height) = args
         .size
         .split_once(['x', 'X'])
         .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
         .context("--size 的格式是 宽x高，例如 720x1280")?;
 
-    let mut config = AndroidConfig::new(&args.image, &args.instance);
+    let image = match args.image {
+        Some(dir) => dir,
+        None => peregrine_runtime::paths::default_image_dir().context("找不到主目录，请用 --image 指明镜像目录")?,
+    };
+    if !image.join("boot.img").is_file() {
+        anyhow::bail!(
+            "{} 里没有安卓系统镜像。\n先运行 peregrine image fetch 下载（约 1.3 GB），或者用 --image 指向已经解压好的镜像目录。",
+            image.display()
+        );
+    }
+    let instance = target.dir()?;
+    let mut config = AndroidConfig::new(&image, &instance);
     config.cpus = args.cpus;
     config.memory_mb = args.mem;
     config.width = width;
@@ -102,7 +111,7 @@ pub fn run(args: BootArgs) -> Result<i32> {
     if let Some(adb) = vm.adb {
         eprintln!("adb 地址：{adb}（adb connect {adb}）");
     }
-    eprintln!("控制通道：{}（peregrine --instance {} screenshot / tap / shell …）", vm.control.control, args.instance.display());
+    eprintln!("控制通道：{}（peregrine --instance {} screenshot / tap / shell …）", vm.control.control, instance.display());
     for log in &vm.logs {
         eprintln!("日志：{}", log.display());
     }

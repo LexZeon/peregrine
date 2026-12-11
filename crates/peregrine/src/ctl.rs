@@ -12,15 +12,25 @@ use peregrine_runtime::control::{Client, Key, KeyAction, Request, RunInfo};
 
 #[derive(Args)]
 pub struct Target {
-    /// 那台虚拟机的数据目录（启动时 --instance 给的那个）
+    /// 虚拟机的数据目录（用户数据、日志），一个目录就是一台虚拟机；
+    /// 默认 ~/.peregrine/instances/default
     #[arg(short, long, env = "PEREGRINE_INSTANCE", global = true)]
     instance: Option<PathBuf>,
 }
 
 impl Target {
+    /// 这次操作的是哪台虚拟机（它的数据目录）。
+    pub fn dir(&self) -> Result<PathBuf> {
+        match &self.instance {
+            Some(dir) => Ok(dir.clone()),
+            None => peregrine_runtime::paths::default_instance_dir()
+                .context("找不到主目录，请用 --instance（或环境变量 PEREGRINE_INSTANCE）指明虚拟机的数据目录"),
+        }
+    }
+
     fn info(&self) -> Result<RunInfo> {
-        let dir = self.instance.as_deref().context("要用 --instance（或环境变量 PEREGRINE_INSTANCE）指明是哪台虚拟机")?;
-        RunInfo::read(dir).with_context(|| format!("{} 里没有正在运行的虚拟机（先用 peregrine boot 启动）", dir.display()))
+        let dir = self.dir()?;
+        RunInfo::read(&dir).with_context(|| format!("{} 里没有正在运行的虚拟机（先用 peregrine boot 启动）", dir.display()))
     }
 
     fn control(&self) -> Result<Client> {
