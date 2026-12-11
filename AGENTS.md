@@ -55,6 +55,9 @@ git clone https://github.com/LexZeon/peregrine.git; powershell -ExecutionPolicy 
 - 需要本机已有 Rust 工具链（macOS 还需要 Xcode 命令行工具，Windows 还需要 MSVC 生成工具）；缺了会停下来并给出安装方法，不会擅自安装。
 - macOS 上会给二进制做本机签名并带上虚拟化授权（系统要求）。
 - 不修改 PATH（Windows 加 `-AddToPath` 才改用户 PATH）。
+- 装了播放器（`player` 或 `all`）时：macOS 在「应用程序」里放一个带图标的 `Peregrine.app`（`/Applications`，写不了就是
+  `~/Applications`；`--app-dir` 换地方，`--no-app` 不放）；Windows 在当前用户的开始菜单里加「Peregrine」（`-NoShortcut` 不加）。
+  点开是启动器页面。
 
 ### 需要用户本人处理的事
 
@@ -182,8 +185,20 @@ claude mcp add peregrine -- peregrine mcp
 ### 图形界面
 
 ```bash
-peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x720] [--density 240] [--profile 键位方案.json] [--gpu auto]
+peregrine-player --image <镜像目录> --instance <实例目录> [--size 1920x1080] [--density 360] [--profile 键位方案.json] [--gpu auto]
 ```
+
+不带参数打开时先显示启动器页面：「快速启动」按这台安卓上次的设置直接启动；下面是设置（清晰度、横竖屏、刷新率、内存、
+CPU、渲染、性能保持，新实例还有数据盘大小），「保存并启动」存进实例目录的 `player.json`。勾上「下次直接快速启动」后
+打开就不再显示这一页（按住 Shift 打开时照样显示）。`--quick` 跳过这一页，`--launcher` 一定显示；命令行上给了
+`--size`、`--mem` 这类参数、或者 `--screenshot` / `--exit-after` / `--drop` 这类自动化参数时也不显示，命令行参数优先于
+`player.json`。自动化测试想走一遍「启动器 → 播放器窗口」时设环境变量 `PEREGRINE_LAUNCHER_AUTOSTART=1`
+（画完两帧自己点「快速启动」）；隐藏参数 `--launcher-png <文件>` 不开窗口、把启动器页面画成 PNG。
+
+清晰度：默认「自动」，按主显示器的缩放算——窗口默认 1280×720 个点（不超过屏幕的 85%），安卓的分辨率取这个窗口的实际像素
+（72 的倍数，720 到 2160 之间），画面一比一显示：Retina 屏上是 2560×1440 左右，Windows 150% 缩放的屏上是 1920×1080，
+不缩放的屏上还是 1280×720。也可以选 720p / 1080p / 1440p / 2160p。屏幕密度按分辨率跟着变（720p 是 240 dpi，1080p 是 360），
+安卓界面的大小不变、只是更细；`--size` 不给 `--density` 时也这样算。分辨率越高越吃显卡，游戏卡时降一档。
 
 安卓的屏幕刷新率：用显卡渲染时默认和主显示器一样（120 Hz 时触摸到画面比 60 Hz 快将近一半），软件渲染时 60
 （软件渲染提高刷新率不更快，只更费 CPU）；`--refresh <Hz>` 可以指定。`boot` 默认 60，也有 `--refresh`。

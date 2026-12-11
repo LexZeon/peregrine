@@ -5,3 +5,7 @@
 *.qcow2
 *.log
 .DS_Store
+/tools/*/target
+# make-icon 生成的中间文件，iconutil 用完就不需要了
+/assets/icon/Peregrine.iconset
+/assets/icon/preview.png

@@ -1,0 +1,12 @@
+[package]
+name = "make-icon"
+description = "画 Peregrine 的软件图标，生成 assets/icon 里的 PNG、ICO 和 macOS 的 iconset"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 独立的小工具，不属于上层的工作区，也不随程序发布。
+[workspace]
+
+[dependencies]
+tiny-skia = "0.11"

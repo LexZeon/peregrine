@@ -12,10 +12,11 @@ use peregrine_keymap::{Engine, InputEvent, Key, Output, Profile, TouchPhase as M
 use peregrine_vmm::display::Display;
 use peregrine_vmm::virtio::input::{Keyboard, TouchPhase, TouchPoint, TouchScreen};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
@@ -52,6 +53,8 @@ pub struct Session {
     pub boost: Option<Arc<peregrine_hv::HostBoost>>,
     /// 安卓用的是显卡渲染（gfxstream）：试着让渲染器直接画到窗口上，画面不经过 CPU。
     pub gpu_direct: bool,
+    /// 窗口默认大小 = 安卓的像素 × 这个比例（逻辑点）。密度按分辨率提高时它变小，窗口大小不变。
+    pub ui_scale: f64,
     /// 安卓的 adb 地址；拖进窗口的文件经它装进安卓。没有时不接受拖入。
     pub adb: Option<SocketAddr>,
     /// 一启动就当作拖了进来的文件（`--drop`，自动化测试用）。
@@ -87,8 +90,11 @@ struct App {
 }
 
 /// 运行窗口事件循环直到窗口关闭或虚拟机停机。`setup` 拿到的代理可以从别的线程往窗口发事件。
-pub fn run(session: Session, setup: impl FnOnce(EventLoopProxy<UserEvent>)) -> Result<()> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+pub fn run(
+    event_loop: &mut EventLoop<UserEvent>,
+    session: Session,
+    setup: impl FnOnce(EventLoopProxy<UserEvent>),
+) -> Result<()> {
     let redraw_pending = Arc::new(AtomicBool::new(false));
     if !session.gpu_direct {
         // 窗口靠 CPU 画画面：每帧都要像素。
@@ -137,7 +143,7 @@ pub fn run(session: Session, setup: impl FnOnce(EventLoopProxy<UserEvent>)) -> R
         status: None,
     };
     app.direct = app.session.gpu_direct;
-    event_loop.run_app(&mut app)?;
+    event_loop.run_app_on_demand(&mut app)?;
     match app.error {
         Some(e) => Err(anyhow!(e)),
         None => Ok(()),
@@ -146,17 +152,36 @@ pub fn run(session: Session, setup: impl FnOnce(EventLoopProxy<UserEvent>)) -> R
 
 impl App {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        let (width, height) = (self.session.display.width() as f64, self.session.display.height() as f64);
-        // 初始大小：尽量 1:1，但不超过屏幕的 85%。
+        let (pixels_w, pixels_h) = (self.session.display.width(), self.session.display.height());
+        let (width, height) = (pixels_w as f64 * self.session.ui_scale, pixels_h as f64 * self.session.ui_scale);
+        // 初始大小：安卓界面按 240 dpi 时的大小，但不超过屏幕的 85%。
         let mut scale = 1.0f64;
+        let mut monitor_scale = 1.0;
         if let Some(monitor) = event_loop.primary_monitor() {
-            let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
-            scale = scale.min(size.width * 0.85 / width).min(size.height * 0.85 / height);
+            monitor_scale = monitor.scale_factor();
+            let size = monitor.size().to_logical::<f64>(monitor_scale);
+            let share = crate::settings::WINDOW_SHARE;
+            scale = scale.min(size.width * share / width).min(size.height * share / height);
         }
+        let logical = LogicalSize::new(width * scale, height * scale);
+        // 实际像素和安卓的分辨率差不多时干脆一比一：画面不缩放最清楚（自动清晰度就是按这个算的）。
+        let physical = logical.to_physical::<f64>(monitor_scale);
+        let size: winit::dpi::Size = if (physical.height - pixels_h as f64).abs() <= pixels_h as f64 * 0.08 {
+            PhysicalSize::new(pixels_w, pixels_h).into()
+        } else {
+            logical.into()
+        };
         let attributes = Window::default_attributes()
             .with_title(&self.session.title)
             .with_active(self.session.take_focus)
-            .with_inner_size(LogicalSize::new(width * scale, height * scale));
+            .with_window_icon(crate::icon::window_icon())
+            .with_inner_size(size);
+        // Windows 的任务栏按钮用窗口的大图标（with_window_icon 设的是标题栏的小图标）。
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes.with_taskbar_icon(crate::icon::window_icon())
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow!("创建绘图上下文失败: {e}"))?;
         let surface = Surface::new(&context, window.clone()).map_err(|e| anyhow!("创建绘图表面失败: {e}"))?;

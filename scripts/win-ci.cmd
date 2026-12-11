@@ -85,6 +85,7 @@ echo INSTALL_EXIT=%ERRORLEVEL%
 copy /y "%LOCALAPPDATA%\Peregrine\bin\gfxstream_backend.dll" target\release\gfxstream_backend.dll >nul
 echo GFXCOPY_EXIT=%ERRORLEVEL%
 %EXE% doctor --json
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\win-ci-shortcut.ps1
 exit /b 0
 
 :test
@@ -173,40 +174,37 @@ echo == player
 set "PLAYER=%LOCALAPPDATA%\Peregrine\bin\peregrine-player.exe"
 set "INSTP=%LOCALAPPDATA%\Peregrine\instances\ci-player"
 if exist "%INSTP%" rmdir /s /q "%INSTP%"
-start "" /b cmd /c ""%PLAYER%" -v --instance "%INSTP%" --size 720x1280 --density 320 > "%TEMP%\peregrine-player.log" 2>&1"
+rem The launcher page drawn to a PNG (with this system's Chinese font), pushed with the log for a look.
+rem The player is a GUI program: start /wait, or cmd does not wait for it.
+start /wait "" "%PLAYER%" --instance "%INSTP%" --launcher-png "%OUT%\launcher.png"
+echo LAUNCHER_PNG_EXIT=%ERRORLEVEL%
+rem Open it the way a user does: the launcher page, then the player window on the same event loop, with the
+rem default settings ("auto" clarity from this screen's size and scaling). PEREGRINE_LAUNCHER_AUTOSTART presses
+rem "quick start" after two frames.
+set PEREGRINE_LAUNCHER_AUTOSTART=1
+start "" /b cmd /c ""%PLAYER%" -v --launcher --instance "%INSTP%" > "%TEMP%\peregrine-player.log" 2>&1"
+set PEREGRINE_LAUNCHER_AUTOSTART=
 %EXE% --instance "%INSTP%" wait-boot --no-network --timeout 180
 echo PLAYER_WAITBOOT_EXIT=%ERRORLEVEL%
 %EXE% --instance "%INSTP%" info
+type "%INSTP%\player.json"
 call :publish
 ping -n 4 127.0.0.1 >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\win-ci-capture.ps1 -Process peregrine-player -Out "%OUT%\player"
 echo PLAYER_CAPTURE_EXIT=%ERRORLEVEL%
+rem Touch-to-frame here is slower than in the headless bench above (20 ms against 7-12 ms in run 14) because the
+rem instance is fresh: Android is still compiling in the background. The same fresh instance booted headless
+rem measured 20.6 ms, and the player a minute later 19.9 ms, so the window costs nothing measurable.
 echo == player bench
 %EXE% --instance "%INSTP%" bench
 echo PLAYER_BENCH_EXIT=%ERRORLEVEL%
 call :swipecost "%INSTP%" player
-rem The player's touch-to-frame (20 ms) is much slower than the headless boot's (7-12 ms), with either display path.
-rem The headless bench runs a minute or two after boot, the player's ten seconds after the desktop appears:
-rem bench the player again a minute later, then the same instance without a window, as early as the player.
-echo == player bench late
-ping -n 61 127.0.0.1 >nul
-%EXE% --instance "%INSTP%" bench
-echo PLAYER_LATE_BENCH_EXIT=%ERRORLEVEL%
 %EXE% --instance "%INSTP%" stop
 echo PLAYER_STOP_EXIT=%ERRORLEVEL%
 ping -n 4 127.0.0.1 >nul
 tasklist /fi "imagename eq peregrine-player.exe" | findstr /i /c:"peregrine-player" >nul && echo PLAYER_STILL_RUNNING
 echo == player log
 type "%TEMP%\peregrine-player.log"
-echo == headless early
-start "" /b cmd /c "%EXE% --instance "%INSTP%" boot --quiet > "%TEMP%\peregrine-headless-early.log" 2>&1"
-%EXE% --instance "%INSTP%" wait-boot --no-network --timeout 180
-echo HEADLESS_EARLY_WAITBOOT_EXIT=%ERRORLEVEL%
-ping -n 11 127.0.0.1 >nul
-%EXE% --instance "%INSTP%" bench
-echo HEADLESS_EARLY_BENCH_EXIT=%ERRORLEVEL%
-%EXE% --instance "%INSTP%" stop
-echo HEADLESS_EARLY_STOP_EXIT=%ERRORLEVEL%
 exit /b 0
 
 :publish

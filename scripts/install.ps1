@@ -2,7 +2,7 @@
 #
 #     irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1 | iex
 #     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1))) -WithImage -WithGpu
-#     powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Edition dev|player|all] [-Prefix DIR] [-AddToPath] [-WithImage] [-WithGpu]
+#     powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Edition dev|player|all] [-Prefix DIR] [-AddToPath] [-WithImage] [-WithGpu] [-NoShortcut]
 #
 # The options are explained (in Chinese) in scripts\install-main.ps1 and AGENTS.md. This file only finds the source
 # (the repository it sits in, or a clone in PREFIX\src) and hands over to scripts\install-main.ps1.
@@ -18,7 +18,8 @@ param(
     [string]$Ref = $(if ($env:PEREGRINE_REF) { $env:PEREGRINE_REF } else { 'main' }),
     [switch]$AddToPath,
     [switch]$WithImage,
-    [switch]$WithGpu
+    [switch]$WithGpu,
+    [switch]$NoShortcut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,4 +73,4 @@ if (-not $src) {
 }
 
 & (Join-Path $src 'scripts\install-main.ps1') -Source $src -Edition $Edition -Prefix $Prefix `
-    -AddToPath:$AddToPath -WithImage:$WithImage -WithGpu:$WithGpu
+    -AddToPath:$AddToPath -WithImage:$WithImage -WithGpu:$WithGpu -NoShortcut:$NoShortcut

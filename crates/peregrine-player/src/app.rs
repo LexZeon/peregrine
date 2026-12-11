@@ -17,6 +17,10 @@ use peregrine_vmm::virtio::input::{Keyboard, TouchScreen};
 use peregrine_vmm::virtio::rng::Rng;
 use peregrine_vmm::virtio::VirtioDevice;
 
+use winit::event_loop::EventLoop;
+
+use crate::launcher::{self, Choice};
+use crate::settings::{self, Settings};
 use crate::window::{self, Session, UserEvent};
 
 #[derive(Parser)]
@@ -30,25 +34,37 @@ struct Args {
     #[arg(long)]
     instance: Option<PathBuf>,
 
+    /// 不显示启动器页面，直接按上次的设置启动
+    #[arg(long, conflicts_with = "launcher")]
+    quick: bool,
+
+    /// 显示启动器页面（即使设了「下次直接快速启动」）
+    #[arg(long)]
+    launcher: bool,
+
+    /// 【测试】把启动器页面画成 PNG 后退出，不开窗口
+    #[arg(long, hide = true)]
+    launcher_png: Option<PathBuf>,
+
     /// vCPU 个数（默认：主机逻辑核数的一半，2 到 8 之间）
     #[arg(long)]
     cpus: Option<u32>,
 
-    /// 内存大小，单位 MiB
-    #[arg(long, default_value_t = 4096)]
-    mem: u64,
+    /// 内存大小，单位 MiB（默认 4096，或启动器里设的）
+    #[arg(long)]
+    mem: Option<u64>,
 
-    /// 用户数据盘大小，单位 GiB（只在新建实例时生效；稀疏文件，用多少占多少）
-    #[arg(long, default_value_t = peregrine_runtime::DEFAULT_DATA_GIB, value_parser = clap::value_parser!(u64).range(4..=4096))]
-    data_size: u64,
+    /// 用户数据盘大小，单位 GiB（只在新建实例时生效；稀疏文件，用多少占多少；默认 64）
+    #[arg(long, value_parser = clap::value_parser!(u64).range(4..=4096))]
+    data_size: Option<u64>,
 
-    /// 屏幕分辨率，例如 1080x2400
-    #[arg(long, default_value = "1280x720")]
-    size: String,
+    /// 屏幕分辨率，例如 1920x1080（默认按屏幕缩放自动定，或启动器里设的清晰度）
+    #[arg(long)]
+    size: Option<String>,
 
-    /// 屏幕密度（dpi）
-    #[arg(long, default_value_t = 240)]
-    density: u32,
+    /// 屏幕密度（dpi）；默认按分辨率算，界面大小和 1280×720、240 dpi 时一样
+    #[arg(long)]
+    density: Option<u32>,
 
     /// 屏幕刷新率（Hz）；默认用显卡渲染时和主显示器一样（读不到时 60），软件渲染时 60。
     /// 越高触摸到画面越快，动画时也越费电
@@ -60,16 +76,16 @@ struct Args {
     profile: Option<PathBuf>,
 
     /// 图形渲染：auto（有 gfxstream 就用电脑的显卡，否则用 CPU）、gfxstream、software
-    #[arg(long, default_value = "auto", value_parser = ["auto", "gfxstream", "software"])]
-    gpu: String,
+    #[arg(long, value_parser = ["auto", "gfxstream", "software"])]
+    gpu: Option<String>,
 
     /// 用显卡渲染时也让 CPU 把每帧画面拷到窗口上，而不是由显卡直接画（排查显示问题用，会慢一些）
     #[arg(long)]
     copy_frames: bool,
 
     /// 性能保持：安卓忙时让电脑保持高性能状态。auto（Windows 上插着电时开）、on、off
-    #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
-    host_boost: String,
+    #[arg(long, value_parser = ["auto", "on", "off"])]
+    host_boost: Option<String>,
 
     /// 运行这么多秒后把画面存成 PNG 并退出（自动化测试用）
     #[arg(long, requires = "screenshot")]
@@ -135,6 +151,18 @@ pub fn main() {
         Some(_) => None,
         None => args.instance.clone().or_else(peregrine_runtime::paths::default_instance_dir),
     };
+    if let (Some(png), Some(instance)) = (&args.launcher_png, &instance) {
+        crate::logging::init(args.verbose, None);
+        let image = args.image.clone().or_else(peregrine_runtime::paths::default_image_dir).unwrap_or_default();
+        let code = match launcher::render_png(instance, &image, png, 2.0) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     crate::logging::init(args.verbose, instance.as_deref());
     let code = match run(args) {
         Ok(()) => 0,
@@ -181,11 +209,11 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     }
     let mut config = peregrine_runtime::AndroidConfig::new(&image, &instance);
     config.cpus = args.cpus.unwrap_or_else(peregrine_runtime::default_cpus);
-    config.memory_mb = args.mem;
-    config.data_gib = args.data_size;
+    config.memory_mb = args.mem.unwrap_or(config.memory_mb);
+    config.data_gib = args.data_size.unwrap_or(config.data_gib);
     config.width = width;
     config.height = height;
-    config.density = args.density;
+    config.density = args.density.unwrap_or_else(|| settings::density_for(width.min(height)));
     config.refresh_hz = refresh_hz(args);
     if args.refresh.is_none() {
         config.software_refresh_hz = Some(60);
@@ -193,8 +221,8 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     // 普通用户用不上串口里的 logcat，省下的陷出留给游戏。
     config.provision.serial_logcat = false;
     config.gpu_window = !args.copy_frames;
-    config.host_boost = args.host_boost.parse().map_err(anyhow::Error::msg)?;
-    config.gpu = match args.gpu.as_str() {
+    config.host_boost = args.host_boost.as_deref().unwrap_or("auto").parse().map_err(anyhow::Error::msg)?;
+    config.gpu = match args.gpu.as_deref().unwrap_or("auto") {
         "gfxstream" => peregrine_runtime::GpuMode::Gfxstream { library: None },
         "software" => peregrine_runtime::GpuMode::Software,
         _ => peregrine_runtime::GpuMode::Auto,
@@ -244,7 +272,7 @@ fn start_linux(args: &Args, kernel: &Path, width: u32, height: u32) -> Result<Ru
 
     let machine = Arc::new(Machine::new(MachineConfig {
         cpus: args.cpus.unwrap_or_else(peregrine_runtime::default_cpus),
-        mem_size: args.mem << 20,
+        mem_size: args.mem.unwrap_or(2048) << 20,
         kernel,
         initrd,
         cmdline: args.cmdline.clone(),
@@ -283,12 +311,69 @@ fn refresh_hz(args: &Args) -> u32 {
     crate::screen::main_display_refresh_hz().map_or(60, |hz| hz.clamp(30, 240))
 }
 
-fn run(args: Args) -> Result<()> {
+/// 命令行上没给的，用这台安卓的启动设置（`player.json`）补上；该显示启动器页面时先让用户看、改。
+/// 用户在启动器里取消时返回 `false`。
+fn apply_settings(
+    args: &mut Args,
+    instance: &Path,
+    image: &Path,
+    event_loop: &mut EventLoop<UserEvent>,
+) -> Result<bool> {
+    let shaped = args.size.is_some()
+        || args.density.is_some()
+        || args.mem.is_some()
+        || args.cpus.is_some()
+        || args.refresh.is_some()
+        || args.gpu.is_some()
+        || args.host_boost.is_some()
+        || args.data_size.is_some();
+    let automated = args.screenshot.is_some() || args.exit_after.is_some() || !args.drop.is_empty();
+    let mut settings = Settings::load(instance);
+    let show = args.launcher
+        || (!args.quick && !shaped && !automated && (!settings.skip_launcher || crate::screen::shift_held()));
+    if show {
+        match launcher::run(event_loop, instance, image) {
+            Ok(Choice::Start) => settings = Settings::load(instance),
+            Ok(Choice::Cancel) => return Ok(false),
+            Err(e) => log::warn!("启动器页面打不开（{e:#}），按上次的设置直接启动"),
+        }
+    }
+    let resolved = settings.resolve(crate::screen::main_display().as_ref());
+    if args.size.is_none() {
+        args.size = Some(format!("{}x{}", resolved.width, resolved.height));
+        args.density = args.density.or(Some(resolved.density));
+    }
+    args.mem = args.mem.or(Some(settings.memory_mb));
+    args.cpus = args.cpus.or(settings.cpus);
+    args.refresh = args.refresh.or(settings.refresh_hz);
+    args.gpu = args.gpu.take().or(Some(settings.gpu));
+    args.host_boost = args.host_boost.take().or(Some(settings.host_boost));
+    args.data_size = args.data_size.or(Some(settings.data_gib));
+    Ok(true)
+}
+
+fn run(mut args: Args) -> Result<()> {
     let check = peregrine_hv::check_host();
     if !check.available {
         bail!("{}不可用：{}{}", check.backend, check.detail, check.fix.map(|f| format!("\n修复方法：{f}")).unwrap_or_default());
     }
-    let (width, height) = parse_size(&args.size)?;
+    let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    if args.kernel.is_none() {
+        let instance = match &args.instance {
+            Some(dir) => dir.clone(),
+            None => peregrine_runtime::paths::default_instance_dir()
+                .context("找不到主目录，请用 --instance 指明数据目录")?,
+        };
+        let image = match &args.image {
+            Some(dir) => dir.clone(),
+            None => peregrine_runtime::paths::default_image_dir().context("找不到主目录，请用 --image 指明镜像目录")?,
+        };
+        if !apply_settings(&mut args, &instance, &image, &mut event_loop)? {
+            return Ok(());
+        }
+    }
+    let (width, height) = parse_size(args.size.as_deref().unwrap_or("1280x720"))?;
+    let density = args.density.unwrap_or_else(|| settings::density_for(width.min(height)));
     let profile = match &args.profile {
         Some(path) => {
             let text = std::fs::read_to_string(path).with_context(|| format!("读取键位方案 {}", path.display()))?;
@@ -313,7 +398,7 @@ fn run(args: Args) -> Result<()> {
         None => start_android(&args, width, height)?,
     };
     let Running { machine, display, touch, keyboard, title, _android } = running;
-    log::info!("安卓屏幕刷新率 {} Hz（--refresh 可以改）", display.refresh_hz());
+    log::info!("安卓屏幕 {width}×{height}、{density} dpi，刷新率 {} Hz", display.refresh_hz());
 
     let closer = machine.clone();
     let adb = _android.as_ref().and_then(|vm| vm.adb);
@@ -326,6 +411,8 @@ fn run(args: Args) -> Result<()> {
         profile,
         boost: _android.as_ref().map(|vm| vm.boost.clone()),
         gpu_direct: !args.copy_frames && _android.as_ref().is_some_and(|vm| vm.gpu == "gfxstream"),
+        // 安卓的界面按 240 dpi 时的大小显示：清晰度高的画面不会把窗口撑大，只是更细。
+        ui_scale: if args.kernel.is_some() { 1.0 } else { 240.0 / density as f64 },
         adb,
         dropped: args.drop.clone(),
         // 关窗口不是拔电源：先让安卓把数据落盘。
@@ -333,7 +420,7 @@ fn run(args: Args) -> Result<()> {
     };
     let watcher = machine.clone();
     let exit_after = args.exit_after;
-    let result = window::run(session, move |proxy| {
+    let result = window::run(&mut event_loop, session, move |proxy| {
         std::thread::spawn(move || {
             let reason = match exit_after {
                 None => watcher.wait(),

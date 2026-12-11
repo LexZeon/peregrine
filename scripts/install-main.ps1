@@ -5,7 +5,7 @@
 .DESCRIPTION
   不要直接运行这个文件：入口是 scripts\install.ps1，它找到（或下载）源码后把参数原样交过来，另加 -Source。
   在仓库里运行：
-      powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Edition dev|player|all] [-Prefix 目录] [-AddToPath] [-WithImage] [-WithGpu]
+      powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Edition dev|player|all] [-Prefix 目录] [-AddToPath] [-WithImage] [-WithGpu] [-NoShortcut]
   不先克隆仓库、一条命令安装：
       irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1 | iex
 
@@ -21,7 +21,10 @@
   （比软件渲染快十几到几十倍）。要本机有 git 和 Python 3；编译器（llvm-mingw）和 meson 下载到 -Prefix 里，
   第一次约多下载 190 MB、多花一两分钟。这一步失败不影响别的，安卓会用软件渲染。见 scripts\build-gfxstream.ps1。
 
-  脚本不需要管理员权限，只往 -Prefix（默认 %LOCALAPPDATA%\Peregrine）里写东西；
+  装了播放器（player 或 all）时，在当前用户的开始菜单里加一个带图标的「Peregrine」，点开是启动器页面；
+  -NoShortcut 不加。
+
+  脚本不需要管理员权限，只往 -Prefix（默认 %LOCALAPPDATA%\Peregrine）和开始菜单里写东西；
   只有加了 -AddToPath 才会修改当前用户的 PATH。
   运行虚拟机需要 Windows 功能「Windows 虚拟机监控程序平台」，没开启时脚本会告诉你怎么开（那一步需要管理员权限并重启）。
 #>
@@ -33,7 +36,8 @@ param(
     [string]$Prefix = $(if ($env:PEREGRINE_HOME) { $env:PEREGRINE_HOME } else { Join-Path $env:LOCALAPPDATA 'Peregrine' }),
     [switch]$AddToPath,
     [switch]$WithImage,
-    [switch]$WithGpu
+    [switch]$WithGpu,
+    [switch]$NoShortcut
 )
 
 # 这个文件带 UTF-8 BOM：Windows PowerShell 5.1 按系统的 ANSI 代码页读不带 BOM 的脚本，中文系统（936）上中文字符串会
@@ -111,6 +115,33 @@ if ($WithGpu) {
     }
 }
 
+# 开始菜单里的 Peregrine（当前用户的，不需要管理员权限）。图标文件放在安装目录里，快捷方式指着它。
+$shortcutNote = $null
+if (($packages -contains 'peregrine-player') -and -not $NoShortcut) {
+    try {
+        $icon = Join-Path $Prefix 'peregrine.ico'
+        Copy-Item (Join-Path $src 'assets\icon\peregrine.ico') $icon -Force
+        $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Peregrine.lnk'
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($lnk)
+        $shortcut.TargetPath = Join-Path $bin 'peregrine-player.exe'
+        $shortcut.WorkingDirectory = $Prefix
+        $shortcut.IconLocation = "$icon,0"
+        $shortcut.Description = 'Peregrine 安卓模拟器'
+        # 装在别处时（-Prefix / PEREGRINE_HOME）快捷方式带不了环境变量，直接告诉播放器镜像和数据在哪。
+        $defaultPrefix = Join-Path $env:LOCALAPPDATA 'Peregrine'
+        if ($Prefix.TrimEnd('\') -ne $defaultPrefix.TrimEnd('\')) {
+            $shortcut.Arguments = ('--image "{0}" --instance "{1}"' -f (Join-Path $Prefix 'images\default'), (Join-Path $Prefix 'instances\default'))
+        }
+        $shortcut.Save()
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        Say "开始菜单里加了 Peregrine：$lnk"
+        $shortcutNote = '开始菜单里的 Peregrine 点开就能用（先显示启动器：快速启动，或者改清晰度等设置再启动）。'
+    } catch {
+        Write-Host "警告: 开始菜单快捷方式没建成（$_），命令行的 peregrine-player 照样能用。" -ForegroundColor Yellow
+    }
+}
+
 if ($packages -contains 'peregrine') {
     Say '检查环境'
     Invoke-Native (Join-Path $bin 'peregrine.exe') doctor
@@ -138,6 +169,7 @@ if (($userPath -split ';') -notcontains $bin) {
 }
 Say ("完成：" + ((Get-ChildItem $bin -Filter *.exe | ForEach-Object Name) -join ' '))
 if ($gpuNote) { Write-Host $gpuNote }
+if ($shortcutNote) { Write-Host $shortcutNote }
 if ($packages -contains 'peregrine') {
     if (-not $WithImage) { Write-Host '下一步：peregrine image fetch      下载安卓系统镜像（约 1.3 GB）' }
     Write-Host '启动：  peregrine boot --quiet     无界面运行，另开终端用 peregrine shell / screenshot / tap 操作'
