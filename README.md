@@ -5,8 +5,8 @@
 > **状态：早期开发中。** 在 Apple Silicon 的 Mac 上已经能把 AOSP 的安卓 17（Cuttlefish arm64 镜像）启动到桌面
 > （从启动命令到桌面可用约 4 秒，再过约 4 秒联网；空闲时每秒只陷出几十次），触摸、按键、截图、adb 都能用。
 > Windows 11 ARM64 真机上同一套代码也能把安卓启动到桌面并联网（再次开机到桌面约 5.3 秒，Mac 约 3.4 秒），还在优化。
-> Mac 上的 GPU 加速（virtio-gpu 3D + gfxstream，用 Mac 自己的显卡）已经能用：安卓里 GLES 比软件渲染快 26–43 倍，
-> 安装脚本加 `--with-gpu` 就会装上（见 [AGENTS.md](AGENTS.md)），Windows 上还没有。
+> GPU 加速（virtio-gpu 3D + gfxstream，用电脑自己的显卡）在 Mac 和 Windows ARM64 上都能用了：安卓里 GLES 比软件渲染
+> 快十几到几十倍，安装脚本加 `--with-gpu`（Windows 是 `-WithGpu`）就会装上（见 [AGENTS.md](AGENTS.md)）。
 > 下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
 
 ## 设计
@@ -47,9 +47,11 @@
 - [x] HVF 后端、arm64 机器模型，启动 Linux 到串口 shell（多核、正常关机）
 - [x] PCI 主桥 + virtio-pci：MSI-X（每个队列一个向量，经 GICv2m 帧落到 SPI 上），不支持 MSI 时每个槽位独占一条 INTx 线
 - [x] virtio-blk / console / rng / gpu / input（多点触摸、键盘）/ vsock
-- [x] GPU 加速（macOS）：virtio-gpu 3D + gfxstream + MoltenVK，安卓的 SurfaceFlinger、系统界面、应用的 GLES / Vulkan
-      都跑在 Mac 的显卡上。1080p 下 GLES 填充 3460 帧/秒、复杂着色器 2843 帧/秒，软件渲染分别是 131 和 65
-      （`tools/guest-glbench`）。有 gfxstream 的库就自动用，没有就退回软件渲染（`--gpu`，见 [AGENTS.md](AGENTS.md)）
+- [x] GPU 加速：virtio-gpu 3D + gfxstream，安卓的 SurfaceFlinger、系统界面、应用的 GLES / Vulkan 都跑在电脑的显卡上。
+      macOS 上走 MoltenVK：1080p 下 GLES 填充 3460 帧/秒、复杂着色器 2843 帧/秒，软件渲染分别是 131 和 65
+      （`tools/guest-glbench`）。Windows 上走显卡驱动的 Vulkan（ARM64 真机，NVIDIA 显卡）：填充 3221、着色器 4696 帧/秒，
+      软件渲染 188 和 119，触摸到画面 7.1 毫秒（软件渲染 13.4）。有 gfxstream 的库就自动用，没有就退回软件渲染
+      （`--gpu`，见 [AGENTS.md](AGENTS.md)）
 - [x] 磁盘后端：安卓稀疏镜像、写时复制、GPT 组合盘（原始镜像只读，改动落在实例目录）
 - [x] 启动安卓 17（AOSP Cuttlefish arm64）到桌面：`peregrine boot --image <镜像目录> --instance <实例目录>`
 - [x] 传感器（加速度、陀螺仪、地磁、光线、气压等）的主机侧
@@ -91,7 +93,7 @@
 
 还没做的：
 
-- [ ] Windows 上的 GPU 加速（加载、退出、窗口接口已写好，缺 Windows 版 gfxstream 库的构建和实测）
+- [ ] Windows x64 上的 GPU 加速实测（库照样能构建，但 x64 上安卓还起不来）
 - [ ] 蓝牙、电话、定位、摄像头的主机侧
 - [ ] 与现有模拟器的性能对比
 

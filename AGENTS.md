@@ -15,14 +15,18 @@ curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/inst
 
 `--with-image`（Windows 是 `-WithImage`）让脚本装完顺便下载安卓系统镜像（约 1.3 GB），之后 `peregrine boot --quiet`
 或 `peregrine-player` 就能直接启动；不加的话之后单独运行 `peregrine image fetch`。
-`--with-gpu`（只有 macOS）再构建 gfxstream，让安卓用这台 Mac 的显卡渲染（比软件渲染快几十倍，约多半分钟）。
-它要 `meson`、`ninja` 和 MoltenVK，缺了就跳过这一步、给出 `brew install meson ninja molten-vk`，其余照常装好。
+`--with-gpu`（Windows 是 `-WithGpu`）再构建 gfxstream，让安卓用这台电脑的显卡渲染（比软件渲染快十几到几十倍）。
+macOS 上它要 `meson`、`ninja` 和 MoltenVK，缺了就跳过这一步、给出 `brew install meson ninja molten-vk`，约多半分钟；
+Windows 上要 git 和 Python 3，编译器（llvm-mingw，官方发布包、核对校验和）和 meson 自动下载到安装目录里，
+第一次约多下载 190 MB、多一两分钟。这一步失败不影响别的，安卓会用软件渲染。
 
 **Windows 11（x64 或 ARM64），PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1))) -Edition all -WithImage -WithGpu
 ```
+
+（只要默认选项时可以简写成 `irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1 | iex`。）
 
 仓库还是私有的时候上面两个地址需要登录才能访问，这时改用已登录的 git 克隆后在仓库里运行同一个脚本：
 
@@ -31,7 +35,7 @@ git clone https://github.com/LexZeon/peregrine.git && sh peregrine/scripts/insta
 ```
 
 ```powershell
-git clone https://github.com/LexZeon/peregrine.git; powershell -ExecutionPolicy Bypass -File peregrine\scripts\install.ps1 -Edition all -WithImage
+git clone https://github.com/LexZeon/peregrine.git; powershell -ExecutionPolicy Bypass -File peregrine\scripts\install.ps1 -Edition all -WithImage -WithGpu
 ```
 
 ### 版本
@@ -111,8 +115,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 
 图形渲染：`boot` 和 `peregrine-player` 默认 `--gpu auto`，找得到 gfxstream 的库（`libgfxstream_backend`，放在
 `peregrine` 旁边或用 `PEREGRINE_GFXSTREAM_LIB` 指定）就用电脑的显卡，否则用软件渲染；`--gpu gfxstream` 要求必须用显卡，
-`--gpu software` 强制软件渲染。实际用的是哪种看 `info` 的 `gpu` 字段。目前只有 macOS 能用显卡，库由安装脚本的
-`--with-gpu` 构建，细节见 [docs/research/gpu.md](docs/research/gpu.md)。用显卡时播放器的画面由显卡直接画到窗口上；
+`--gpu software` 强制软件渲染。实际用的是哪种看 `info` 的 `gpu` 字段。macOS 和 Windows 都能用显卡（Windows 上的库叫
+`gfxstream_backend.dll`），库由安装脚本的 `--with-gpu` / `-WithGpu` 构建，细节见 [docs/research/gpu.md](docs/research/gpu.md)。用显卡时播放器的画面由显卡直接画到窗口上；
 显示不对时给 `peregrine-player` 加 `--copy-frames` 换回由 CPU 拷贝画面。截图（`screenshot`、`--screenshot`）两种情况都能用。
 
 性能保持：`boot` 和 `peregrine-player` 默认 `--host-boost auto`。Windows 上安卓在忙、电脑插着电时，主机上开一个
@@ -151,6 +155,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `PEREGRINE_IO_HANDLES` | 8 | 仅 Windows：每个镜像文件多开几个句柄，让几个线程同时读写时不在同一个文件对象上排队，1..32 |
 | `PEREGRINE_IO_PERF` | — | 0 不提升设备线程的调度等级，2 像以前那样把设备线程也限定在性能核上（会和 vCPU 抢核） |
 | `PEREGRINE_HOST_BOOST` | auto | 同 `--host-boost`，优先于命令行参数 |
+| `PEREGRINE_GFXSTREAM_FEATURES` | — | 原样交给 gfxstream 的特性开关，形如 `VulkanAllocateHostMemory:enabled,名字:disabled` |
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
@@ -196,8 +201,10 @@ scripts\win-ci.cmd
 scripts\win-ci.cmd android
 ```
 
-第一条：release 编译、`peregrine doctor`、全部测试。第二条再多做几步：下载系统镜像、用一台全新的实例（`instances\ci`）
-启动安卓、截一张图、记下开机时间线、跑 `peregrine bench`。
+第一条：release 编译、`peregrine doctor`、全部测试。第二条再多做几步：像用户那样运行 `install.ps1 -WithGpu`（装到
+`%LOCALAPPDATA%\Peregrine`，顺带构建 gfxstream，之后的安卓都用显卡渲染）、下载系统镜像、用一台全新的实例
+（`instances\ci`）启动安卓、截一张图、记下开机时间线、跑 `peregrine bench`，最后开一次装好的播放器（窗口会在这台
+电脑的屏幕上出现约两分钟），截下窗口画面（`player-*.png`）、在播放器里跑一遍 `bench`。
 每做完一段，日志会推到本仓库的 `ci-logs/<电脑名>` 分支（`ci.log`，以及安卓的截图 `screen.png`），
 别的电脑 `git fetch origin 'refs/heads/ci-logs/*:refs/remotes/origin/ci-logs/*'` 就能看到。
 这些分支里有电脑名和路径，仓库公开前要删掉。

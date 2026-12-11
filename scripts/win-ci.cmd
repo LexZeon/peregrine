@@ -30,6 +30,8 @@ call :test >> "%LOG%" 2>&1
 call :publish
 if /i "%MODE%"=="android" (
   call :android >> "%LOG%" 2>&1
+  call :publish
+  call :player >> "%LOG%" 2>&1
 )
 echo ALL_DONE %DATE% %TIME%>> "%LOG%"
 call :publish
@@ -64,31 +66,19 @@ echo HVBENCH_EXIT=%ERRORLEVEL%
 exit /b 0
 
 :gpu
-rem Host GPU rendering with a test build of gfxstream from the ci-artifacts branch (cross-compiled on macOS
-rem with llvm-mingw). Only this instance uses it (PEREGRINE_GFXSTREAM_LIB); everything else stays on software
-rem rendering so the numbers stay comparable.
-echo == gpu
-set "GFXDLL=%TEMP%\peregrine-gfxstream\gfxstream_backend.dll"
-if not exist "%TEMP%\peregrine-gfxstream" mkdir "%TEMP%\peregrine-gfxstream"
-git fetch -q origin +refs/heads/ci-artifacts:refs/remotes/origin/ci-artifacts
-git cat-file blob origin/ci-artifacts:gfxstream_backend-%PROCESSOR_ARCHITECTURE%.dll > "%GFXDLL%"
-certutil -hashfile "%GFXDLL%" SHA256 | findstr /v /c:"hash" /c:"CertUtil"
-set "INSTG=%LOCALAPPDATA%\Peregrine\instances\ci-gpu"
-if exist "%INSTG%" rmdir /s /q "%INSTG%"
-start "" /b cmd /c "set PEREGRINE_GFXSTREAM_LIB=%GFXDLL%&& %EXE% --instance "%INSTG%" boot --quiet --no-serial-logcat --gpu gfxstream --timeout 600 > "%TEMP%\peregrine-boot-gpu.log" 2>&1"
-%EXE% --instance "%INSTG%" wait-boot --no-network --timeout 180
-echo GPU_WAITBOOT_EXIT=%ERRORLEVEL%
-%EXE% --instance "%INSTG%" info
-%EXE% --instance "%INSTG%" shell "dumpsys SurfaceFlinger | grep -m2 -E 'GLES:|Vulkan'; getprop ro.hardware.vulkan; getprop ro.hardware.egl"
-%EXE% --instance "%INSTG%" screenshot "%OUT%\screen-gpu.png"
-echo GPU_SCREENSHOT_EXIT=%ERRORLEVEL%
-%EXE% --instance "%INSTG%" bench
-echo GPU_BENCH_EXIT=%ERRORLEVEL%
-%EXE% --instance "%INSTG%" stop --force
-ping -n 3 127.0.0.1 >nul
-echo == gpu boot log
-type "%TEMP%\peregrine-boot-gpu.log"
-echo == gpu done
+rem Install the way a user would (scripts\install.ps1 -WithGpu into %LOCALAPPDATA%\Peregrine): that builds gfxstream
+rem natively with llvm-mingw (scripts\build-gfxstream.ps1). The library is then copied next to
+rem target\release\peregrine.exe too, so every boot below uses the GPU through the default --gpu auto.
+rem (The first GPU run, with a library cross-compiled on macOS: GLES fill 3221 fps and shader 4696 fps against
+rem 188 and 119 with software rendering, touch-to-frame 7.1 ms against 13.4 ms.)
+echo == powershell
+powershell -NoProfile -Command "$s=[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('scripts\build-gfxstream.ps1')); 'first char U+{0:X4}' -f [int]$s[0]; try { [void][ScriptBlock]::Create($s); 'scriptblock with BOM ok' } catch { 'scriptblock with BOM failed: ' + $_.Exception.Message }; 'version ' + $PSVersionTable.PSVersion; 'culture ' + (Get-Culture).Name; 'ansi codepage ' + [Text.Encoding]::Default.CodePage"
+echo == install -WithGpu
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Edition all -WithGpu
+echo INSTALL_EXIT=%ERRORLEVEL%
+copy /y "%LOCALAPPDATA%\Peregrine\bin\gfxstream_backend.dll" target\release\gfxstream_backend.dll >nul
+echo GFXCOPY_EXIT=%ERRORLEVEL%
+%EXE% doctor --json
 exit /b 0
 
 :test
@@ -117,6 +107,7 @@ echo SHELL_EXIT=%ERRORLEVEL%
 echo == guest info
 %EXE% --instance "%INST%" shell "nproc; grep -m1 -E 'BogoMIPS|Features' /proc/cpuinfo | cut -c1-150; grep -E 'MemTotal|MemFree' /proc/meminfo; head -1 /proc/interrupts | cut -c1-60; grep -E 'arch_timer|IPI0|IPI1' /proc/interrupts | cut -c1-110; ls /sys/block/vda/mq; grep -E ' vd[a-z] ' /proc/diskstats; grep -E '^ctxt' /proc/stat; time sh -c 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'"
 %EXE% --instance "%INST%" info
+%EXE% --instance "%INST%" shell "dumpsys SurfaceFlinger | grep -m1 GLES: | cut -c1-200"
 echo == boot timeline
 %EXE% --instance "%INST%" shell "cat /proc/uptime; getprop | grep -E 'boottime.(init|zygote|surfaceflinger|adbd|vold)]'; logcat -d -b events | grep -E 'boot_progress|bootanim' | cut -c1-110"
 if not exist "%OUT%" mkdir "%OUT%"
@@ -167,6 +158,33 @@ for /l %%i in (1,1,20) do (
 )
 echo == swipe cost %2 after
 %EXE% --instance %1 info
+exit /b 0
+
+rem The player as a user starts it (the installed copy, with gfxstream next to it), drawing straight into its window.
+rem The window shows up on this computer's screen for about two minutes.
+:player
+echo == player
+set "PLAYER=%LOCALAPPDATA%\Peregrine\bin\peregrine-player.exe"
+set "INSTP=%LOCALAPPDATA%\Peregrine\instances\ci-player"
+if exist "%INSTP%" rmdir /s /q "%INSTP%"
+start "" /b cmd /c ""%PLAYER%" -v --instance "%INSTP%" --size 720x1280 --density 320 > "%TEMP%\peregrine-player.log" 2>&1"
+%EXE% --instance "%INSTP%" wait-boot --no-network --timeout 180
+echo PLAYER_WAITBOOT_EXIT=%ERRORLEVEL%
+%EXE% --instance "%INSTP%" info
+call :publish
+ping -n 4 127.0.0.1 >nul
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\win-ci-capture.ps1 -Process peregrine-player -Out "%OUT%\player"
+echo PLAYER_CAPTURE_EXIT=%ERRORLEVEL%
+echo == player bench
+%EXE% --instance "%INSTP%" bench
+echo PLAYER_BENCH_EXIT=%ERRORLEVEL%
+call :swipecost "%INSTP%" player
+%EXE% --instance "%INSTP%" stop
+echo PLAYER_STOP_EXIT=%ERRORLEVEL%
+ping -n 4 127.0.0.1 >nul
+tasklist /fi "imagename eq peregrine-player.exe" | findstr /i /c:"peregrine-player" >nul && echo PLAYER_STILL_RUNNING
+echo == player log
+type "%TEMP%\peregrine-player.log"
 exit /b 0
 
 :publish

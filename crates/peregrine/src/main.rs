@@ -99,5 +99,8 @@ fn main() {
         }
     };
     term::restore();
+    #[cfg(target_arch = "aarch64")]
     peregrine_vmm::gfxstream::exit(code);
+    #[cfg(not(target_arch = "aarch64"))]
+    std::process::exit(code);
 }

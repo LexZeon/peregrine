@@ -75,6 +75,8 @@ const PARAM_FENCE_CALLBACK: u64 = 3;
 const PARAM_WIN0_WIDTH: u64 = 4;
 const PARAM_WIN0_HEIGHT: u64 = 5;
 const PARAM_DEBUG_CALLBACK: u64 = 6;
+/// gfxstream 的特性开关，形如 `"名字:enabled,名字:disabled"`（unstable 头文件里的 `STREAM_RENDERER_PARAM_RENDERER_FEATURES`）。
+const PARAM_RENDERER_FEATURES: u64 = 11;
 
 /// 渲染器标志位（`enum RendererFlags`）。
 pub const RENDERER_USE_EGL: u64 = 1 << 0;
@@ -297,7 +299,7 @@ fn init(options: &Options) -> Result<Renderer, String> {
     prepare_vulkan_env();
     let fence: FenceCallback = on_fence;
     let debug: DebugCallback = on_debug;
-    let mut params = [
+    let mut params = vec![
         Param { key: PARAM_USER_DATA, value: 0 },
         Param { key: PARAM_RENDERER_FLAGS, value: options.flags },
         Param { key: PARAM_FENCE_CALLBACK, value: fence as usize as u64 },
@@ -305,6 +307,12 @@ fn init(options: &Options) -> Result<Renderer, String> {
         Param { key: PARAM_WIN0_HEIGHT, value: options.height as u64 },
         Param { key: PARAM_DEBUG_CALLBACK, value: debug as usize as u64 },
     ];
+    // 对照试验用：环境变量 PEREGRINE_GFXSTREAM_FEATURES 原样交给 gfxstream（它在 init 里把字符串拷走）。
+    let features = std::env::var("PEREGRINE_GFXSTREAM_FEATURES").ok().and_then(|f| std::ffi::CString::new(f).ok());
+    if let Some(features) = &features {
+        log::info!("gfxstream 特性：{}", features.to_string_lossy());
+        params.push(Param { key: PARAM_RENDERER_FEATURES, value: features.as_ptr() as usize as u64 });
+    }
     let r = unsafe { (api.init)(params.as_mut_ptr(), params.len() as u64) };
     if r != 0 {
         return Err(format!("stream_renderer_init 失败（{r}），详见 gfxstream 的日志"));
@@ -318,13 +326,17 @@ fn optional(lib: dynlib::Lib, name: &str) -> Option<*mut c_void> {
     (!p.is_null()).then_some(p)
 }
 
-/// macOS 上替 gfxstream 选主机 Vulkan 的实现（用户自己设了就不动）：
-/// 先找和可执行文件放在一起的，再找 Homebrew 装的 MoltenVK。
-/// 主机的 Vulkan 驱动。macOS 上是 MoltenVK：依次找 peregrine 旁边、Homebrew 的两个位置，
-/// 用户用 `ANDROID_EMU_VK_LOADER_PATH` 指定了的以它为准。其它系统由 gfxstream 自己找系统的 Vulkan。
+/// 主机的 Vulkan 驱动，用户用 `ANDROID_EMU_VK_LOADER_PATH` 指定了的以它为准。
+/// macOS 上是 MoltenVK：依次找 peregrine 旁边、Homebrew 的两个位置，找到的交给 gfxstream。
+/// Windows 上是显卡驱动装到系统目录的 `vulkan-1.dll`，gfxstream 自己加载，这里只用来报告有没有。
 pub fn vulkan_driver() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("ANDROID_EMU_VK_LOADER_PATH") {
         return Some(PathBuf::from(path));
+    }
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let loader = root.join("System32").join("vulkan-1.dll");
+        return loader.is_file().then_some(loader);
     }
     if !cfg!(target_os = "macos") {
         return None;
@@ -341,7 +353,7 @@ pub fn vulkan_driver() -> Option<PathBuf> {
 pub struct Probe {
     pub library: PathBuf,
     pub library_found: bool,
-    /// macOS 上找到的 MoltenVK；别的系统是 None（交给 gfxstream 找系统的 Vulkan）。
+    /// 找到的 Vulkan：macOS 上是 MoltenVK，Windows 上是系统的 `vulkan-1.dll`（见 [`vulkan_driver`]）。
     pub vulkan: Option<PathBuf>,
     /// 缺东西时怎么补；齐了是 None。
     pub fix: Option<&'static str>,
@@ -351,12 +363,20 @@ pub fn probe() -> Probe {
     let library = default_library();
     let library_found = library.is_file();
     let vulkan = vulkan_driver();
-    let fix = if cfg!(not(target_os = "macos")) {
+    let fix = if cfg!(not(any(target_os = "macos", windows))) {
         Some("这个平台上还没接显卡渲染，目前用软件渲染")
     } else if !library_found {
-        Some("没有 gfxstream 的库：重新运行安装脚本并加 --with-gpu（需要 brew install meson ninja molten-vk）")
+        Some(if cfg!(windows) {
+            "没有 gfxstream 的库：重新运行安装脚本并加 -WithGpu（需要 git 和 Python 3）"
+        } else {
+            "没有 gfxstream 的库：重新运行安装脚本并加 --with-gpu（需要 brew install meson ninja molten-vk）"
+        })
     } else if vulkan.is_none() {
-        Some("没有找到 MoltenVK：brew install molten-vk")
+        Some(if cfg!(windows) {
+            "没有找到 Vulkan（系统目录里的 vulkan-1.dll）：安装或更新显卡驱动"
+        } else {
+            "没有找到 MoltenVK：brew install molten-vk"
+        })
     } else {
         None
     };

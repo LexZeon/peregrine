@@ -1,8 +1,8 @@
 # GPU 加速：virtio-gpu 3D + gfxstream
 
-**现状（2026-12-11）：macOS 上能用了。** 安卓的 GLES 走 ANGLE，ANGLE 底下是 gfxstream 的 Vulkan 编码器，命令经
-virtio-gpu 送到主机，由 gfxstream 在 MoltenVK（Metal）上执行，用的是 Mac 的显卡。没有 gfxstream 的库时自动退回
-原来的软件渲染（SwiftShader，全在 vCPU 上算）。Windows 还没接。
+**现状（2026-12-11）：macOS 和 Windows（ARM64 真机实测）上都能用了。** 安卓的 GLES 走 ANGLE，ANGLE 底下是 gfxstream
+的 Vulkan 编码器，命令经 virtio-gpu 送到主机，由 gfxstream 执行：macOS 上在 MoltenVK（Metal）上，Windows 上在显卡驱动
+自带的 Vulkan 上。没有 gfxstream 的库时自动退回原来的软件渲染（SwiftShader，全在 vCPU 上算）。
 
 ## 实测（M2 Max，同一台机器、同一个镜像）
 
@@ -47,10 +47,25 @@ SurfaceFlinger、开机动画、系统界面也都跑在主机 GPU 上（`dumpsy
 40 次出帧 1065 对 565，vCPU 时间多两成（78 对 65 秒）。延迟花在 CPU 画图上，帧间隔缩短没有用，所以播放器只在用显卡
 渲染时跟显示器走，软件渲染时 60 Hz。
 
+## 实测（Windows 11 ARM64，NVIDIA RTX Spark N1X 显卡，720×1280，60 Hz）
+
+第一次用 macOS 上交叉编译的库（见下面「Windows 的构建」），`peregrine bench`，和同一台机器上软件渲染的结果比：
+
+| | 软件渲染 | 显卡渲染 |
+|---|---|---|
+| GLES 1080p 填充（每帧 8 层混合） | 188 帧/秒 | 3221 帧/秒 |
+| GLES 着色器（每像素 64 次迭代） | 119 帧/秒 | 4696 帧/秒 |
+| 触摸到新画面 | 13.4 毫秒 | 7.1 毫秒 |
+| 截图（取帧） | 1.8 毫秒 | 2.7 毫秒（多一次从显存读回） |
+| 开机到桌面（全新实例） | 7.4 秒 | 8.0 秒 |
+
+安卓里看到的渲染器：`ANGLE (NVIDIA, Vulkan 1.4.357 (NVIDIA Virtio-GPU GFXStream (NVIDIA RTX Spark N1X …)))`。
+WHPX 给的客户机物理地址是 39 位（512 GiB），放得下 `0x8_0000_0000` 起 8 GiB 的共享内存窗口，blob 映射照常工作。
+
 ## 怎么用
 
 安装脚本加 `--with-gpu` 就全做好了（`brew install meson ninja molten-vk` 之后，约多半分钟），`peregrine doctor`
-里「显卡渲染」一行说明能不能用。手工做的话：
+里「显卡渲染」一行说明能不能用。Windows 上是 `install.ps1 -WithGpu`，见下面「Windows 的构建」。macOS 上手工做的话：
 
 1. 装 MoltenVK（Apache-2.0）：`brew install molten-vk`。
 2. 构建 gfxstream 的主机库（上游 https://github.com/google/gfxstream，19 秒；安装脚本固定用测过的
@@ -74,6 +89,27 @@ SPIR-V 转 Metal 着色器时失败（"Argument buffer resource base type could 
 播放器默认让 gfxstream 直接把画面画到窗口上。显示有问题时加 `--copy-frames` 换回 CPU 拷贝（慢一些，但只依赖读回）。
 安装脚本构建的 gfxstream 打了 `scripts/gfxstream-patches/` 里的两个小补丁（按屏幕缩放比例出像素、不抢窗口焦点）；
 手工构建没打补丁的库也能直接画，只是 Retina 屏上按每点一个像素画，会糊一点。
+
+## Windows 的构建
+
+gfxstream 的 meson 构建在 Windows 上用的是 MinGW 风格的编译参数（比如 `-Wa,-mbig-obj`），不是 MSVC 的，所以用
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)（clang + lld + libc++）编译。库对外是 C 接口，和 MSVC 编译的
+peregrine 混用没问题；链接时加 `-static`，libc++ 和 libunwind 静态链进去，DLL 只依赖 KERNEL32、USER32、ADVAPI32
+和系统自带的 UCRT。整个构建只需要补一行头文件（补丁 0003），ARM64 和 x64 都能编（x64 没在真机上跑过）。
+
+`scripts/build-gfxstream.ps1`（`install.ps1 -WithGpu` 调用）在用户机器上做这些，全放在安装目录里、不要管理员权限：
+下载固定版本的 llvm-mingw（按这台电脑的 CPU 选包，核对 SHA256）、在单独的 Python 虚拟环境里装 meson 和 ninja、
+取固定提交的 gfxstream 打补丁、编译，产物复制成 peregrine 旁边的 `gfxstream_backend.dll`。之后再运行只重新编译改过的部分。
+
+在 macOS 上交叉编译（开发时快速试改动用）：
+
+```bash
+# 交叉编译描述文件：c / cpp / ar / strip / windres 指向 llvm-mingw 的 aarch64-w64-mingw32-*（x64 换成 x86_64），
+# [host_machine] 写 system = 'windows'、cpu_family = 'aarch64'
+meson setup --cross-file win-aarch64.ini -Ddefault_library=shared -Dgfxstream-build=host -Dbuildtype=release \
+    -Dc_link_args=-static -Dcpp_link_args=-static build-win-arm64
+meson compile -C build-win-arm64     # 产物 build-win-arm64/host/libgfxstream_backend-0.dll，约 8 MB
+```
 
 ## 实现
 
@@ -117,9 +153,8 @@ gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、
   在 ANGLE 上出问题再做。
 - **打包**：安装脚本的 `--with-gpu` 现在是在用户机器上构建（要 meson、ninja、MoltenVK）。以后发版时放预编译的
   dylib（连 MoltenVK 一起放在 peregrine 旁边），就不用装这些了；那之前要逐个核对 gfxstream `third_party/` 的许可。
-- **Windows**：加载（`LoadLibraryExW`，依赖只从库目录和系统目录找）、退出（`TerminateProcess`，理由同 `_exit`）、
-  窗口（`HWND`）都写好了，还缺：按上游的 CMake + ClangCL 构建 `gfxstream_backend.dll`（官方只写了 x64，ARM64 未核实）、
-  核对 WHPX 的物理地址宽度够不够放 `0x8_0000_0000` 起 8 GiB 的窗口、在 Windows 的 Vulkan 驱动上实测。
+- **Windows x64**：库照样能编，但 x64 上安卓还起不来，没法实测。AMD、Intel 显卡的 Vulkan 驱动也还没测过。
+- **Windows 打包**：和 macOS 一样，以后发版时放预编译的 DLL，就不用在用户机器上下载编译器了。
 - **游戏实测**：Vulkan 帧率测试、真实游戏；设备复位、渲染器出错时的恢复。
 
 ## 调研时记下的（2026-12）

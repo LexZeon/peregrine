@@ -1,0 +1,12 @@
+diff --git a/host/gl/glestranslator/egl/egl_os_api_wgl.cpp b/host/gl/glestranslator/egl/egl_os_api_wgl.cpp
+index dbc4184..b773eeb 100644
+--- a/host/gl/glestranslator/egl/egl_os_api_wgl.cpp
++++ b/host/gl/glestranslator/egl/egl_os_api_wgl.cpp
+@@ -31,6 +31,7 @@
+ #include <memory>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <vector>
+ 
+ #include "core_profile_configs.h"
+ #include "common/gl_library.h"
