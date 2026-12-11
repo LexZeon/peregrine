@@ -7,6 +7,8 @@ pub trait IrqSink: Send + Sync {
     fn set_level(&self, intid: u32, level: bool);
 }
 
+// x86 的中断走 IOAPIC / MSI，不是「拉一条 SPI 线」，那边的机器模型有自己的实现。
+#[cfg(target_arch = "aarch64")]
 impl IrqSink for peregrine_hv::Vm {
     #[inline]
     fn set_level(&self, intid: u32, level: bool) {

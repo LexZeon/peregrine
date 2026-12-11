@@ -4,6 +4,8 @@ mod doctor;
 mod logger;
 #[cfg(target_arch = "aarch64")]
 mod run;
+// 终端的原始模式只有 `run`（把串口接到终端）用到。
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod term;
 
 use clap::{Parser, Subcommand};
