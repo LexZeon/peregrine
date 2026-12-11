@@ -7,6 +7,7 @@ mod ctl;
 mod doctor;
 #[cfg(target_arch = "aarch64")]
 mod hvbench;
+mod pcreport;
 mod image;
 mod logger;
 mod mcp;
@@ -59,6 +60,9 @@ enum Command {
     #[cfg(target_arch = "aarch64")]
     #[command(hide = true)]
     HvBench,
+    /// 把开机时的 PC 采样（环境变量 PEREGRINE_PC_SAMPLE_US）对到内核函数名，按阶段列出最热的（开发用）
+    #[command(hide = true)]
+    PcReport(pcreport::PcReportArgs),
     #[command(flatten)]
     Ctl(ctl::Ctl),
 }
@@ -77,6 +81,7 @@ fn main() {
         Command::Mcp => mcp::run(cli.target),
         #[cfg(target_arch = "aarch64")]
         Command::HvBench => hvbench::run(),
+        Command::PcReport(args) => pcreport::run(&cli.target, args),
         Command::Ctl(command) => ctl::run(cli.target, command),
     };
     let code = match result {

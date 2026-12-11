@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use crate::irq::{IrqLine, IrqSink};
 use crate::pci::msix::MsiSink;
 use crate::mem::GuestMemory;
 use crate::pci::{self, PciHost};
+use crate::sampler::{PcSampleConfig, PcSampler};
 use crate::virtio::mmio::VirtioMmio;
 use crate::virtio::pci::VirtioPci;
 use crate::virtio::VirtioDevice;
@@ -273,6 +274,8 @@ struct Shared {
     stats: Stats,
     entry: u64,
     fdt_addr: u64,
+    /// 开了 PC 采样时才有（[`Machine::sample_pcs`]）。
+    sampler: OnceLock<PcSampler>,
 }
 
 impl Shared {
@@ -449,6 +452,7 @@ impl Machine {
                 stats: Stats::new(),
                 entry: loaded.entry,
                 fdt_addr: place.fdt_addr,
+                sampler: OnceLock::new(),
             }),
             mem,
             uart,
@@ -467,6 +471,16 @@ impl Machine {
     /// 向客户机串口送输入。
     pub fn serial_input(&self, bytes: &[u8]) {
         self.uart.push_input(bytes);
+    }
+
+    /// 开机后定时采样各个 vCPU 正在执行的地址，看客户机的时间花在哪（见 [`crate::sampler`]）。
+    /// 要在 [`Machine::start`] 之前调用。
+    pub fn sample_pcs(&self, config: PcSampleConfig) -> Result<(), MachineError> {
+        if !self.threads.lock().unwrap().is_empty() {
+            return Err(MachineError::Config("虚拟机已经启动，不能再开 PC 采样".into()));
+        }
+        let sampler = PcSampler::new(config, self.shared.cpus.len());
+        self.shared.sampler.set(sampler).map_err(|_| MachineError::Config("PC 采样已经设置过了".into()))
     }
 
     /// 启动所有 vCPU 线程。第 0 个立刻从内核入口开始跑，其余等待 PSCI CPU_ON。
@@ -499,6 +513,15 @@ impl Machine {
                 }
                 Err(_) => return Err(MachineError::Thread("vCPU 线程异常退出".into())),
             }
+        }
+        // 所有 vCPU 都报到之后再起采样线程（上面按线程数等报到）。
+        if self.shared.sampler.get().is_some() {
+            let shared = self.shared.clone();
+            let handle = std::thread::Builder::new()
+                .name("pc-sampler".into())
+                .spawn(move || sampler_thread(&shared))
+                .map_err(|e| MachineError::Thread(e.to_string()))?;
+            threads.push(handle);
         }
         Ok(())
     }
@@ -661,6 +684,9 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
                 }
                 VcpuExit::Canceled | VcpuExit::Continue => {
                     shared.stats.other.fetch_add(1, Ordering::Relaxed);
+                    if let Some(sampler) = shared.sampler.get() {
+                        sampler.take(index, || Some((vcpu.reg(Reg::Pc).ok()?, vcpu.reg(Reg::Pstate).ok()?)));
+                    }
                 }
                 VcpuExit::Shutdown => {
                     shared.request_exit(ExitReason::Shutdown);
@@ -683,6 +709,38 @@ fn vcpu_thread(shared: Arc<Shared>, index: u32, ready: mpsc::Sender<Result<(), p
             }
             shared.stats.handler_nanos.fetch_add(returned.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+    }
+}
+
+/// PC 采样线程：按间隔给每个 vCPU 置采样标志并把它踢出客户机，采够时间后写文件。
+///
+/// 间隔通常是 1 毫秒，比 Windows 默认的睡眠精度（15.6 毫秒）细得多，所以最后一小段用
+/// 让出 CPU 的忙等补齐：采样期间这个线程会占满一个主机核，只在排查性能时打开。
+fn sampler_thread(shared: &Shared) {
+    let Some(sampler) = shared.sampler.get() else { return };
+    let interval = sampler.config.interval;
+    let mut next = sampler.elapsed() + interval;
+    while !shared.stopping.load(Ordering::Relaxed) && sampler.elapsed() < sampler.config.duration {
+        loop {
+            let now = sampler.elapsed();
+            if now >= next {
+                break;
+            }
+            if next - now > Duration::from_millis(20) {
+                std::thread::sleep(next - now - Duration::from_millis(16));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        next += interval;
+        for index in 0..shared.cpus.len() {
+            sampler.request(index);
+            shared.vm.kick(index as u32);
+        }
+    }
+    match sampler.write() {
+        Ok(n) => log::info!("PC 采样：{n} 个样本，写到 {}", sampler.config.out.display()),
+        Err(e) => log::warn!("PC 采样写文件 {} 失败：{e}", sampler.config.out.display()),
     }
 }
 

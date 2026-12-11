@@ -115,6 +115,11 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 （`tools/guest-probe`），和主机上的结果直接对比，包括缓存维护指令、第一次执行一页代码的代价。
 隐藏命令 `peregrine hv-bench`（只在 ARM64 主机上有）单独量 hypervisor 本身读写一次寄存器、发一次中断要多久。
 
+看客户机开机时 CPU 花在哪：开机时设 `PEREGRINE_PC_SAMPLE_US=1000`（每个 vCPU 每毫秒采一次 PC，
+`PEREGRINE_PC_SAMPLE_SECS` 秒后停，默认 20；采样期间占满一个主机核），开机后、停机前运行
+`peregrine -i <实例> pc-report`：用同一次开机的 `/proc/kallsyms` 把地址对到内核函数名，按开机阶段
+列出最热的函数和用户态 / 内核 / 空闲的比例。
+
 对照试验用的环境变量（默认值就是实测最好的，平时不用设）：
 
 | 变量 | 默认 | 作用 |

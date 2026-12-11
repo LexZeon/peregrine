@@ -344,6 +344,9 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     .context("打开控制通道")?;
     control.write(&config.instance_dir).context("写 run.json")?;
     let run_file = RunFile(config.instance_dir.clone());
+    if let Some(sampling) = pc_sampling(&log_dir)? {
+        machine.sample_pcs(sampling).context("打开 PC 采样")?;
+    }
     machine.start().context("启动虚拟机")?;
     if let Some(adb) = adb {
         let mut provision = config.provision;
@@ -352,4 +355,24 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     }
 
     Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, _run_file: run_file })
+}
+
+/// 排查性能用：环境变量 `PEREGRINE_PC_SAMPLE_US` 设成采样间隔（微秒）时，开机后定时采样
+/// 各个 vCPU 正在执行的地址，`PEREGRINE_PC_SAMPLE_SECS` 秒后（默认 20）写到
+/// `<实例>/logs/pc-samples.bin`，再用 `peregrine pc-report` 看时间花在哪些函数上。
+fn pc_sampling(log_dir: &Path) -> Result<Option<peregrine_vmm::sampler::PcSampleConfig>> {
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let Some(interval) = env("PEREGRINE_PC_SAMPLE_US").filter(|&us| us > 0) else { return Ok(None) };
+    let out = log_dir.join("pc-samples.bin");
+    // 上一次留下的结果先删掉，免得 pc-report 读到旧的。
+    match std::fs::remove_file(&out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("删除旧的 {}", out.display())),
+    }
+    Ok(Some(peregrine_vmm::sampler::PcSampleConfig {
+        interval: std::time::Duration::from_micros(interval),
+        duration: std::time::Duration::from_secs(env("PEREGRINE_PC_SAMPLE_SECS").unwrap_or(20)),
+        out,
+    }))
 }

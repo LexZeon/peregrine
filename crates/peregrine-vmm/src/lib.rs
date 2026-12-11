@@ -12,4 +12,5 @@ pub mod machine;
 pub mod mem;
 pub mod net;
 pub mod pci;
+pub mod sampler;
 pub mod virtio;

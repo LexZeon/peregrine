@@ -92,6 +92,8 @@ type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
+rem Same again with the vCPU PC sampler on (1 kHz per vCPU); pc-report-pcs-*.txt say where the guest spends its time.
+call :cmpboot pcs PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
 exit /b 0
 
 :publish
@@ -111,9 +113,11 @@ rem Prints boot timing, guest disk stats and the VMM's own counters for each.
 set "INSTX=%LOCALAPPDATA%\Peregrine\instances\ci-%1"
 if exist "%INSTX%" rmdir /s /q "%INSTX%"
 echo == boot %1 fresh
+set "ITER=fresh"
 call :oneboot %1 %2 %3 %4 %5
 for %%n in (1 2 3) do (
   echo == boot %1 again %%n
+  set "ITER=%%n"
   call :oneboot %1 %2 %3 %4 %5
 )
 exit /b 0
@@ -125,6 +129,7 @@ start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --
 rem Full kernel log with timestamps (the big buffer keeps it from wrapping); the second boot of a pair overwrites the first.
 %EXE% --instance "%INSTX%" shell dmesg > "%OUT%\dmesg-%1.txt"
 %EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
+if "%2"=="PEREGRINE_PC_SAMPLE_US" %EXE% --instance "%INSTX%" pc-report --top 25 > "%OUT%\pc-report-%1-%ITER%.txt" 2>&1
 %EXE% --instance "%INSTX%" stop
 ping -n 2 127.0.0.1 >nul
 exit /b 0
