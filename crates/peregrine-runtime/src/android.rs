@@ -89,6 +89,9 @@ pub struct AndroidConfig {
     pub instance_dir: PathBuf,
     pub cpus: u32,
     pub memory_mb: u64,
+    /// 用户数据盘（`/data`）多大，GiB。盘是稀疏文件，用多少占多少；只在新建实例（盘还不存在）时起作用，
+    /// 已有的实例保持原来的大小。
+    pub data_gib: u64,
     pub width: u32,
     pub height: u32,
     pub density: u32,
@@ -141,6 +144,10 @@ pub enum GpuMode {
 /// 默认给安卓几个核：主机逻辑核的一半，至少 2 个、最多 8 个（给主机留一半：界面、
 /// 设备线程和用户自己的其它程序都要用）。实测从 4 核加到 8 核，Mac 上开机动画从 2.6 秒
 /// 提前到 2.4 秒，Windows ARM64 上桌面从 10.8 秒提前到 9.3 秒。
+/// 新实例用户数据盘的默认大小，GiB。大型游戏装好后还要在游戏里下载几十 GB 的资源，8 GiB 远远不够；
+/// 盘是稀疏文件，定大一些不占空间。
+pub const DEFAULT_DATA_GIB: u64 = 64;
+
 pub fn default_cpus() -> u32 {
     (std::thread::available_parallelism().map_or(2, |n| n.get() as u32) / 2).clamp(2, 8)
 }
@@ -153,6 +160,7 @@ impl AndroidConfig {
             instance_dir: instance_dir.into(),
             cpus: default_cpus(),
             memory_mb: 4096,
+            data_gib: DEFAULT_DATA_GIB,
             width: 720,
             height: 1280,
             density: 320,
@@ -289,6 +297,14 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     let mut params = BootParams::new(boot_devices, console);
     params.cpus = config.cpus;
     params.memory_mb = config.memory_mb;
+    params.userdata = cuttlefish::Userdata::Blank { size: config.data_gib << 30 };
+    let data_disk = config.instance_dir.join("userdata.img");
+    if let Ok(meta) = std::fs::metadata(&data_disk) {
+        let have = meta.len() >> 30;
+        if meta.len() > 0 && have != config.data_gib {
+            log::info!("这个实例的用户数据盘是 {have} GiB（新建时定的），要的 {} GiB 只对新实例生效", config.data_gib);
+        }
+    }
     params.display = cuttlefish::Display { width: config.width, height: config.height, density: config.density };
     // 不要 swiotlb（DMA 回弹缓冲区）：我们的 virtio 设备都不声明 ACCESS_PLATFORM，驱动直接用客户机
     // 物理地址，用不上它。内核默认在物理 4 GiB 下面分 64 MiB 并清零，Windows 上第一次碰这些页要

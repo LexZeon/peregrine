@@ -22,6 +22,9 @@ pub struct BootArgs {
     /// 内存，MiB
     #[arg(long, default_value_t = 4096)]
     mem: u64,
+    /// 用户数据盘大小，GiB（只在新建实例时生效；稀疏文件，用多少占多少）
+    #[arg(long, default_value_t = peregrine_runtime::DEFAULT_DATA_GIB, value_parser = clap::value_parser!(u64).range(4..=4096))]
+    data_size: u64,
     /// 屏幕大小，宽x高
     #[arg(long, default_value = "720x1280")]
     size: String,
@@ -111,6 +114,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
         config.cpus = cpus;
     }
     config.memory_mb = args.mem;
+    config.data_gib = args.data_size;
     config.width = width;
     config.height = height;
     config.density = args.density;

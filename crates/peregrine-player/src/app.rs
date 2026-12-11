@@ -38,6 +38,10 @@ struct Args {
     #[arg(long, default_value_t = 4096)]
     mem: u64,
 
+    /// 用户数据盘大小，单位 GiB（只在新建实例时生效；稀疏文件，用多少占多少）
+    #[arg(long, default_value_t = peregrine_runtime::DEFAULT_DATA_GIB, value_parser = clap::value_parser!(u64).range(4..=4096))]
+    data_size: u64,
+
     /// 屏幕分辨率，例如 1080x2400
     #[arg(long, default_value = "1280x720")]
     size: String,
@@ -178,6 +182,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     let mut config = peregrine_runtime::AndroidConfig::new(&image, &instance);
     config.cpus = args.cpus.unwrap_or_else(peregrine_runtime::default_cpus);
     config.memory_mb = args.mem;
+    config.data_gib = args.data_size;
     config.width = width;
     config.height = height;
     config.density = args.density;

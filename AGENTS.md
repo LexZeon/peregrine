@@ -93,6 +93,9 @@ peregrine image fetch
 peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 ```
 
+新实例的用户数据盘（`/data`）默认 64 GiB，`--data-size <GiB>` 可以改，只在第一次创建实例时生效；盘是稀疏文件，
+用多少占多少。大型游戏（比如绝区零）装好后还要在游戏里下载几十 GB 资源，内存也建议给 `--mem 8192`。
+
 它会一直运行到虚拟机关机。另开一个终端（或把上面那条放到后台）操作它，
 `--instance` 也可以用环境变量 `PEREGRINE_INSTANCE` 给：
 
