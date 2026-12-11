@@ -8,7 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-peregrine-hv.workspace = true
 thiserror.workspace = true
 log.workspace = true
 getrandom = "0.3"
@@ -32,7 +31,8 @@ windows-sys = { version = "0.61", features = [
 # 读取主机的 DNS 服务器（GetAdaptersAddresses）。
 ipconfig = { version = "0.3", default-features = false }
 
-# 设备树和内核解压只有 arm64 的启动流程用到。
+# 目前只有 arm64 的机器模型（x86 的还没写）：虚拟化层、设备树和内核解压都只有它用到。
 [target.'cfg(target_arch = "aarch64")'.dependencies]
+peregrine-hv.workspace = true
 vm-fdt = "0.3"
 flate2 = "1"

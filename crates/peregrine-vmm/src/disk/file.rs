@@ -218,22 +218,64 @@ mod os {
         Ok(())
     }
 
+    /// 多段请求在这个大小以内就经中转缓冲区一次读写完。
+    const BOUNCE_MAX: usize = 4 << 20;
+
+    std::thread_local! {
+        /// 每个 IO 线程自己的中转缓冲区，只增不减（最多 [`BOUNCE_MAX`]）。
+        static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     pub unsafe fn rw_all(file: &File, bufs: &[IoBuf], mut offset: u64, write: bool) -> io::Result<()> {
-        for b in bufs {
-            let mut done = 0usize;
-            while done < b.len {
-                // 这段内存与客户机共享；系统调用只是把它当作一段原始字节来填充或读取。
-                let n = if write {
-                    file.seek_write(std::slice::from_raw_parts(b.ptr.add(done), b.len - done), offset)?
-                } else {
-                    file.seek_read(std::slice::from_raw_parts_mut(b.ptr.add(done), b.len - done), offset)?
-                };
-                if n == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
+        let total: usize = bufs.iter().map(|b| b.len).sum();
+        // Windows 没有 preadv：逐段读写的话，一段一次系统调用，每次约 4 微秒，客户机一次读盘
+        // 常有二三十段。先整块读进中转缓冲区再分发（写反过来），多一次内存拷贝，但只进一次内核。
+        if bufs.len() > 1 && total <= BOUNCE_MAX {
+            return BOUNCE.with_borrow_mut(|bounce| {
+                if bounce.len() < total {
+                    bounce.resize(total, 0);
                 }
-                done += n;
-                offset += n as u64;
+                let tmp = bounce.as_mut_ptr();
+                if write {
+                    let mut at = 0;
+                    for b in bufs {
+                        std::ptr::copy_nonoverlapping(b.ptr, tmp.add(at), b.len);
+                        at += b.len;
+                    }
+                    rw_one(file, tmp, total, offset, true)
+                } else {
+                    rw_one(file, tmp, total, offset, false)?;
+                    let mut at = 0;
+                    for b in bufs {
+                        std::ptr::copy_nonoverlapping(tmp.add(at), b.ptr, b.len);
+                        at += b.len;
+                    }
+                    Ok(())
+                }
+            });
+        }
+        for b in bufs {
+            rw_one(file, b.ptr, b.len, offset, write)?;
+            offset += b.len as u64;
+        }
+        Ok(())
+    }
+
+    /// 把 `[ptr, ptr+len)` 整段读满或写完。
+    unsafe fn rw_one(file: &File, ptr: *mut u8, len: usize, mut offset: u64, write: bool) -> io::Result<()> {
+        let mut done = 0usize;
+        while done < len {
+            // 这段内存可能与客户机共享；系统调用只是把它当作一段原始字节来填充或读取。
+            let n = if write {
+                file.seek_write(std::slice::from_raw_parts(ptr.add(done), len - done), offset)?
+            } else {
+                file.seek_read(std::slice::from_raw_parts_mut(ptr.add(done), len - done), offset)?
+            };
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            done += n;
+            offset += n as u64;
         }
         Ok(())
     }

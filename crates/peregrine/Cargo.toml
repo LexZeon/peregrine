@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 peregrine-hv.workspace = true
-peregrine-vmm.workspace = true
 peregrine-runtime = { path = "../peregrine-runtime" }
 peregrine-adb = { path = "../peregrine-adb" }
 png = "0.18"
@@ -22,8 +21,9 @@ log.workspace = true
 serde_json.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 
-# 只有 boot 用（目前只在 arm64 主机上编译）。
+# 只有 boot、run 用（目前只在 arm64 主机上编译）。
 [target.'cfg(target_arch = "aarch64")'.dependencies]
+peregrine-vmm.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 
 [target.'cfg(unix)'.dependencies]

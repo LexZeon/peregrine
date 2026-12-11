@@ -17,6 +17,7 @@ const F_SEG_MAX: u64 = 1 << 2;
 const F_RO: u64 = 1 << 5;
 const F_BLK_SIZE: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
+const F_MQ: u64 = 1 << 12;
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
@@ -29,6 +30,19 @@ const S_UNSUPP: u8 = 2;
 
 const SECTOR: u64 = 512;
 const QUEUE_SIZE: u16 = 256;
+/// 默认的请求队列数（`PEREGRINE_BLK_QUEUES` 可以改，试验用），每个队列一个工作线程。客户机把各个 CPU 分到这些队列上，几个 CPU 同时读盘时
+/// 就是几个线程同时读主机文件，不用排一个队：Windows 上读一次主机文件平均要 100 微秒，
+/// 单线程时 8 个 vCPU 的读请求在这里排队，开机累计读盘时间是 Mac 的 6 倍。
+const QUEUES: usize = 4;
+const MAX_QUEUES: usize = 16;
+const QUEUE_SIZES: [u16; MAX_QUEUES] = [QUEUE_SIZE; MAX_QUEUES];
+
+fn queue_count() -> usize {
+    std::env::var("PEREGRINE_BLK_QUEUES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(QUEUES, |n| n.clamp(1, MAX_QUEUES))
+}
 
 /// 处理完一批请求后先原地等这么久再去睡。连续 IO 时下一批请求通常紧跟着就到，
 /// 这样既省掉客户机的一次通知陷出，也省掉本线程的一次睡眠和唤醒。
@@ -92,7 +106,9 @@ pub struct Blk {
     disk: Arc<dyn Disk>,
     config: [u8; 60],
     id: [u8; 20],
-    worker: Option<Worker>,
+    queues: usize,
+    /// 下标是队列号；驱动没启用的队列没有线程。
+    workers: Vec<Option<Worker>>,
 }
 
 impl Blk {
@@ -106,10 +122,13 @@ impl Blk {
         config[20..24].copy_from_slice(&(SECTOR as u32).to_le_bytes());
         // 写回缓存开着（所以客户机会发 FLUSH）。
         config[32] = 1;
+        // num_queues。
+        let queues = queue_count();
+        config[34..36].copy_from_slice(&(queues as u16).to_le_bytes());
         let mut id_bytes = [0u8; 20];
         let n = id.len().min(20);
         id_bytes[..n].copy_from_slice(&id.as_bytes()[..n]);
-        Blk { disk, config, id: id_bytes, worker: None }
+        Blk { disk, config, id: id_bytes, queues, workers: Vec::new() }
     }
 }
 
@@ -119,44 +138,57 @@ impl VirtioDevice for Blk {
     }
 
     fn features(&self) -> u64 {
-        F_SEG_MAX | F_BLK_SIZE | F_FLUSH | if self.disk.read_only() { F_RO } else { 0 }
+        F_SEG_MAX | F_BLK_SIZE | F_FLUSH | F_MQ | if self.disk.read_only() { F_RO } else { 0 }
     }
 
     fn queue_sizes(&self) -> &[u16] {
-        &[QUEUE_SIZE]
+        &QUEUE_SIZES[..self.queues]
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         read_config_bytes(&self.config, offset, data);
     }
 
-    fn activate(&mut self, mut a: Activation) {
+    fn activate(&mut self, a: Activation) {
         self.reset();
-        let stop = Arc::new(AtomicBool::new(false));
-        let notified_at = Arc::new(AtomicU64::new(0));
-        let (disk, id, queue) = (self.disk.clone(), self.id, a.queues.remove(0));
-        let (flag, notified) = (stop.clone(), notified_at.clone());
-        let spawned = thread::Builder::new()
-            .name("virtio-blk".into())
-            .spawn(move || run(&*disk, &a.mem, queue, &a.irq, &flag, &notified, &id));
-        match spawned {
-            Ok(handle) => self.worker = Some(Worker { stop, notified_at, handle }),
-            Err(e) => log::error!("virtio-blk: 启动工作线程失败: {e}"),
+        for (index, queue) in a.queues.into_iter().enumerate() {
+            if !queue.ready() {
+                // 驱动只用前几个队列（比如客户机的 CPU 比队列少）。
+                self.workers.push(None);
+                continue;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let notified_at = Arc::new(AtomicU64::new(0));
+            let (disk, id, mem, irq) = (self.disk.clone(), self.id, a.mem.clone(), a.irq.clone());
+            let (flag, notified) = (stop.clone(), notified_at.clone());
+            let spawned = thread::Builder::new()
+                .name(format!("virtio-blk-{index}"))
+                .spawn(move || run(&*disk, &mem, queue, &irq, &flag, &notified, &id));
+            match spawned {
+                Ok(handle) => self.workers.push(Some(Worker { stop, notified_at, handle })),
+                Err(e) => {
+                    log::error!("virtio-blk: 启动第 {index} 个队列的工作线程失败: {e}");
+                    self.workers.push(None);
+                }
+            }
         }
     }
 
     #[inline]
-    fn notify(&mut self, _queue: u16) {
-        if let Some(w) = &self.worker {
+    fn notify(&mut self, queue: u16) {
+        if let Some(Some(w)) = self.workers.get(queue as usize) {
             w.notified_at.store(profile::now(), Ordering::Relaxed);
             w.handle.thread().unpark();
         }
     }
 
     fn reset(&mut self) {
-        if let Some(w) = self.worker.take() {
+        // 先让所有线程都停下再逐个等，免得一个个串着等。
+        for w in self.workers.iter().flatten() {
             w.stop.store(true, Ordering::SeqCst);
             w.handle.thread().unpark();
+        }
+        for w in self.workers.drain(..).flatten() {
             let _ = w.handle.join();
         }
     }
@@ -332,8 +364,16 @@ fn transfer(
     let mut total = 0usize;
     for &(addr, len) in segs {
         let ptr = mem.ptr(addr, len).map_err(|_| ())?;
-        iov.push(IoBuf { ptr, len });
         total += len;
+        // 客户机的一个请求常常是一串挨着的页：并成一段，主机少做几段拷贝（Windows 上没有
+        // preadv，每一段都是一次系统调用）。
+        if let Some(last) = iov.last_mut() {
+            if last.ptr.wrapping_add(last.len) == ptr {
+                last.len += len;
+                continue;
+            }
+        }
+        iov.push(IoBuf { ptr, len });
     }
     let offset = sector.checked_mul(SECTOR).ok_or(())?;
     let end = offset.checked_add(total as u64).ok_or(())?;

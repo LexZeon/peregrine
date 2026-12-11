@@ -69,7 +69,7 @@ rem Android's own validation instead (an HTTP probe over TCP).
 %EXE% --instance "%INST%" shell "getprop ro.build.fingerprint; getprop sys.boot_completed; cmd wifi status | grep 'Wifi is'; dumpsys connectivity | grep -m1 -oE 'NetworkAgentInfo.{0,200}' | grep -oE 'VALIDATED|PARTIAL_CONNECTIVITY|NOT_VALIDATED' | head -1"
 echo SHELL_EXIT=%ERRORLEVEL%
 echo == guest info
-%EXE% --instance "%INST%" shell "nproc; grep -m1 -E 'BogoMIPS|Features' /proc/cpuinfo | cut -c1-150; grep -E 'MemTotal|MemFree' /proc/meminfo; head -1 /proc/interrupts | cut -c1-60; grep -E 'arch_timer|IPI0|IPI1' /proc/interrupts | cut -c1-110; grep -E ' vd[a-z] ' /proc/diskstats; grep -E '^ctxt' /proc/stat"
+%EXE% --instance "%INST%" shell "nproc; grep -m1 -E 'BogoMIPS|Features' /proc/cpuinfo | cut -c1-150; grep -E 'MemTotal|MemFree' /proc/meminfo; head -1 /proc/interrupts | cut -c1-60; grep -E 'arch_timer|IPI0|IPI1' /proc/interrupts | cut -c1-110; ls /sys/block/vda/mq; grep -E ' vd[a-z] ' /proc/diskstats; grep -E '^ctxt' /proc/stat"
 %EXE% --instance "%INST%" info
 echo == boot timeline
 %EXE% --instance "%INST%" shell "cat /proc/uptime; getprop | grep -E 'boottime.(init|zygote|surfaceflinger|adbd|vold)]'; logcat -d -b events | grep -E 'boot_progress|bootanim' | cut -c1-110"
@@ -86,6 +86,15 @@ echo == boot log
 ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
+rem Comparison: the same fresh-instance boot with a single virtio-blk queue (the old layout).
+echo == boot q1
+set "INST8=%LOCALAPPDATA%\Peregrine\instances\ci8"
+if exist "%INST8%" rmdir /s /q "%INST8%"
+start "" /b cmd /c "set PEREGRINE_BLK_QUEUES=1&& %EXE% --instance "%INST8%" boot --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot8.log" 2>&1"
+%EXE% --instance "%INST8%" wait-boot --timeout 300
+%EXE% --instance "%INST8%" shell "ls /sys/block/vda/mq; logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; grep -E ' vda ' /proc/diskstats"
+%EXE% --instance "%INST8%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
+%EXE% --instance "%INST8%" stop
 exit /b 0
 
 :publish
