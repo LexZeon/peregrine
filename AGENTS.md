@@ -111,7 +111,19 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 三百次左右；日志改用 `peregrine -i <实例> shell logcat -d` 取。
 
 排查性能问题：`boot --stats` 结束时打印各类陷出的次数；再设环境变量 `PEREGRINE_MMIO_PROFILE=1`
-会按寄存器地址列出陷出最多的 30 个。`PEREGRINE_MSIX=0` 让 PCI 设备退回 INTx 中断（对照 MSI-X 用）。
+会按寄存器地址列出陷出最多的 30 个。`bench` 里「客户机」开头的几项是在安卓里跑同一段代码
+（`tools/guest-probe`），和主机上的结果直接对比，包括缓存维护指令、第一次执行一页代码的代价。
+隐藏命令 `peregrine hv-bench`（只在 ARM64 主机上有）单独量 hypervisor 本身读写一次寄存器、发一次中断要多久。
+
+对照试验用的环境变量（默认值就是实测最好的，平时不用设）：
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `PEREGRINE_MSIX` | 1 | 0 让 PCI 设备退回 INTx 中断 |
+| `PEREGRINE_BLK_QUEUES` | 4 | 磁盘请求队列数（每个队列一个工作线程），1..16 |
+| `PEREGRINE_BLK_POLL_US` | 200 | 磁盘工作线程处理完一批请求后原地等多少微秒再睡 |
+| `PEREGRINE_IO_HANDLES` | 8 | 仅 Windows：每个镜像文件多开几个句柄，让几个线程同时读写时不在同一个文件对象上排队，1..32 |
+| `PEREGRINE_IO_PERF` | — | 0 不提升设备线程的调度等级，1 只提等级、不限定在性能核上 |
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见

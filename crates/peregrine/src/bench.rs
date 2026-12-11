@@ -477,6 +477,9 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "guest_read_map_fault_ns": probe.as_ref().map(|p| p["rfault_ns"].clone()),
         "guest_exec_map_fault_ns": probe.as_ref().map(|p| p["xfault_ns"].clone()),
         "guest_exec_map_refault_ns": probe.as_ref().map(|p| p["xrefault_ns"].clone()),
+        "guest_sleep_1ms_us": probe.as_ref().map(|p| p["sleep1ms_us"].clone()),
+        "guest_sleep_100us_us": probe.as_ref().map(|p| p["sleep100us_us"].clone()),
+        "guest_wfe_wake_ns": probe.as_ref().map(|p| p["wfewake_ns"].clone()),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -540,6 +543,12 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         show("guest_exec_map_fault_ns"),
         show("guest_exec_map_refault_ns"),
         show("guest_read_map_fault_ns")
+    );
+    println!(
+        "定时与唤醒      客户机里睡 1 毫秒实际 {} 微秒、睡 100 微秒实际 {} 微秒；用 wfe 等另一个核改内存，每次 {} 纳秒醒",
+        show("guest_sleep_1ms_us"),
+        show("guest_sleep_100us_us"),
+        show("guest_wfe_wake_ns")
     );
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("主机读系统镜像  每次 {} 微秒（super.img 里随机读 128 KiB，在系统缓存里）", show("host_image_read_us"));

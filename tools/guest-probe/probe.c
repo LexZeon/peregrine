@@ -23,11 +23,17 @@
  *            要缺页并且内核要替每页清一遍指令缓存（安卓开机时每一页第一次执行的代码都这样），
  *            xrefault 是马上再映射一遍（这次不用清了），rfault 是只读映射；
  *            xfault - xrefault 就是每页清指令缓存的真实代价
+ *   sleep    nanosleep 1 毫秒、100 微秒实际睡多久（微秒）：客户机定时器到点后多久能把睡着的
+ *            vCPU 叫醒。主机那边如果按 15.6 毫秒的时钟节拍叫醒，这里会看到十几毫秒
+ *   wfewake  两个进程钉在不同的核上，一个用 ldaxr + wfe 等（内核里等锁、等标志都这样），另一个
+ *            改那个值：每次多久醒（纳秒）。正常是几百纳秒；hypervisor 把 WFE 当成「睡到下个
+ *            中断」的话是毫秒级
  *
  * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
  * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"fault_ns":…,"refault_ns":…,"pingpong_ns":…,
  *                 "cntvct_ns":…,"wfe_ns":…,"dc_ns":…,"ic_ns":…,"civac_ns":…,"icpage_ns":…,
- *                 "rfault_ns":…,"xfault_ns":…,"xrefault_ns":…}
+ *                 "rfault_ns":…,"xfault_ns":…,"xrefault_ns":…,"sleep1ms_us":…,"sleep100us_us":…,
+ *                 "wfewake_ns":…}
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -45,7 +51,7 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 }
 
 enum {
-    SYS_unlinkat = 35, SYS_openat = 56, SYS_close = 57, SYS_pipe2 = 59, SYS_read = 63, SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113,
+    SYS_unlinkat = 35, SYS_openat = 56, SYS_close = 57, SYS_pipe2 = 59, SYS_nanosleep = 101, SYS_read = 63, SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113,
     SYS_sched_setaffinity = 122, SYS_kill = 129, SYS_getppid = 173, SYS_munmap = 215, SYS_clone = 220,
     SYS_mmap = 222,
     SYS_wait4 = 260,
@@ -97,6 +103,55 @@ static u64 map_touch(i64 fd, i64 prot) {
     u64 ns = (now_ns() - t) / (EXEC_BYTES / 4096);
     sys6(SYS_munmap, p, EXEC_BYTES, 0, 0, 0, 0);
     sink ^= sum;
+    return ns;
+}
+
+/* 睡 ns 纳秒 n 次，返回每次实际多少微秒。 */
+static u64 sleep_us(u64 ns, unsigned n) {
+    i64 ts[2] = {0, (i64)ns};
+    u64 t = now_ns();
+    for (unsigned i = 0; i < n; i++) sys6(SYS_nanosleep, (i64)ts, 0, 0, 0, 0, 0);
+    return (now_ns() - t) / n / 1000;
+}
+
+/* wfewake：flag / ack 在两个进程共享的一页里。子进程在 1 号核上用 ldaxr + wfe 等 flag 变成 i，
+ * 然后把 ack 写成 i；父进程在 0 号核上写 flag、自旋等 ack。最多 2000 次或 0.3 秒。 */
+static u64 wfe_wake_ns(void) {
+    unsigned *shared = (unsigned *)sys6(SYS_mmap, 0, 4096, 3, 0x21 /* SHARED|ANON */, -1, 0);
+    volatile unsigned *flag = shared, *ack = shared + 16;
+    const unsigned stop = 0xffffffffu;
+    i64 child = sys6(SYS_clone, 17, 0, 0, 0, 0, 0);
+    if (child == 0) {
+        pin(1);
+        for (unsigned i = 1;; i++) {
+            unsigned v;
+            for (;;) {
+                __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(v) : "r"(flag) : "memory");
+                if (v == i || v == stop) break;
+                __asm__ volatile("wfe" ::: "memory");
+            }
+            if (v == stop) sys6(SYS_exit, 0, 0, 0, 0, 0, 0);
+            __atomic_store_n(ack, i, __ATOMIC_RELEASE);
+        }
+    }
+    pin(0);
+    /* 先来回几次，等子进程搬到 1 号核上。 */
+    unsigned i = 1;
+    for (; i <= 20; i++) {
+        __atomic_store_n(flag, i, __ATOMIC_RELEASE);
+        while (__atomic_load_n(ack, __ATOMIC_ACQUIRE) != i) {}
+    }
+    unsigned first = i;
+    u64 t = now_ns();
+    for (; i < 2020; i++) {
+        __atomic_store_n(flag, i, __ATOMIC_RELEASE);
+        while (__atomic_load_n(ack, __ATOMIC_ACQUIRE) != i) {}
+        if (now_ns() - t > 300000000ul) { i++; break; }
+    }
+    u64 ns = (now_ns() - t) / (i - first);
+    __atomic_store_n(flag, stop, __ATOMIC_RELEASE);
+    if (child > 0) sys6(SYS_wait4, child, 0, 0, 0, 0, 0);
+    sys6(SYS_munmap, (i64)shared, 4096, 0, 0, 0, 0);
     return ns;
 }
 
@@ -224,6 +279,10 @@ void _start(void) {
     u64 pingpong = (now_ns() - t0) / (rounds - 100);
     if (child > 0) sys6(SYS_wait4, child, 0, 0, 0, 0, 0);
 
+    u64 wfewake = wfe_wake_ns();
+    u64 sleep1ms = sleep_us(1000000, 20);
+    u64 sleep100us = sleep_us(100000, 50);
+
     put("{\"compute_ms\":");
     put_num(compute / 1000000ul);
     put(",\"chase_ns\":");
@@ -254,6 +313,12 @@ void _start(void) {
     put_num(xfault);
     put(",\"xrefault_ns\":");
     put_num(xrefault);
+    put(",\"sleep1ms_us\":");
+    put_num(sleep1ms);
+    put(",\"sleep100us_us\":");
+    put_num(sleep100us);
+    put(",\"wfewake_ns\":");
+    put_num(wfewake);
     put(",\"check\":");
     put_num((x ^ v ^ tick ^ sink) & 0xffff);
     put("}\n");
