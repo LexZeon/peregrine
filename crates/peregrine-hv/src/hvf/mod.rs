@@ -295,7 +295,8 @@ impl Vm {
     }
 }
 
-/// 见 [`crate::prefer_performance_for_vcpu_thread`]。macOS 上按线程的服务等级（QoS）选核：
+/// 见 [`crate::prefer_performance_for_vcpu_thread`] 和 [`crate::prefer_performance_for_io_thread`]。
+/// macOS 上按线程的服务等级（QoS）选核：
 /// 「用户交互」这一档优先放性能核、不降频。
 pub(crate) fn prefer_performance_for_thread() {
     // <pthread/qos.h>
@@ -305,7 +306,7 @@ pub(crate) fn prefer_performance_for_thread() {
     }
     let result = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
     if result != 0 {
-        log::debug!("设置 vCPU 线程的服务等级失败：{result}");
+        log::debug!("设置线程的服务等级失败：{result}");
     }
 }
 

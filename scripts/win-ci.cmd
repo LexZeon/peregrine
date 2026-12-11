@@ -86,15 +86,9 @@ echo == boot log
 ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
-rem Comparison: the same fresh-instance boot with a single virtio-blk queue (the old layout).
-echo == boot q1
-set "INST8=%LOCALAPPDATA%\Peregrine\instances\ci8"
-if exist "%INST8%" rmdir /s /q "%INST8%"
-start "" /b cmd /c "set PEREGRINE_BLK_QUEUES=1&& %EXE% --instance "%INST8%" boot --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot8.log" 2>&1"
-%EXE% --instance "%INST8%" wait-boot --timeout 300
-%EXE% --instance "%INST8%" shell "ls /sys/block/vda/mq; logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; grep -E ' vda ' /proc/diskstats"
-%EXE% --instance "%INST8%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
-%EXE% --instance "%INST8%" stop
+rem Comparison boots, each on its own fresh instance with one experiment variable set.
+call :cmpboot io0 PEREGRINE_IO_PERF 0
+call :cmpboot poll200 PEREGRINE_BLK_POLL_US 200
 exit /b 0
 
 :publish
@@ -104,4 +98,17 @@ copy /y "%LOG%" "%OUT%\ci.log" >nul
 git -C "%OUT%" add -A
 git -C "%OUT%" -c user.name=peregrine-ci -c user.email=peregrine-ci@users.noreply.github.com commit -q -m "%COMPUTERNAME% %DATE% %TIME%" >nul 2>&1
 git -C "%OUT%" push -q --force "%REMOTE%" HEAD:refs/heads/ci-logs/%COMPUTERNAME% >nul 2>&1
+exit /b 0
+
+rem call :cmpboot NAME VARIABLE VALUE  -- fresh-instance boot with VARIABLE=VALUE, print boot
+rem timing, guest disk stats and the VMM's own disk counters.
+:cmpboot
+echo == boot %1
+set "INSTX=%LOCALAPPDATA%\Peregrine\instances\ci-%1"
+if exist "%INSTX%" rmdir /s /q "%INSTX%"
+start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
+%EXE% --instance "%INSTX%" wait-boot --timeout 300
+%EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; grep -E ' vda ' /proc/diskstats"
+%EXE% --instance "%INSTX%" info | findstr /c:"_ns" /c:"requests" /c:"wakeups" /c:"irqs" /c:"exits"
+%EXE% --instance "%INSTX%" stop
 exit /b 0

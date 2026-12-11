@@ -190,3 +190,10 @@ mod tests {
         assert!(!sink.level.load(Ordering::SeqCst));
     }
 }
+
+/// 设备工作线程开头调用：让主机把它当作要速度的工作（见
+/// `peregrine_hv::prefer_performance_for_io_thread`）。
+pub(crate) fn prefer_performance_for_io_thread() {
+    #[cfg(target_arch = "aarch64")]
+    peregrine_hv::prefer_performance_for_io_thread();
+}

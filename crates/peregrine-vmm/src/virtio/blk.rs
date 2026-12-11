@@ -46,7 +46,14 @@ fn queue_count() -> usize {
 
 /// 处理完一批请求后先原地等这么久再去睡。连续 IO 时下一批请求通常紧跟着就到，
 /// 这样既省掉客户机的一次通知陷出，也省掉本线程的一次睡眠和唤醒。
-const POLL_WINDOW: Duration = Duration::from_micros(40);
+/// 环境变量 `PEREGRINE_BLK_POLL_US` 可以改（对照试验用）。
+fn poll_window() -> Duration {
+    static WINDOW: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let us = std::env::var("PEREGRINE_BLK_POLL_US").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        Duration::from_micros(us)
+    })
+}
 
 /// 进程里所有 virtio-blk 设备的累计耗时，用来把「客户机看到的一次读盘要多久」拆开：
 /// 读写主机文件花了多少、工作线程被叫醒花了多少、发中断花了多少。常开，开销是每个请求
@@ -163,7 +170,10 @@ impl VirtioDevice for Blk {
             let (flag, notified) = (stop.clone(), notified_at.clone());
             let spawned = thread::Builder::new()
                 .name(format!("virtio-blk-{index}"))
-                .spawn(move || run(&*disk, &mem, queue, &irq, &flag, &notified, &id));
+                .spawn(move || {
+                    super::prefer_performance_for_io_thread();
+                    run(&*disk, &mem, queue, &irq, &flag, &notified, &id)
+                });
             match spawned {
                 Ok(handle) => self.workers.push(Some(Worker { stop, notified_at, handle })),
                 Err(e) => {
@@ -245,7 +255,7 @@ fn run(
             busy = true;
         }
         if busy {
-            let deadline = Instant::now() + POLL_WINDOW;
+            let deadline = Instant::now() + poll_window();
             let mut more = false;
             while !more && Instant::now() < deadline {
                 std::hint::spin_loop();

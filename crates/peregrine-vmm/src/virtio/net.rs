@@ -226,6 +226,7 @@ impl VirtioDevice for Net {
         let (flag, sleeping, backend) = (stop.clone(), self.sleeping.clone(), self.backend.clone());
         let notifies = self.notifies.clone();
         let spawned = thread::Builder::new().name("virtio-net".into()).spawn(move || {
+            super::prefer_performance_for_io_thread();
             let mut backend = backend.lock().unwrap_or_else(|e| e.into_inner());
             let mut io = Io::new(a.mem, a.irq, guest_csum, notifies);
             if let Err(e) = run(&mut **backend, &mut io, rx, tx, &flag, &sleeping) {

@@ -14,7 +14,11 @@ impl Worker {
     pub fn spawn(name: &str, body: impl FnOnce(&AtomicBool) + Send + 'static) -> Option<Worker> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        match thread::Builder::new().name(name.into()).spawn(move || body(&flag)) {
+        let spawned = thread::Builder::new().name(name.into()).spawn(move || {
+            super::prefer_performance_for_io_thread();
+            body(&flag)
+        });
+        match spawned {
             Ok(handle) => Some(Worker { stop, handle }),
             Err(e) => {
                 log::error!("{name}: 启动工作线程失败: {e}");

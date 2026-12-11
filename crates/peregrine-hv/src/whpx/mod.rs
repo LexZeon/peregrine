@@ -258,6 +258,16 @@ unsafe impl Sync for Partition {}
 /// 这里明确退出这种节流（官方叫 HighQoS）。失败了不要紧，只是没有这层保证。
 /// 见 [`crate::prefer_performance_for_vcpu_thread`]。
 pub(crate) fn prefer_performance_for_thread(vcpus: u32) {
+    boost_current_thread(performance_cpu_sets().len() >= vcpus as usize);
+}
+
+/// 见 [`crate::prefer_performance_for_io_thread`]。
+pub(crate) fn prefer_performance_for_io_thread() {
+    boost_current_thread(true);
+}
+
+/// 当前线程：不节流、优先级高一档；`pin` 时（且是大小核混合的机器）限定在性能核上。
+fn boost_current_thread(pin: bool) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadInformation, SetThreadPriority, SetThreadSelectedCpuSets, ThreadPowerThrottling,
         THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
@@ -280,9 +290,9 @@ pub(crate) fn prefer_performance_for_thread(vcpus: u32) {
         SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
     }
     let sets = performance_cpu_sets();
-    if !sets.is_empty() && sets.len() >= vcpus as usize {
+    if pin && !sets.is_empty() {
         if unsafe { SetThreadSelectedCpuSets(thread, sets.as_ptr(), sets.len() as u32) } == 0 {
-            log::debug!("限定 vCPU 线程到性能核失败：Win32 错误 {}", unsafe { GetLastError() });
+            log::debug!("限定线程到性能核失败：Win32 错误 {}", unsafe { GetLastError() });
         }
     }
 }
@@ -330,7 +340,7 @@ fn performance_cpu_sets() -> &'static [u32] {
             return Vec::new();
         }
         let fast: Vec<u32> = cpus.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
-        log::info!("大小核混合：vCPU 线程限定在 {} 个性能核逻辑处理器上（共 {} 个）", fast.len(), cpus.len());
+        log::info!("大小核混合：vCPU 和设备线程限定在 {} 个性能核逻辑处理器上（共 {} 个）", fast.len(), cpus.len());
         fast
     })
 }
