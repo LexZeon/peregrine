@@ -125,7 +125,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
 | `PEREGRINE_MSIX` | 1 | 0 让 PCI 设备退回 INTx 中断 |
-| `PEREGRINE_DOORBELL` | 1 | 0 不用 WHPX 门铃，virtio 通知照旧陷出到 VMM（只有 Windows 有门铃） |
+| `PEREGRINE_DOORBELL` | 0 | 1 让磁盘和 GPU 的 virtio 通知走 WHPX 门铃、不陷出（只有 Windows 有；实测送达慢约 150 微秒，所以默认不用） |
 | `PEREGRINE_BLK_QUEUES` | 4 | 磁盘请求队列数（每个队列一个工作线程），1..16 |
 | `PEREGRINE_BLK_POLL_US` | 200 | 磁盘工作线程处理完一批请求后原地等多少微秒再睡 |
 | `PEREGRINE_IO_HANDLES` | 8 | 仅 Windows：每个镜像文件多开几个句柄，让几个线程同时读写时不在同一个文件对象上排队，1..32 |

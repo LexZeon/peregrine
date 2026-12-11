@@ -17,6 +17,7 @@ mod composite;
 mod cow;
 mod cursor;
 mod file;
+pub mod hostbench;
 mod sparse;
 #[cfg(test)]
 mod testutil;

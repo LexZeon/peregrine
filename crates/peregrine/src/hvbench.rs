@@ -39,5 +39,16 @@ pub fn run() -> Result<i32> {
     time("拉一次中断线", &mut |i| vm.set_spi(intid, i % 2 == 0))?;
     time("送一个边沿中断", &mut |_| vm.trigger_edge_spi(intid))?;
     drop(vcpu);
+    drop(vm);
+
+    // 主机文件系统：在数据目录（实例所在的盘）里量写一块 + 刷盘。
+    let dir = peregrine_runtime::paths::home().context("找不到数据目录")?.join("tmp");
+    println!("主机文件写 4 KiB（{}）：", dir.display());
+    for (name, result) in peregrine_vmm::disk::hostbench::run(&dir).context("主机文件测试失败")? {
+        match result {
+            Ok(us) => println!("  {name:<26} 每次 {us:>8.1} 微秒"),
+            Err(e) => println!("  {name:<26} 失败：{e}"),
+        }
+    }
     Ok(0)
 }

@@ -6,6 +6,7 @@
 //! Windows 上 [`Wake`] 是一个内核事件对象，可以登记成 WHPX 的门铃（见 [`Doorbells`]）：
 //! 客户机写通知寄存器时由 hypervisor 直接把事件置位并跳过那条写指令，vCPU 不用退出到 VMM。
 //! 那里一次陷出要 13 微秒左右（Mac 上不到 2 微秒），开机时绝大多数陷出都是这种通知。
+//! 不过门铃送达本身慢（见 `machine` 里的 `doorbells_for`），目前默认不用。
 //! 其它系统上 [`Wake`] 就是线程的 park / unpark。
 
 use std::sync::Arc;

@@ -592,11 +592,14 @@ impl Machine {
     }
 }
 
-/// 门铃（客户机写 virtio 通知寄存器时由 hypervisor 直接叫醒设备的工作线程，不陷出）。只有 WHPX 有；
-/// 环境变量 `PEREGRINE_DOORBELL=0` 时不用（对照试验用）。
+/// 门铃（客户机写 virtio 通知寄存器时由 hypervisor 直接叫醒设备的工作线程，不陷出）。只有 WHPX 有。
+///
+/// 默认不用，环境变量 `PEREGRINE_DOORBELL=1` 才用：在 Windows 11 ARM64（N1X）上实测，门铃确实省掉了
+/// 陷出，但 hypervisor 把门铃送到主机要多花约 150 微秒——客户机随机读一次盘从 204 微秒变成 359 微秒，
+/// 开机反而慢一点。陷出这条路是 vCPU 线程自己当场叫醒工作线程，快得多。
 #[cfg(windows)]
 fn doorbells_for(vm: &Arc<Vm>) -> Option<Arc<dyn Doorbells>> {
-    if std::env::var("PEREGRINE_DOORBELL").is_ok_and(|v| v == "0") {
+    if std::env::var("PEREGRINE_DOORBELL").map_or(true, |v| v != "1") {
         return None;
     }
     Some(Arc::new(WhpxDoorbells { vm: Arc::downgrade(vm), registered: AtomicU64::new(0), failed: AtomicBool::new(false) }))
