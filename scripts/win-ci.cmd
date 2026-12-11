@@ -84,10 +84,13 @@ call :publish
 echo == bench
 %EXE% --instance "%INST%" bench
 echo BENCH_EXIT=%ERRORLEVEL%
-rem Same bench with idle host cores kept busy at the lowest priority: if waking a vCPU out of WFI is slow because
-rem its host core sank into a deep idle state, the disk random read and the short guest sleep get faster here.
-echo == bench host-spin
-%EXE% --instance "%INST%" bench --host-spin 16
+rem Same bench with N idle host cores kept busy at the lowest priority. Last run: 16 spinners halved
+rem touch-to-frame and nearly doubled software GLES, so host cores sinking into deep idle (and clocking down)
+rem is what slows the guest. Sweep N to find how few spinners buy most of that.
+for %%n in (2 4 8 16) do (
+  echo == bench host-spin %%n
+  %EXE% --instance "%INST%" bench --host-spin %%n
+)
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
 echo == boot log
@@ -95,18 +98,12 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
+rem (Last run settled the others: write-through made a fresh boot 31 s instead of 8 s, skipping host flushes and
+rem pinning device threads changed nothing.)
 call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
-rem Same again with the vCPU PC sampler on (1 kHz per vCPU); pc-report-pcs-*.txt say where the guest spends its time.
-call :cmpboot pcs PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
-rem Sampled again with the device threads pinned to the performance cores next to the vCPUs, as before:
-rem compare how often vCPUs fail to answer the sampler (their host thread is not running).
-set "PEREGRINE_PC_SAMPLE_US=1000"
-call :cmpboot pcspin PEREGRINE_IO_PERF 2 --no-serial-logcat
-set "PEREGRINE_PC_SAMPLE_US="
-rem Guest FLUSH completes without a host flush (experiment only): how much of the boot waits on flushing.
-call :cmpboot noflush PEREGRINE_BLK_FLUSH 0 --no-serial-logcat
-rem Writable disks write through, so the 4 queue workers land their writes in parallel instead of a flush doing it serially.
-call :cmpboot through PEREGRINE_WRITE_THROUGH 1 --no-serial-logcat
+rem The VMM keeps N lowest-priority spinners on the host for the whole boot.
+call :cmpboot spin4 PEREGRINE_HOST_SPIN 4 --no-serial-logcat
+call :cmpboot spin16 PEREGRINE_HOST_SPIN 16 --no-serial-logcat
 rem Guest idles by spinning instead of WFI (burns every vCPU core; experiment only): the upper bound on what
 rem slow wakeups out of WFI cost.
 set "CI_CMDLINE=nohlt"

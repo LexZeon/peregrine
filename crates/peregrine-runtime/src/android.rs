@@ -185,6 +185,7 @@ pub struct AndroidVm {
     /// 实际用的渲染方式：`"gfxstream"`（主机 GPU）或 `"software"`。
     pub gpu: &'static str,
     _run_file: RunFile,
+    _spinners: Option<peregrine_hv::IdleSpinners>,
 }
 
 impl AndroidVm {
@@ -241,6 +242,15 @@ fn open_log(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
 
 /// 组装并启动。返回时虚拟机已经在跑，安卓进到桌面还需要一段时间。
 pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
+    // 对照试验：环境变量 PEREGRINE_HOST_SPIN=N 时虚拟机整个生命期里在主机上开 N 个最低优先级的空转线程。
+    let spinners = std::env::var("PEREGRINE_HOST_SPIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(peregrine_hv::IdleSpinners::start);
+    if let Some(s) = &spinners {
+        log::info!("主机上开着 {} 个最低优先级的空转线程（PEREGRINE_HOST_SPIN）", s.count());
+    }
     let check = peregrine_hv::check_host();
     if !check.available {
         bail!(
@@ -434,7 +444,20 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         provision::spawn(provision, Arc::downgrade(&machine), adb, stage).context("启动开机整备线程")?;
     }
 
-    Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, gpu, _run_file: run_file })
+    Ok(AndroidVm {
+        machine,
+        display,
+        touch,
+        keyboard,
+        adb,
+        shell,
+        sensors,
+        logs,
+        control,
+        gpu,
+        _run_file: run_file,
+        _spinners: spinners,
+    })
 }
 
 /// 排查性能用：环境变量 `PEREGRINE_PC_SAMPLE_US` 设成采样间隔（微秒）时，开机后定时采样

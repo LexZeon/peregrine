@@ -296,6 +296,49 @@ pub fn lowest_priority_for_current_thread() {
     whpx::lowest_priority_for_current_thread();
 }
 
+/// 主机上 `count` 个最低优先级的空转线程，丢掉时停下（对照试验用）。
+///
+/// 主机核闲下来会进深度休眠、降频。虚拟机里的线程互相唤醒、设备线程叫醒 vCPU、广播刷 TLB，都要等
+/// 对应的物理核醒过来。让闲着的核空转（最低优先级，有别的事要做时让出来）就能量出这部分代价。
+pub struct IdleSpinners {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl IdleSpinners {
+    pub fn start(count: usize) -> IdleSpinners {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..count)
+            .filter_map(|i| {
+                let stop = stop.clone();
+                std::thread::Builder::new()
+                    .name(format!("idle-spin-{i}"))
+                    .spawn(move || {
+                        lowest_priority_for_current_thread();
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    })
+                    .ok()
+            })
+            .collect();
+        IdleSpinners { stop, threads }
+    }
+
+    pub fn count(&self) -> usize {
+        self.threads.len()
+    }
+}
+
+impl Drop for IdleSpinners {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// 在 vCPU 线程开头调用：让系统把这个线程当作要速度的前台工作，放到性能核上跑。
 ///
 /// 大小核混合的机器（Apple M 系列、高通 / 英伟达的 Windows on Arm、Intel 12 代以后）上，
