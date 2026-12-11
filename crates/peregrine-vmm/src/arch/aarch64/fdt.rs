@@ -4,6 +4,7 @@ use peregrine_hv::GicInfo;
 use vm_fdt::{Error as FdtError, FdtWriter};
 
 use super::layout::{self, mpidr};
+use crate::pci;
 
 const GIC_PHANDLE: u32 = 1;
 const CLOCK_PHANDLE: u32 = 2;
@@ -28,6 +29,8 @@ pub struct FdtConfig<'a> {
     pub initrd: Option<(u64, u64)>,
     pub gic: GicInfo,
     pub virtio: &'a [VirtioSlot],
+    /// 是否有 PCI 主桥（地址和中断见 [`layout`]）。
+    pub pci: bool,
     /// 给内核熵池的种子。
     pub rng_seed: [u8; 32],
     pub kaslr_seed: u64,
@@ -144,16 +147,66 @@ pub fn build(cfg: &FdtConfig) -> Result<Vec<u8>, FdtError> {
         fdt.end_node(node)?;
     }
 
+    if cfg.pci {
+        pci_host(&mut fdt)?;
+    }
+
     fdt.end_node(root)?;
     fdt.finish()
+}
+
+/// generic ECAM 主桥。节点名和各段地址照 QEMU virt 机型，见 [`layout`] 里的说明。
+fn pci_host(fdt: &mut FdtWriter) -> Result<(), FdtError> {
+    // PCI 地址第一个 cell 的高位：地址空间类型。
+    const SPACE_IO: u32 = 0x0100_0000;
+    const SPACE_MEM32: u32 = 0x0200_0000;
+    let cells = |v: u64| [(v >> 32) as u32, v as u32];
+
+    let node = fdt.begin_node(&format!("pcie@{:x}", layout::PCI_ECAM_BASE))?;
+    fdt.property_string("compatible", "pci-host-ecam-generic")?;
+    fdt.property_string("device_type", "pci")?;
+    fdt.property_u32("#address-cells", 3)?;
+    fdt.property_u32("#size-cells", 2)?;
+    fdt.property_u32("#interrupt-cells", 1)?;
+    fdt.property_u32("linux,pci-domain", 0)?;
+    fdt.property_array_u32("bus-range", &[0, 0])?;
+    fdt.property_array_u64("reg", &[layout::PCI_ECAM_BASE, layout::PCI_ECAM_SIZE])?;
+    fdt.property_null("dma-coherent")?;
+
+    // 每项：PCI 地址（3 cell）、CPU 地址（2）、大小（2）。内存窗口里 PCI 地址和 CPU 地址相同。
+    let mut ranges = Vec::new();
+    for (space, pci_addr, cpu_addr, size) in [
+        (SPACE_IO, 0, layout::PCI_PIO_BASE, layout::PCI_PIO_SIZE),
+        (SPACE_MEM32, layout::PCI_MMIO_BASE, layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE),
+    ] {
+        ranges.push(space);
+        ranges.extend(cells(pci_addr));
+        ranges.extend(cells(cpu_addr));
+        ranges.extend(cells(size));
+    }
+    fdt.property_array_u32("ranges", &ranges)?;
+
+    // INTx 路由只看槽位号的低两位和引脚号：四个槽位一轮，和主桥里的接线规则同源。
+    let period = pci::INTX_LINES as u8;
+    fdt.property_array_u32("interrupt-map-mask", &[(period as u32 - 1) << 11, 0, 0, 7])?;
+    let mut map = Vec::new();
+    for slot in 0..period {
+        for pin in 0..4u8 {
+            let spi = layout::PCI_FIRST_SPI + pci::intx_line(slot, pin) as u32;
+            // 子地址（设备号在 bit 11 起）、引脚（1 = INTA）、父控制器、父地址（GIC 是 2 cell）、父中断描述。
+            map.extend([(slot as u32) << 11, 0, 0, pin as u32 + 1]);
+            map.extend([GIC_PHANDLE, 0, 0, GIC_SPI, spi, IRQ_TYPE_LEVEL_HIGH]);
+        }
+    }
+    fdt.property_array_u32("interrupt-map", &map)?;
+    fdt.end_node(node)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn builds_a_valid_blob() {
+    fn sample(pci: bool) -> Vec<u8> {
         let gic = GicInfo {
             dist_base: layout::GIC_DIST_BASE,
             dist_size: 0x10000,
@@ -163,7 +216,7 @@ mod tests {
             spi_base: 32,
             spi_count: 988,
         };
-        let blob = build(&FdtConfig {
+        build(&FdtConfig {
             cpus: 4,
             ram_base: layout::RAM_BASE,
             ram_size: 1 << 30,
@@ -171,16 +224,50 @@ mod tests {
             initrd: Some((0x4800_0000, 0x4900_0000)),
             gic,
             virtio: &[VirtioSlot { base: layout::VIRTIO_BASE, spi: 16 }],
+            pci,
             rng_seed: [7; 32],
             kaslr_seed: 42,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    /// 大端 u32 序列在设备树里的字节形式，用来在生成结果里找属性值。
+    fn be(cells: &[u32]) -> Vec<u8> {
+        cells.iter().flat_map(|c| c.to_be_bytes()).collect()
+    }
+
+    fn contains(blob: &[u8], needle: &[u8]) -> bool {
+        blob.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn builds_a_valid_blob() {
+        let blob = sample(false);
         // FDT 魔数 0xd00dfeed，大端。
         assert_eq!(&blob[..4], &[0xd0, 0x0d, 0xfe, 0xed]);
         let text = String::from_utf8_lossy(&blob);
         for needle in ["arm,gic-v3", "arm,pl011", "virtio,mmio", "console=ttyAMA0", "cpu@3", "arm,psci-1.0"] {
             assert!(text.contains(needle), "设备树里缺少 {needle}");
         }
+        assert!(!text.contains("pci-host-ecam-generic"), "没有 PCI 设备时不应出现主桥");
         assert!(blob.len() < 2 << 20, "arm64 要求设备树不超过 2MB");
+    }
+
+    #[test]
+    fn describes_the_pci_host_like_qemu_virt() {
+        let blob = sample(true);
+        let text = String::from_utf8_lossy(&blob);
+        // 安卓的 boot_devices 和 sepolicy 认的就是这个节点名。
+        for needle in ["pcie@3f000000", "pci-host-ecam-generic", "interrupt-map-mask", "bus-range"] {
+            assert!(text.contains(needle), "设备树里缺少 {needle}");
+        }
+        // 32 位内存窗口：PCI 地址和 CPU 地址都是 0x1000_0000。
+        assert!(contains(&blob, &be(&[0x0200_0000, 0, 0x1000_0000, 0, 0x1000_0000, 0, 0x2eff_0000])));
+        // 端口窗口紧跟在内存窗口后面。
+        assert!(contains(&blob, &be(&[0x0100_0000, 0, 0, 0, 0x3eff_0000, 0, 0x1_0000])));
+        // 1 号槽的 INTA 接第二条线（SPI 4），3 号槽的 INTB 轮回第一条（SPI 3）；四个槽位一轮，掩码只留槽位号低两位。
+        assert!(contains(&blob, &be(&[1 << 11, 0, 0, 1, GIC_PHANDLE, 0, 0, GIC_SPI, 4, IRQ_TYPE_LEVEL_HIGH])));
+        assert!(contains(&blob, &be(&[3 << 11, 0, 0, 2, GIC_PHANDLE, 0, 0, GIC_SPI, 3, IRQ_TYPE_LEVEL_HIGH])));
+        assert!(contains(&blob, &be(&[3 << 11, 0, 0, 7])));
     }
 }

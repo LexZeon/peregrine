@@ -8,10 +8,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use peregrine_vmm::disk::FileDisk;
-use peregrine_vmm::machine::{ExitReason, Machine, MachineConfig};
+use peregrine_vmm::machine::{ExitReason, Machine, MachineConfig, VirtioConfig};
 use peregrine_vmm::virtio::blk::Blk;
 use peregrine_vmm::virtio::rng::Rng;
 use peregrine_vmm::virtio::VirtioDevice;
+
+/// virtio 设备的传输层。
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Transport {
+    /// virtio-mmio
+    Mmio,
+    /// virtio-pci（安卓 Cuttlefish 镜像只带这个驱动）
+    Pci,
+}
 
 #[derive(clap::Args)]
 pub struct RunArgs {
@@ -39,6 +48,10 @@ pub struct RunArgs {
     #[arg(long)]
     disk: Vec<String>,
 
+    /// virtio 设备挂在哪种传输层上
+    #[arg(long, value_enum, default_value_t = Transport::Mmio)]
+    transport: Transport,
+
     /// 运行这么多秒后强制停机（自动化测试用）
     #[arg(long)]
     timeout: Option<u64>,
@@ -60,15 +73,22 @@ pub fn run(args: RunArgs) -> Result<i32> {
         None => None,
     };
 
-    let mut virtio: Vec<Box<dyn VirtioDevice>> = vec![Box::new(Rng::new())];
+    let mut devices: Vec<Box<dyn VirtioDevice>> = vec![Box::new(Rng::new())];
     for (i, spec) in args.disk.iter().enumerate() {
         let (path, read_only) = match spec.strip_suffix(",ro") {
             Some(path) => (path, true),
             None => (spec.as_str(), false),
         };
         let disk = FileDisk::open(path, read_only).with_context(|| format!("打开磁盘 {path}"))?;
-        virtio.push(Box::new(Blk::new(Arc::new(disk), &format!("peregrine-disk{i}"))));
+        devices.push(Box::new(Blk::new(Arc::new(disk), &format!("peregrine-disk{i}"))));
     }
+    let virtio = devices
+        .into_iter()
+        .map(|device| match args.transport {
+            Transport::Mmio => VirtioConfig::mmio(device),
+            Transport::Pci => VirtioConfig::pci(device),
+        })
+        .collect();
 
     let cpus = args
         .cpus

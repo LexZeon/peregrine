@@ -6,11 +6,17 @@
 //! 0x0500_0000  virtio-mmio 插槽 ×64  SPI 16..80（每槽 0x200）
 //! 0x0800_0000  GICv3 distributor
 //! 0x080A_0000  GICv3 redistributor（每 vCPU 0x20000，后端可能保留更大一段）
+//! 0x1000_0000  PCI 32 位内存窗口     SPI 3..7（INTA–D）
+//! 0x3EFF_0000  PCI 端口窗口
+//! 0x3F00_0000  PCI ECAM（只有 bus 0）
 //! 0x4000_0000  内存
 //! ```
 //!
-//! 所有设备都放在 GIC 之下，redistributor 区域到内存起点之间留空，
-//! 这样无论后端给 redistributor 保留多大的区域都不会和别的设备撞上。
+//! 固定地址的设备都放在 GIC 之下，redistributor 区域之上只有 PCI（有 PCI 设备时才存在），
+//! 这样后端给 redistributor 保留多大的区域都不容易和别的设备撞上。
+//!
+//! PCI 三段的位置照抄 QEMU virt 机型的低位布局：安卓 Cuttlefish 的 sepolicy 和
+//! `androidboot.boot_devices=3f000000.pcie` 都认这个 ECAM 地址。
 
 pub const UART_BASE: u64 = 0x0400_0000;
 pub const UART_SIZE: u64 = 0x1000;
@@ -26,6 +32,16 @@ pub const VIRTIO_FIRST_SPI: u32 = 16;
 
 pub const GIC_DIST_BASE: u64 = 0x0800_0000;
 pub const GIC_REDIST_BASE: u64 = 0x080A_0000;
+
+pub const PCI_MMIO_BASE: u64 = 0x1000_0000;
+pub const PCI_MMIO_SIZE: u64 = 0x2eff_0000;
+pub const PCI_PIO_BASE: u64 = 0x3eff_0000;
+pub const PCI_PIO_SIZE: u64 = 0x1_0000;
+pub const PCI_ECAM_BASE: u64 = 0x3f00_0000;
+/// ECAM 里每条总线占 1 MiB。
+pub const PCI_ECAM_SIZE: u64 = 0x10_0000;
+/// INTA–D 四条线依次占用的第一个 SPI。
+pub const PCI_FIRST_SPI: u32 = 3;
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 
