@@ -1,0 +1,37 @@
+name: CI
+
+# 三个平台各跑一遍测试并做发布构建，保证它们始终对齐。
+#
+# 仓库还是私有的时候不自动运行（macOS 和 Windows 的托管机器按倍率消耗配额），
+# 需要时在 Actions 页面手动触发；公开之后每次推送和 PR 自动运行。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS arm64, os: macos-15 }
+          - { name: Windows x64, os: windows-latest }
+          - { name: Windows arm64, os: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 测试
+        run: cargo test --workspace --locked
+      - name: 发布构建
+        run: cargo build --release --locked -p peregrine -p peregrine-player
