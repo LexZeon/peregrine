@@ -467,7 +467,7 @@ impl App {
         self.session.keyboard.key(code, false);
     }
 
-    /// 打开安卓的「所有应用」列表：命令行、拖入装的应用桌面上不一定有图标，都在这里。
+    /// 打开安卓的「所有应用」列表：装过的应用都在这里，桌面上不一定有图标（比如桌面放满了、或者被用户移走了）。
     fn show_all_apps(&mut self) {
         let Some(adb) = self.session.adb else { return };
         let spawned = std::thread::Builder::new().name("all-apps".into()).spawn(move || {

@@ -457,7 +457,7 @@ fn bundles_install_in_one_session_and_obbs_land_where_the_game_looks() {
     assert_eq!(
         seen.steps,
         [
-            "create -r -S 600017".to_string(),
+            "create -r --install-reason 4 -S 600017".to_string(),
             format!("write 77 0_com.example.game.apk 600000 {}", sum(&base)),
             format!("write 77 1_config.arm64_v8a.apk 17 {}", sum(b"split split split")),
             "commit 77".to_string(),
@@ -502,5 +502,5 @@ fn a_plain_apk_goes_through_the_single_install() {
     let installed = crate::package::install_file(&adb, &file.0, &["-r"], &mut |_, _| {}).unwrap();
     assert_eq!(installed.apks, 1);
     drop(adb);
-    assert_eq!(device.join().unwrap().installs, [("-r -S 70000".to_string(), 70_000, sum(&apk))]);
+    assert_eq!(device.join().unwrap().installs, [("-r --install-reason 4 -S 70000".to_string(), 70_000, sum(&apk))]);
 }

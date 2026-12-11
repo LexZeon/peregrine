@@ -41,6 +41,13 @@ pub struct Installed {
 
 /// 装 `path`（`.apk` 或分包）。`options` 是 `pm install` 的选项（如 `-r`）；`progress(已传, 总共)` 随传输调用。
 pub fn install_file(adb: &Adb, path: &Path, options: &[&str], progress: &mut dyn FnMut(u64, u64)) -> Result<Installed> {
+    // 记成「用户自己装的」（INSTALL_REASON_USER）：安卓桌面只给这种新装的应用自动在主屏上放图标，
+    // adb 默认的「原因不明」只进「所有应用」列表，用户在桌面上找不到。
+    let mut options = options.to_vec();
+    if !options.iter().any(|o| o.starts_with("--install-reason")) {
+        options.extend(["--install-reason", "4"]);
+    }
+    let options = options.as_slice();
     let file = File::open(path).map_err(|e| Error::BadPackage(format!("打不开 {}：{e}", path.display())))?;
     let meta = file.metadata()?;
     if !BUNDLE_EXTENSIONS.contains(&extension(path).as_str()) {
