@@ -290,6 +290,12 @@ pub fn prefer_performance() {
     whpx::prefer_performance();
 }
 
+/// 把当前线程降到最低优先级：只在别的线程都不要 CPU 时才跑（对照试验用）。目前只在 Windows 上有作用。
+pub fn lowest_priority_for_current_thread() {
+    #[cfg(windows)]
+    whpx::lowest_priority_for_current_thread();
+}
+
 /// 在 vCPU 线程开头调用：让系统把这个线程当作要速度的前台工作，放到性能核上跑。
 ///
 /// 大小核混合的机器（Apple M 系列、高通 / 英伟达的 Windows on Arm、Intel 12 代以后）上，

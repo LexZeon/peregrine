@@ -266,6 +266,12 @@ pub(crate) fn prefer_performance_for_io_thread(pin: bool) {
     boost_current_thread(pin);
 }
 
+/// 见 [`crate::lowest_priority_for_current_thread`]。
+pub(crate) fn lowest_priority_for_current_thread() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
+}
+
 /// 当前线程：不节流、优先级高一档；`pin` 时（且是大小核混合的机器）限定在性能核上。
 fn boost_current_thread(pin: bool) {
     use windows_sys::Win32::System::Threading::{

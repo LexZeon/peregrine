@@ -22,6 +22,45 @@ pub struct BenchArgs {
     /// 磁盘和传输测试用多大的数据，MiB
     #[arg(long, default_value_t = 256)]
     size_mb: u64,
+    /// 测试期间在主机上开这么多个最低优先级的空转线程，让闲着的核不进深度休眠（对照试验用）
+    #[arg(long, default_value_t = 0, hide = true)]
+    host_spin: usize,
+}
+
+/// `--host-spin`：测试期间在主机上空转的线程，丢掉时停下。
+///
+/// 广播刷 TLB、清指令缓存要等所有物理核应答。主机核闲着时会进深度休眠，应答可能因此变慢；
+/// 让它们空转（最低优先级，不和 vCPU 抢）对照一下就知道是不是这样。
+struct HostSpin {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl HostSpin {
+    fn start(count: usize) -> HostSpin {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..count)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    peregrine_hv::lowest_priority_for_current_thread();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        HostSpin { stop, threads }
+    }
+}
+
+impl Drop for HostSpin {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn info(control: &mut Client) -> Result<Value> {
@@ -354,6 +393,12 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
     let mut control = target.control()?;
     let mb = args.size_mb.max(16);
     let quiet = args.json;
+    let _spin = (args.host_spin > 0).then(|| {
+        if !quiet {
+            eprintln!("测试期间主机上开着 {} 个最低优先级的空转线程", args.host_spin);
+        }
+        HostSpin::start(args.host_spin)
+    });
     // 每一项单独量：一项失败（比如安卓那头的某条命令不认）只是这一项没有结果，不影响别的。
     fn step<T>(quiet: bool, name: &str, measure: impl FnOnce() -> Result<T>) -> Option<T> {
         if !quiet {

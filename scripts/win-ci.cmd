@@ -84,6 +84,8 @@ call :publish
 echo == bench
 %EXE% --instance "%INST%" bench
 echo BENCH_EXIT=%ERRORLEVEL%
+echo == bench with idle host cores kept busy
+%EXE% --instance "%INST%" bench --host-spin 16
 %EXE% --instance "%INST%" stop
 echo STOP_EXIT=%ERRORLEVEL%
 echo == boot log
