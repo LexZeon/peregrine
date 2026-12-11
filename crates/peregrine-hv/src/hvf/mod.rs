@@ -20,7 +20,7 @@ fn check(op: &'static str, ret: hv_return_t) -> Result<()> {
         return Ok(());
     }
     let hint = match ret {
-        HV_DENIED => "（进程缺少 com.apple.security.hypervisor 授权：先运行 scripts/sign-macos.sh 给二进制签名）",
+        HV_DENIED => "（进程缺少 com.apple.security.hypervisor 授权：先运行 scripts/macos-sign.sh 给二进制签名）",
         HV_UNSUPPORTED => "（当前系统或硬件不支持这项功能）",
         HV_BUSY => "（本进程已经创建过一个虚拟机）",
         HV_NO_RESOURCES => "（资源不足）",
@@ -54,7 +54,7 @@ pub(crate) fn check_host() -> HostCheck {
             backend: "Hypervisor.framework",
             available: false,
             detail: "二进制没有 com.apple.security.hypervisor 授权".into(),
-            fix: Some("运行 scripts/sign-macos.sh <二进制路径>（cargo run 会自动签名）".into()),
+            fix: Some("运行 scripts/macos-sign.sh <二进制路径>（cargo run 会自动签名）".into()),
         },
         code => HostCheck {
             backend: "Hypervisor.framework",

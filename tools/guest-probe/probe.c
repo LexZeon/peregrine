@@ -15,10 +15,13 @@
  *   cntvct   读 100 万次虚拟计数器（CNTVCT_EL0，取时间都靠它）：正常几纳秒；hypervisor 拦截
  *            这条指令的话要微秒级，而且我们的 VMM 看不到这种陷出
  *   wfe      100 万次 sevl + wfe（自旋锁等待用的指令）：hypervisor 拦截 WFE 的话也会很慢
+ *   dc / ic  各 100 万次「dc cvau + dsb」「ic ivau + dsb」，每次换一条缓存行：内核改写自己的代码
+ *            （开机时打补丁、打开 static key）每一处都要这样清一遍缓存。hypervisor 拦截缓存
+ *            维护指令的话每次要微秒级，开机会因此慢上百毫秒
  *
  * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
  * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"fault_ns":…,"refault_ns":…,"pingpong_ns":…,
- *                 "cntvct_ns":…,"wfe_ns":…}
+ *                 "cntvct_ns":…,"wfe_ns":…,"dc_ns":…,"ic_ns":…}
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -53,7 +56,7 @@ static u64 now_ns(void) {
     return (u64)ts[0] * 1000000000ul + (u64)ts[1];
 }
 
-static char out[256];
+static char out[512];
 static int pos;
 static void put(const char *s) { while (*s) out[pos++] = *s++; }
 static void put_num(u64 v) {
@@ -126,6 +129,17 @@ void _start(void) {
     for (unsigned i = 0; i < 1000000u; i++) __asm__ volatile("sevl\n\twfe" ::: "memory");
     u64 wfe = (now_ns() - t0) / 1000000u;
 
+    /* dc / ic：在 chase 用过的那块内存里每次换一条 64 字节的缓存行，覆盖 64 MiB。 */
+    char *lines = (char *)buf;
+    t0 = now_ns();
+    for (u64 i = 0; i < 1000000u; i++)
+        __asm__ volatile("dc cvau, %0\n\tdsb ish" ::"r"(lines + (i % (1u << 20)) * 64) : "memory");
+    u64 dc = (now_ns() - t0) / 1000000u;
+    t0 = now_ns();
+    for (u64 i = 0; i < 1000000u; i++)
+        __asm__ volatile("ic ivau, %0\n\tdsb ish" ::"r"(lines + (i % (1u << 20)) * 64) : "memory");
+    u64 ic = (now_ns() - t0) / 1000000u;
+
     /* pingpong：父进程在 0 号核，子进程在 1 号核。 */
     int ab[2], ba[2];
     sys6(SYS_pipe2, (i64)ab, 0, 0, 0, 0, 0);
@@ -171,6 +185,10 @@ void _start(void) {
     put_num(cntvct);
     put(",\"wfe_ns\":");
     put_num(wfe);
+    put(",\"dc_ns\":");
+    put_num(dc);
+    put(",\"ic_ns\":");
+    put_num(ic);
     put(",\"check\":");
     put_num((x ^ v ^ tick) & 0xffff);
     put("}\n");

@@ -91,8 +91,7 @@ ping -n 2 127.0.0.1 >nul
 type "%TEMP%\peregrine-boot.log"
 copy /y "%INST%\logs\hvc0-kernel.log" "%OUT%\kernel.log" >nul
 rem Comparison boots, each on its own fresh instance with one experiment variable set.
-call :cmpboot poll200 PEREGRINE_BLK_POLL_US 200 --no-serial-logcat
-call :cmpboot poll1000 PEREGRINE_BLK_POLL_US 1000 --no-serial-logcat
+call :cmpboot base PEREGRINE_CI 1 --no-serial-logcat
 exit /b 0
 
 :publish
@@ -120,7 +119,7 @@ for %%n in (1 2 3) do (
 exit /b 0
 
 :oneboot
-start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --cmdline log_buf_len=4M --timeout 300 > "%TEMP%\peregrine-boot-%1.log" 2>&1"
+start "" /b cmd /c "set %2=%3&& %EXE% --instance "%INSTX%" boot %4 %5 --quiet --cmdline log_buf_len=4M --timeout 300 > "%TEMP%\peregrine-boot-%1-%RANDOM%.log" 2>&1"
 %EXE% --instance "%INSTX%" wait-boot --timeout 300
 %EXE% --instance "%INSTX%" shell "logcat -d -b events | grep -E 'boot_progress_|sf_stop_bootanim' | cut -c19-110; getprop | grep -E 'ro.boottime.(init|vold|zygote|adbd)]'; grep -E ' vda ' /proc/diskstats; echo MSI_VECTORS $(grep -c MSI /proc/interrupts); grep -E 'virtio0' /proc/interrupts | tr -s ' ' | cut -c1-120"
 rem Full kernel log with timestamps (the big buffer keeps it from wrapping); the second boot of a pair overwrites the first.

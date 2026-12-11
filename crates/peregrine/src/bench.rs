@@ -470,6 +470,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "guest_pingpong_us": probe.as_ref().and_then(|p| p["pingpong_ns"].as_f64()).map(|ns| round(ns / 1e3, 1)),
         "guest_cntvct_ns": probe.as_ref().map(|p| p["cntvct_ns"].clone()),
         "guest_wfe_ns": probe.as_ref().map(|p| p["wfe_ns"].clone()),
+        "guest_dc_cvau_ns": probe.as_ref().map(|p| p["dc_ns"].clone()),
+        "guest_ic_ivau_ns": probe.as_ref().map(|p| p["ic_ns"].clone()),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -520,6 +522,11 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "特殊指令        客户机里读计数器每次 {} 纳秒，sevl+wfe 每次 {} 纳秒（被 hypervisor 拦截的话是微秒级）",
         show("guest_cntvct_ns"),
         show("guest_wfe_ns")
+    );
+    println!(
+        "清缓存          客户机里 dc cvau 每次 {} 纳秒，ic ivau 每次 {} 纳秒（内核改写自己的代码时每处都要；被拦截的话是微秒级）",
+        show("guest_dc_cvau_ns"),
+        show("guest_ic_ivau_ns")
     );
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("主机读系统镜像  每次 {} 微秒（super.img 里随机读 128 KiB，在系统缓存里）", show("host_image_read_us"));
