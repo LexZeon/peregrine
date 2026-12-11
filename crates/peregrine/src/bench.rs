@@ -136,6 +136,40 @@ fn host_cpu_ms() -> f64 {
     started.elapsed().as_secs_f64() * 1e3
 }
 
+/// 主机自己按 4 KiB 随机读一个刚写过（在系统缓存里）的文件，每次多少微秒。
+///
+/// 虚拟磁盘的每次读最后都落到这样一次读上；用来对照磁盘随机读里「主机读文件」那一段。
+fn host_file_read_us() -> Result<f64> {
+    const SIZE: usize = 64 << 20;
+    const BLOCK: usize = 4096;
+    const READS: usize = 4000;
+    let path = std::env::temp_dir().join(format!("peregrine-bench-{}.bin", std::process::id()));
+    let result = (|| -> Result<f64> {
+        let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data)?;
+        let file = std::fs::File::open(&path)?;
+        let mut buf = vec![0u8; BLOCK];
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let started = Instant::now();
+        for _ in 0..READS {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let offset = (x as usize % (SIZE / BLOCK) * BLOCK) as u64;
+            #[cfg(unix)]
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut buf, offset)?;
+            #[cfg(windows)]
+            {
+                let n = std::os::windows::fs::FileExt::seek_read(&file, &mut buf, offset)?;
+                anyhow::ensure!(n == BLOCK, "读短了");
+            }
+        }
+        Ok(started.elapsed().as_secs_f64() * 1e6 / READS as f64)
+    })();
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
 /// 客户机里所有虚拟磁盘累计的（读完成次数，读花的毫秒），来自 /proc/diskstats。
 fn guest_disk_reads(target: &Target) -> Option<(u64, u64)> {
     let adb = target.adb(Duration::from_secs(5)).ok()?;
@@ -228,6 +262,7 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         peregrine_hv::prefer_performance();
         Ok((before, host_cpu_ms()))
     });
+    let host_read = step(quiet, "主机读文件", host_file_read_us);
 
     // CPU：纯计算，不碰设备。同一台电脑上它应该和原生差不多；慢了说明指令在被拦截。
     const LOOPS: u32 = 200_000;
@@ -301,6 +336,7 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
     let result = json!({
         "host_cpu_ms": host.map(|(before, _)| round(before, 0)),
         "host_cpu_ms_high_qos": host.map(|(_, after)| round(after, 0)),
+        "host_file_read_us": host_read.map(|us| round(us, 1)),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -331,6 +367,7 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         show("host_cpu_ms"),
         show("host_cpu_ms_high_qos")
     );
+    println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));
     println!("陷出往返        {} 微秒（其中 VMM 处理 {} 微秒）", show("exit_round_trip_us"), show("exit_vmm_us"));
     println!("内存写入        首次 {} MiB/s，再次 {} MiB/s（256 MiB）", show("mem_first_touch_mib_s"), show("mem_rewrite_mib_s"));
