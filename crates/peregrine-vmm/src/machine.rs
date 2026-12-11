@@ -82,12 +82,16 @@ impl VirtioConfig {
 ///
 /// Windows 上客户机第一次碰到每一页内存要多花几微秒（实测首次写入只有再次写入的四分之一速度），
 /// 开机要碰几十万页，这是开机比 Mac 慢的主要原因之一（真机上做了以后桌面从 16.5 秒提前到 10.9 秒）。
-/// 几个线程一起从高地址往低地址备：Linux 的页分配器先发高地址的页。客户机已经碰过的页再备一次
-/// 没有代价。后端不需要或做不到时第一块就会停下。
-fn prefault_in_background(vm: std::sync::Weak<Vm>, mem: GuestMemory) {
+///
+/// 先备最低端的 `hot_len` 字节：内核、initrd、设备树都在那里，内核一上来就要读写它们（解压 initrd、
+/// 建页表、给自己的代码打补丁）。之前从高地址往低备，内核那几十 MB 最后才轮到，采样看到 Windows 上
+/// 内核给自己打补丁一项就慢了 60 毫秒。其余的从高地址往低地址备：Linux 的页分配器先发高地址的页。
+/// 几个线程一起备；客户机已经碰过的页再备一次没有代价。后端不需要或做不到时第一块就会停下。
+fn prefault_in_background(vm: std::sync::Weak<Vm>, mem: GuestMemory, hot_len: usize) {
     const CHUNK: usize = 32 << 20;
     const THREADS: usize = 4;
-    let chunks = mem.len().div_ceil(CHUNK);
+    let order = Arc::new(prefault_order(mem.len(), CHUNK, hot_len));
+    let chunks = order.len();
     let next = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicU64::new(0));
@@ -96,16 +100,15 @@ fn prefault_in_background(vm: std::sync::Weak<Vm>, mem: GuestMemory) {
     let started = Instant::now();
     for index in 0..THREADS {
         let (vm, mem, next, stop, done) = (vm.clone(), mem.clone(), next.clone(), stop.clone(), done.clone());
+        let order = order.clone();
         let running_here = running.clone();
         let spawned = std::thread::Builder::new().name(format!("prefault-{index}")).spawn(move || {
             loop {
-                let chunk = next.fetch_add(1, Ordering::Relaxed) as usize;
-                if chunk >= chunks || stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                if i >= chunks || stop.load(Ordering::Relaxed) {
                     break;
                 }
-                // 第 0 块是最高的那块。
-                let end = mem.len() - chunk * CHUNK;
-                let start = end.saturating_sub(CHUNK);
+                let (start, end) = order[i];
                 // 虚拟机没了就停；`mem` 由本线程持有，备的过程中内存不会被释放。
                 let Some(vm) = vm.upgrade() else { break };
                 match vm.prefault_memory(mem.base() + start as u64, end - start) {
@@ -142,6 +145,15 @@ fn prefault_in_background(vm: std::sync::Weak<Vm>, mem: GuestMemory) {
             break;
         }
     }
+}
+
+/// 预备内存的顺序：`(起点, 终点)` 偏移，按块切。先是盖住 `[0, hot_len)` 的那几块（从低到高），
+/// 然后其余的从高到低。
+fn prefault_order(len: usize, chunk: usize, hot_len: usize) -> Vec<(usize, usize)> {
+    let blocks = len.div_ceil(chunk);
+    let hot = hot_len.min(len).div_ceil(chunk);
+    let block = |i: usize| (i * chunk, ((i + 1) * chunk).min(len));
+    (0..hot).chain((hot..blocks).rev()).map(block).collect()
 }
 
 pub struct MachineConfig {
@@ -347,7 +359,6 @@ impl Machine {
         }
         // 内存整块映射进客户机。内存句柄会被 Machine 和各设备持有，活得比虚拟机久。
         unsafe { vm.map_memory(mem.base(), mem.host_ptr(), mem.len(), MemPerm::RWX)? };
-        prefault_in_background(Arc::downgrade(&vm), mem.clone());
 
         let sink: Arc<dyn IrqSink> = vm.clone();
         let mut bus = Bus::new();
@@ -437,6 +448,9 @@ impl Machine {
             kaslr_seed: u64::from_le_bytes(kaslr),
         })?;
         loader::write_fdt(&mem, place.fdt_addr, &blob)?;
+        // 内核、initrd、设备树（预留 2 MiB）以下的部分先备。
+        let hot_len = (place.fdt_addr + (2 << 20) - mem.base()) as usize;
+        prefault_in_background(Arc::downgrade(&vm), mem.clone(), hot_len);
 
         let cpus = (0..cfg.cpus)
             .map(|_| CpuSlot { power: Mutex::new(Power::Off), cv: Condvar::new() })
@@ -824,6 +838,20 @@ fn handle_hypercall(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefault_starts_with_the_low_hot_region_then_goes_high_to_low() {
+        let mib = 1 << 20;
+        let order = super::prefault_order(100 * mib, 32 * mib, 40 * mib);
+        assert_eq!(
+            order,
+            vec![(0, 32 * mib), (32 * mib, 64 * mib), (96 * mib, 100 * mib), (64 * mib, 96 * mib)]
+        );
+        // 每块都备到，而且只备一次。
+        assert_eq!(order.iter().map(|(a, b)| b - a).sum::<usize>(), 100 * mib);
+        assert_eq!(super::prefault_order(64 * mib, 32 * mib, 0), vec![(32 * mib, 64 * mib), (0, 32 * mib)]);
+        assert_eq!(super::prefault_order(64 * mib, 32 * mib, 1 << 40).len(), 2);
+    }
+
     use super::*;
 
     #[test]

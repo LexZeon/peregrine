@@ -243,7 +243,10 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     // 内核日志里写（找不到某个硬件服务之类），每一行都要陷出通知一次。被挡在控制台外的日志并没有丢，
     // 仍然在内核的环形缓冲区里，`peregrine shell dmesg` 能看到。
     let level = if config.kernel_log { "" } else { " loglevel=4" };
-    let console = format!("console=hvc0 earlycon=pl011,mmio32,{:#x}{level}", layout::UART_BASE);
+    // loglevel 要写在 earlycon 前面：内核按顺序处理这些早期参数，earlycon 一注册就把已有的日志
+    // 按当时的级别补打一遍。写在后面时那一遍是按默认级别打的，开机最早期 PL011 上多出近千个字符
+    // （每个字符陷出两次，Windows 上合计约 35 毫秒）。
+    let console = format!("console=hvc0{level} earlycon=pl011,mmio32,{:#x}", layout::UART_BASE);
     let mut params = BootParams::new(boot_devices, console);
     params.cpus = config.cpus;
     params.memory_mb = config.memory_mb;
