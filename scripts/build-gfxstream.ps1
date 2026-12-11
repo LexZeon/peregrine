@@ -163,9 +163,11 @@ foreach ($patch in Get-ChildItem -LiteralPath $patchDir -Filter '*.patch' | Sort
 Remove-Item -LiteralPath $tmpPatch -Force
 
 # 编译器写进 meson 的机器描述文件；它变了（比如换了 llvm-mingw 版本）就从头配置。
+# python：gfxstream 的 meson.build 要 python3 跑代码生成脚本，Windows 上通常只有 python.exe，直接指定虚拟环境里的。
 $bin = $llvmBin.Replace('\', '/')
 $lines = @(
     '[binaries]'
+    "python = '$($venvPython.Replace('\', '/'))'"
     "c = '$bin/$triple-clang.exe'"
     "cpp = '$bin/$triple-clang++.exe'"
     "ar = '$bin/llvm-ar.exe'"
