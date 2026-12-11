@@ -113,6 +113,9 @@ impl WHV_CAPABILITY {
 // ---- 分区属性（两种架构共有的） ----
 
 pub(crate) const WHvPartitionPropertyCodeExtendedVmExits: u32 = 0x0000_0001;
+/// 值是 `BOOL`。默认 TRUE：虚拟机和创建它的进程不在同一个安全域，进出虚拟机时 hypervisor
+/// 要做防侧信道的清理。
+pub(crate) const WHvPartitionPropertyCodeSeparateSecurityDomain: u32 = 0x0000_0003;
 pub(crate) const WHvPartitionPropertyCodeProcessorCount: u32 = 0x0000_1fff;
 
 // ---- WHvMapGpaRange ----
@@ -213,6 +216,7 @@ const _: () = assert!(size_of::<WHV_MEMORY_RANGE_ENTRY>() == 16);
 
 pub(crate) type WHV_ADVISE_GPA_RANGE_CODE = i32;
 pub(crate) const WHvAdviseGpaRangeCodePopulate: WHV_ADVISE_GPA_RANGE_CODE = 0;
+pub(crate) const WHvAdviseGpaRangeCodePin: WHV_ADVISE_GPA_RANGE_CODE = 1;
 
 /// `WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS` 的位：`Prefetch:1`、`AvoidHardFaults:1`。
 pub(crate) const WHV_ADVISE_GPA_RANGE_POPULATE_PREFETCH: u32 = 1 << 0;

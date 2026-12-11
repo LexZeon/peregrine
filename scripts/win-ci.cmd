@@ -93,6 +93,19 @@ start "" /b cmd /c "%EXE% --instance "%INST8%" boot --cpus 8 --quiet --no-serial
 %EXE% --instance "%INST8%" wait-boot --timeout 300
 %EXE% --instance "%INST8%" shell "nproc; logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110"
 %EXE% --instance "%INST8%" stop
+rem Experiment: same security domain as the process (no side-channel flushes on VM entry/exit).
+echo == boot ssd0
+set "INST9=%LOCALAPPDATA%\Peregrine\instances\ci9"
+if exist "%INST9%" rmdir /s /q "%INST9%"
+start "" /b cmd /c "set PEREGRINE_WHPX_SSD=0&& %EXE% -v --instance "%INST9%" boot --quiet --no-serial-logcat --timeout 300 > "%TEMP%\peregrine-boot9.log" 2>&1"
+%EXE% --instance "%INST9%" wait-boot --timeout 300
+%EXE% --instance "%INST9%" push tools\guest-probe\guest-probe /data/local/tmp/guest-probe
+%EXE% --instance "%INST9%" shell "logcat -d -b events | grep -E 'boot_progress_start|sf_stop_bootanim' | cut -c1-110; chmod 755 /data/local/tmp/guest-probe; /data/local/tmp/guest-probe"
+%EXE% --instance "%INST9%" bench --json > "%TEMP%\peregrine-bench9.json"
+findstr /c:"exit_round_trip" /c:"touch_to_frame" /c:"disk_random_read_us" /c:"guest_" /c:"cpu_loop_ms" /c:"memory_" "%TEMP%\peregrine-bench9.json"
+%EXE% --instance "%INST9%" stop
+ping -n 2 127.0.0.1 >nul
+type "%TEMP%\peregrine-boot9.log"
 exit /b 0
 
 :publish

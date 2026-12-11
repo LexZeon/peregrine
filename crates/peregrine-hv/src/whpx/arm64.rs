@@ -105,6 +105,18 @@ fn create_partition(api: &'static Api, vcpu_count: u32, gic_dist_base: u64, gic_
         WHvPartitionPropertyCodeArm64IcParameters,
         &ic,
     )?;
+    // 试验开关：和创建它的进程放在同一个安全域，省掉每次进出虚拟机时防侧信道的清理。
+    if std::env::var_os("PEREGRINE_WHPX_SSD").is_some_and(|v| v == "0") {
+        let same_domain: i32 = 0;
+        match partition.set_property(
+            "SeparateSecurityDomain",
+            WHvPartitionPropertyCodeSeparateSecurityDomain,
+            &same_domain,
+        ) {
+            Ok(()) => log::info!("虚拟机和本进程在同一个安全域（PEREGRINE_WHPX_SSD=0）"),
+            Err(e) => log::warn!("关不掉 SeparateSecurityDomain：{e}"),
+        }
+    }
     partition.setup()?;
     Ok(partition)
 }

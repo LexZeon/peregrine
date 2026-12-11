@@ -438,6 +438,14 @@ impl Partition {
                 size_of::<WHV_ADVISE_GPA_RANGE_POPULATE>() as u32,
             )
         })?;
+        // 再钉住：只备好的话，客户机第一次碰到每一页时 hypervisor 仍要补一次二级页表
+        // （真机实测每页约 4 微秒）。钉住的页不会被换出，hypervisor 可以一次映射好。
+        // 失败不要紧，只是少一层优化。
+        let pinned = unsafe { advise(self.handle, &range, 1, WHvAdviseGpaRangeCodePin, ptr::null(), 0) };
+        if pinned < 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| log::info!("钉住客户机内存失败：{:#x}", pinned as u32));
+        }
         Ok(true)
     }
 
