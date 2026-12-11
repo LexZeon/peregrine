@@ -5,9 +5,13 @@
  *   compute  3 亿次 xorshift，只用寄存器：量 CPU 本身（应该和主机一样快）
  *   chase    在 512 MiB 里做 2000 万次互相依赖的随机读：每次都缺 TLB 和缓存，
  *            量的是地址翻译和内存延迟（虚拟机里多一层页表，这里会看出差别）
+ *   syscall  100 万次 getppid：进出客户机内核一次的代价。正常不经过 hypervisor；
+ *            如果内核每次进出都要调固件（某些 Spectre 缓解），这里会很慢
+ *   pingpong 两个进程钉在不同的核上，用两根管道来回传一个字节 2 万次：跨核唤醒一次的代价
+ *            （发 IPI、对方从 WFI 里醒来），虚拟机里这要经过 hypervisor
  *
  * 不依赖 libc：直接用系统调用，静态链接，几 KB。构建见 build.sh。
- * 输出一行 JSON：{"compute_ms":…,"chase_ns":…}
+ * 输出一行 JSON：{"compute_ms":…,"chase_ns":…,"syscall_ns":…,"pingpong_ns":…}
  */
 typedef unsigned long u64;
 typedef long i64;
@@ -24,7 +28,16 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     return x0;
 }
 
-enum { SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113, SYS_mmap = 222 };
+enum {
+    SYS_pipe2 = 59, SYS_read = 63, SYS_write = 64, SYS_exit = 93, SYS_clock_gettime = 113,
+    SYS_sched_setaffinity = 122, SYS_kill = 129, SYS_getppid = 173, SYS_clone = 220, SYS_mmap = 222,
+    SYS_wait4 = 260,
+};
+
+static void pin(int cpu) {
+    u64 mask = 1ul << cpu;
+    sys6(SYS_sched_setaffinity, 0, sizeof mask, (i64)&mask, 0, 0, 0);
+}
 
 static u64 now_ns(void) {
     i64 ts[2];
@@ -32,7 +45,7 @@ static u64 now_ns(void) {
     return (u64)ts[0] * 1000000000ul + (u64)ts[1];
 }
 
-static char out[128];
+static char out[256];
 static int pos;
 static void put(const char *s) { while (*s) out[pos++] = *s++; }
 static void put_num(u64 v) {
@@ -71,10 +84,48 @@ void _start(void) {
     }
     u64 chase = (now_ns() - t0) / CHASE_STEPS;
 
+    /* syscall */
+    t0 = now_ns();
+    for (unsigned i = 0; i < 1000000u; i++) sys6(SYS_getppid, 0, 0, 0, 0, 0, 0);
+    u64 syscall = (now_ns() - t0) / 1000000u;
+
+    /* pingpong：父进程在 0 号核，子进程在 1 号核。 */
+    int ab[2], ba[2];
+    sys6(SYS_pipe2, (i64)ab, 0, 0, 0, 0, 0);
+    sys6(SYS_pipe2, (i64)ba, 0, 0, 0, 0, 0);
+    char byte = 0;
+    const unsigned rounds = 20000;
+    i64 child = sys6(SYS_clone, 17 /* SIGCHLD：就是 fork */, 0, 0, 0, 0, 0);
+    if (child == 0) {
+        pin(1);
+        for (unsigned i = 0; i < rounds; i++) {
+            sys6(SYS_read, ab[0], (i64)&byte, 1, 0, 0, 0);
+            sys6(SYS_write, ba[1], (i64)&byte, 1, 0, 0, 0);
+        }
+        sys6(SYS_exit, 0, 0, 0, 0, 0, 0);
+    }
+    pin(0);
+    /* 先来回几次，等子进程搬到 1 号核上。 */
+    for (unsigned i = 0; i < 100; i++) {
+        sys6(SYS_write, ab[1], (i64)&byte, 1, 0, 0, 0);
+        sys6(SYS_read, ba[0], (i64)&byte, 1, 0, 0, 0);
+    }
+    t0 = now_ns();
+    for (unsigned i = 100; i < rounds; i++) {
+        sys6(SYS_write, ab[1], (i64)&byte, 1, 0, 0, 0);
+        sys6(SYS_read, ba[0], (i64)&byte, 1, 0, 0, 0);
+    }
+    u64 pingpong = (now_ns() - t0) / (rounds - 100);
+    if (child > 0) sys6(SYS_wait4, child, 0, 0, 0, 0, 0);
+
     put("{\"compute_ms\":");
     put_num(compute / 1000000ul);
     put(",\"chase_ns\":");
     put_num(chase);
+    put(",\"syscall_ns\":");
+    put_num(syscall);
+    put(",\"pingpong_ns\":");
+    put_num(pingpong);
     put(",\"check\":");
     put_num((x ^ v) & 0xffff);
     put("}\n");

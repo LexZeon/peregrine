@@ -155,8 +155,9 @@ fn host_chase_ns() -> f64 {
     started.elapsed().as_secs_f64() * 1e9 / STEPS as f64
 }
 
-/// 客户机里跑和主机完全相同的两段代码（tools/guest-probe），返回（纯计算毫秒，随机访存纳秒）。
-fn guest_probe(target: &Target) -> Result<(f64, f64)> {
+/// 客户机里跑 tools/guest-probe：和主机相同的两段代码（纯计算、随机访存），再加进出内核一次、
+/// 跨核唤醒一来一回的代价。返回它输出的那个 JSON 对象。
+fn guest_probe(target: &Target) -> Result<Value> {
     const PROBE: &[u8] = include_bytes!("../../../tools/guest-probe/guest-probe");
     const PATH: &str = "/data/local/tmp/peregrine-guest-probe";
     let adb = target.adb(Duration::from_secs(5))?;
@@ -165,10 +166,10 @@ fn guest_probe(target: &Target) -> Result<(f64, f64)> {
     let _ = adb.shell(&format!("rm -f {PATH}"));
     let text = output.stdout_text();
     let value: Value = serde_json::from_str(text.trim()).with_context(|| format!("guest-probe 的输出看不懂：{text}"))?;
-    match (value["compute_ms"].as_f64(), value["chase_ns"].as_f64()) {
-        (Some(compute), Some(chase)) => Ok((compute, chase)),
-        _ => bail!("guest-probe 的输出缺项：{text}"),
+    if ["compute_ms", "chase_ns", "syscall_ns", "pingpong_ns"].iter().any(|key| value[*key].as_f64().is_none()) {
+        bail!("guest-probe 的输出缺项：{text}");
     }
+    Ok(value)
 }
 
 /// 主机自己按 4 KiB 随机读一个刚写过（在系统缓存里）的文件，每次多少微秒。
@@ -375,8 +376,10 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "host_cpu_ms_high_qos": host.map(|(_, after)| round(after, 0)),
         "host_file_read_us": host_read.map(|us| round(us, 1)),
         "host_chase_ns": host_chase.map(|ns| round(ns, 0)),
-        "guest_compute_ms": probe.map(|(ms, _)| round(ms, 0)),
-        "guest_chase_ns": probe.map(|(_, ns)| round(ns, 0)),
+        "guest_compute_ms": probe.as_ref().map(|p| p["compute_ms"].clone()),
+        "guest_chase_ns": probe.as_ref().map(|p| p["chase_ns"].clone()),
+        "guest_syscall_ns": probe.as_ref().map(|p| p["syscall_ns"].clone()),
+        "guest_pingpong_us": probe.as_ref().and_then(|p| p["pingpong_ns"].as_f64()).map(|ns| round(ns / 1e3, 1)),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -416,6 +419,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         show("host_chase_ns"),
         show("guest_chase_ns")
     );
+    println!("系统调用        客户机里每次 {} 纳秒（进出客户机内核一次）", show("guest_syscall_ns"));
+    println!("跨核唤醒        客户机里一来一回 {} 微秒（两个核之间用管道传一个字节）", show("guest_pingpong_us"));
     println!("主机读文件      每次 {} 微秒（4 KiB 随机读，文件在系统缓存里）", show("host_file_read_us"));
     println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));
     println!("陷出往返        {} 微秒（其中 VMM 处理 {} 微秒）", show("exit_round_trip_us"), show("exit_vmm_us"));
