@@ -138,9 +138,10 @@ impl VirtioDevice for Console {
             }
         }
         let _ = self.out.flush();
-        if a.tx.needs_interrupt(&a.mem).unwrap_or(true) {
-            a.irq.signal_used();
-        }
+        // 发送完成不发中断。单端口的 virtio-console 在客户机里只是 hvc 控制台，Linux 往 hvc 写时
+        // 提交完缓冲区就原地等我们消费、自己回收（drivers/char/virtio_console.c 的 __send_to_port），
+        // 根本不需要这个中断；发了反而让客户机每写一小段就多一次中断加一次读 ISR 的陷出——
+        // 开机时 logcat 往 hvc2 写，这类陷出有十来万次。
     }
 
     fn reset(&mut self) {

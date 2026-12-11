@@ -284,12 +284,14 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         let out: Box<dyn Write + Send> = if index < LOGGED_CONSOLES {
             let (path, file) = open_log(&log_dir, &format!("hvc{index}-{name}"))?;
             logs.push(path);
-            if index == 0 {
+            // 写文件放到后台线程：这些写都发生在 vCPU 处理陷出的时候。
+            let sink: Box<dyn Write + Send> = if index == 0 {
                 // 内核日志：存文件的同时也给调用方一份。
                 Box::new(Tee(file, serial_out.clone()))
             } else {
                 Box::new(file)
-            }
+            };
+            Box::new(crate::background_writer::BackgroundWriter::new(&format!("hvc{index}"), sink).context("启动日志线程")?)
         } else if index == HVC_SENSORS_CONTROL {
             Box::new(sensors_tap.take().expect("控制通道只有一路"))
         } else {

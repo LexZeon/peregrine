@@ -22,7 +22,13 @@ socket2 = "0.6"
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Memory",
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_System_SystemServices",
+    "Wdk_Storage_FileSystem",
+] }
 # 读取主机的 DNS 服务器（GetAdaptersAddresses）。
 ipconfig = { version = "0.3", default-features = false }
 

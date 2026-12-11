@@ -238,7 +238,23 @@ mod os {
         Ok(())
     }
 
+    /// 把系统缓存里的数据写到磁盘上，但不要求磁盘清空它自己的缓存——和 macOS 那边的
+    /// fsync、QEMU 的默认行为一样：主机进程崩溃、系统崩溃都不丢数据，只有整机突然断电时
+    /// 磁盘缓存里的那一点可能丢。`FlushFileBuffers`（Rust 的 sync_data）还会等磁盘清缓存，
+    /// 实测每次 2 毫秒以上，安卓的数据库每次提交都要来一次。
     pub fn flush(file: &File) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Wdk::Storage::FileSystem::NtFlushBuffersFileEx;
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+        use windows_sys::Win32::System::SystemServices::FLUSH_FLAGS_NO_SYNC;
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY：句柄在 `file` 存活期间有效；不带参数缓冲区；状态块是本地变量。
+        let result =
+            unsafe { NtFlushBuffersFileEx(file.as_raw_handle(), FLUSH_FLAGS_NO_SYNC, std::ptr::null(), 0, &mut status) };
+        if result >= 0 {
+            return Ok(());
+        }
+        // 老系统或不支持这个标志的文件系统：退回到完整的 flush。
         file.sync_data()
     }
 }

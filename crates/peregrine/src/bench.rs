@@ -136,6 +136,40 @@ fn host_cpu_ms() -> f64 {
     started.elapsed().as_secs_f64() * 1e3
 }
 
+/// 客户机里所有虚拟磁盘累计的（读完成次数，读花的毫秒），来自 /proc/diskstats。
+fn guest_disk_reads(target: &Target) -> Option<(u64, u64)> {
+    let adb = target.adb(Duration::from_secs(5)).ok()?;
+    let text = adb.shell("cat /proc/diskstats").ok()?.stdout_text();
+    let mut total = (0, 0);
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // 只算整块盘（vda、vdb……），不算分区（vda1……），免得重复。
+        if fields.len() > 6 && fields[2].starts_with("vd") && !fields[2].ends_with(|c: char| c.is_ascii_digit()) {
+            total.0 += fields[3].parse::<u64>().ok()?;
+            total.1 += fields[6].parse::<u64>().ok()?;
+        }
+    }
+    Some(total)
+}
+
+/// 把一段时间里的读盘拆开：客户机看到每次多久，其中主机读文件、叫醒工作线程、发中断各多久（微秒）。
+fn disk_breakdown(before: &Value, after: &Value, guest: Option<((u64, u64), (u64, u64))>) -> Value {
+    let delta = |key: &str| after[key].as_u64().unwrap_or(0).saturating_sub(before[key].as_u64().unwrap_or(0)) as f64;
+    let per = |nanos: f64, count: f64| if count > 0.0 { Some((nanos / count / 100.0).round() / 10.0) } else { None };
+    let guest_us = guest.and_then(|((reads0, ms0), (reads1, ms1))| {
+        let reads = reads1.saturating_sub(reads0);
+        (reads > 0).then(|| ((ms1.saturating_sub(ms0)) as f64 * 1000.0 / reads as f64).round())
+    });
+    json!({
+        "requests": delta("requests"),
+        "guest_us": guest_us,
+        "host_io_us": per(delta("io_ns"), delta("requests")),
+        "wake_us": per(delta("wake_ns"), delta("wakeups")),
+        "wakeups": delta("wakeups"),
+        "irq_us": per(delta("irq_ns"), delta("irqs")),
+    })
+}
+
 /// 一次陷出（客户机访问虚拟设备的寄存器）从发生到回到客户机要多久。
 ///
 /// 做法：在安卓里反复读一个 PCI 设备的配置空间，每读一次就是一次陷出；同样的循环读一个普通
@@ -214,8 +248,9 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         timed_shell(&target, drop_caches)?;
         timed_shell(&target, &format!("dd if={file} of=/dev/null bs=1048576 2>/dev/null"))
     });
-    // 零散的小读：每次都是一趟完整的「客户机 → 虚拟磁盘 → 中断回来」。同样的循环先在清过
-    // 页缓存时跑一遍（每次真的读盘），再跑一遍（全在缓存里），差值就是读盘往返本身。
+    // 零散的小读：清掉客户机的页缓存后，每次都是一趟完整的「客户机 → 虚拟磁盘 → 中断回来」。
+    // 客户机内核自己记着每次读盘花了多久（/proc/diskstats），这是主要的数；同时用主机这边的
+    // 计时把它拆开。拿不到客户机的数时，退回到「清缓存跑一遍减去不清缓存跑一遍」的估算。
     const SMALL_READS: u32 = 100;
     let small = step(quiet, "磁盘随机读", || {
         let scattered = format!(
@@ -223,9 +258,16 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
             (mb << 20) / 4096 / SMALL_READS as u64
         );
         timed_shell(&target, drop_caches)?;
+        let guest_before = guest_disk_reads(&target);
+        let host_before = info(&mut control)?["blk"].clone();
         let cold = timed_shell(&target, &scattered)?;
+        let host_after = info(&mut control)?["blk"].clone();
+        let guest_after = guest_disk_reads(&target);
         let warm = timed_shell(&target, &scattered)?;
-        Ok(((cold - warm) / SMALL_READS as f64).max(0.0))
+        let breakdown = disk_breakdown(&host_before, &host_after, guest_before.zip(guest_after));
+        let estimate = ((cold - warm) / SMALL_READS as f64).max(0.0);
+        let per_read = breakdown["guest_us"].as_f64().map_or(estimate, |us| us / 1e6);
+        Ok((per_read, breakdown))
     });
     // fsync：安卓的数据库每次提交都要做。同样的循环带和不带 fsync 各跑一遍，差值就是 fsync 本身。
     const SYNCS: u32 = 40;
@@ -269,7 +311,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         "touch_to_frame_ms": input.map(|v| round(v, 1)),
         "disk_write_mib_s": write.map(per_sec),
         "disk_read_mib_s": read.map(per_sec),
-        "disk_random_read_us": small.map(|secs| round(secs * 1e6, 0)),
+        "disk_random_read_us": small.as_ref().map(|(secs, _)| round(secs * 1e6, 0)),
+        "disk_random_read_breakdown": small.as_ref().map(|(_, breakdown)| breakdown.clone()),
         "fsync_ms": fsync.map(|ms| round(ms, 2)),
         "adb_pull_mib_s": pull.map(|v| round(v, 0)),
         "adb_push_mib_s": push.map(|v| round(v, 0)),
@@ -296,7 +339,21 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
     println!("触摸到新画面    {} 毫秒", show("touch_to_frame_ms"));
     println!("磁盘顺序写      {} MiB/s（{mb} MiB，含 fsync）", show("disk_write_mib_s"));
     println!("磁盘顺序读      {} MiB/s（清过页缓存）", show("disk_read_mib_s"));
-    println!("磁盘随机读      每次 {} 微秒（读盘往返）", show("disk_random_read_us"));
+    println!("磁盘随机读      每次 {} 微秒（客户机里看到的一次读盘）", show("disk_random_read_us"));
+    if let Some(b) = result["disk_random_read_breakdown"].as_object() {
+        let field = |key: &str| match &b[key] {
+            Value::Null => "?".to_string(),
+            value => value.to_string(),
+        };
+        println!(
+            "                其中主机读文件 {} 微秒、叫醒工作线程 {}（{} 次）、发中断 {}（{} 个请求）",
+            field("host_io_us"),
+            field("wake_us"),
+            field("wakeups"),
+            field("irq_us"),
+            field("requests")
+        );
+    }
     println!("fsync           每次 {} 毫秒", show("fsync_ms"));
     println!("adb 取回        {} MiB/s", show("adb_pull_mib_s"));
     println!("adb 推送        {} MiB/s", show("adb_push_mib_s"));

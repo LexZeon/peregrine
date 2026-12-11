@@ -344,6 +344,12 @@ mod server {
                 let handler_ns =
                     machine.as_ref().map(|m| m.stats().handler_nanos.load(std::sync::atomic::Ordering::Relaxed));
                 let stage = t.stage.load(std::sync::atomic::Ordering::Acquire);
+                let p = peregrine_vmm::virtio::blk::profile::snapshot();
+                let blk = json!({
+                    "requests": p.requests, "io_ns": p.io_nanos,
+                    "wakeups": p.wakeups, "wake_ns": p.wake_nanos,
+                    "irqs": p.irqs, "irq_ns": p.irq_nanos,
+                });
                 Ok((
                     json!({
                         "width": t.display.width(),
@@ -355,6 +361,7 @@ mod server {
                         "pid": std::process::id(),
                         "exits": exits,
                         "handler_ns": handler_ns,
+                        "blk": blk,
                     }),
                     Vec::new(),
                 ))

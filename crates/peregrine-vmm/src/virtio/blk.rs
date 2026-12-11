@@ -3,7 +3,7 @@
 //! 请求在专门的工作线程里处理，vCPU 线程只负责唤醒它。数据由磁盘后端直接读进
 //! （或写出）客户机内存，不经过中转缓冲区。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,8 +34,57 @@ const QUEUE_SIZE: u16 = 256;
 /// 这样既省掉客户机的一次通知陷出，也省掉本线程的一次睡眠和唤醒。
 const POLL_WINDOW: Duration = Duration::from_micros(40);
 
+/// 进程里所有 virtio-blk 设备的累计耗时，用来把「客户机看到的一次读盘要多久」拆开：
+/// 读写主机文件花了多少、工作线程被叫醒花了多少、发中断花了多少。常开，开销是每个请求
+/// 几次读时钟。
+pub mod profile {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub(super) static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static IO_NANOS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WAKEUPS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WAKE_NANOS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static IRQS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static IRQ_NANOS: AtomicU64 = AtomicU64::new(0);
+
+    /// 进程内单调时钟，纳秒。0 留给「没有记录」。
+    pub(super) fn now() -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Snapshot {
+        /// 处理过的请求数，和处理它们（读写主机文件）一共花的纳秒。
+        pub requests: u64,
+        pub io_nanos: u64,
+        /// 工作线程睡着后被客户机的通知叫醒的次数，和从通知到它真的醒来一共花的纳秒。
+        pub wakeups: u64,
+        pub wake_nanos: u64,
+        /// 发出的中断数，和发中断一共花的纳秒。
+        pub irqs: u64,
+        pub irq_nanos: u64,
+    }
+
+    pub fn snapshot() -> Snapshot {
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        Snapshot {
+            requests: load(&REQUESTS),
+            io_nanos: load(&IO_NANOS),
+            wakeups: load(&WAKEUPS),
+            wake_nanos: load(&WAKE_NANOS),
+            irqs: load(&IRQS),
+            irq_nanos: load(&IRQ_NANOS),
+        }
+    }
+}
+
 struct Worker {
     stop: Arc<AtomicBool>,
+    /// 客户机最近一次通知的时刻（[`profile::now`]），工作线程醒来时取走。
+    notified_at: Arc<AtomicU64>,
     handle: JoinHandle<()>,
 }
 
@@ -84,13 +133,14 @@ impl VirtioDevice for Blk {
     fn activate(&mut self, mut a: Activation) {
         self.reset();
         let stop = Arc::new(AtomicBool::new(false));
+        let notified_at = Arc::new(AtomicU64::new(0));
         let (disk, id, queue) = (self.disk.clone(), self.id, a.queues.remove(0));
-        let flag = stop.clone();
+        let (flag, notified) = (stop.clone(), notified_at.clone());
         let spawned = thread::Builder::new()
             .name("virtio-blk".into())
-            .spawn(move || run(&*disk, &a.mem, queue, &a.irq, &flag, &id));
+            .spawn(move || run(&*disk, &a.mem, queue, &a.irq, &flag, &notified, &id));
         match spawned {
-            Ok(handle) => self.worker = Some(Worker { stop, handle }),
+            Ok(handle) => self.worker = Some(Worker { stop, notified_at, handle }),
             Err(e) => log::error!("virtio-blk: 启动工作线程失败: {e}"),
         }
     }
@@ -98,6 +148,7 @@ impl VirtioDevice for Blk {
     #[inline]
     fn notify(&mut self, _queue: u16) {
         if let Some(w) = &self.worker {
+            w.notified_at.store(profile::now(), Ordering::Relaxed);
             w.handle.thread().unpark();
         }
     }
@@ -117,7 +168,15 @@ impl Drop for Blk {
     }
 }
 
-fn run(disk: &dyn Disk, mem: &GuestMemory, mut queue: Queue, irq: &VirtioIrq, stop: &AtomicBool, id: &[u8; 20]) {
+fn run(
+    disk: &dyn Disk,
+    mem: &GuestMemory,
+    mut queue: Queue,
+    irq: &VirtioIrq,
+    stop: &AtomicBool,
+    notified_at: &AtomicU64,
+    id: &[u8; 20],
+) {
     let mut chain = Chain::default();
     let mut scratch = Scratch::default();
     loop {
@@ -136,14 +195,20 @@ fn run(disk: &dyn Disk, mem: &GuestMemory, mut queue: Queue, irq: &VirtioIrq, st
                     return;
                 }
             }
+            let started = profile::now();
             let written = handle(disk, mem, &chain, &mut scratch, id);
+            profile::REQUESTS.fetch_add(1, Ordering::Relaxed);
+            profile::IO_NANOS.fetch_add(profile::now() - started, Ordering::Relaxed);
             if queue.push_used(mem, chain.head, written).is_err() {
                 log::error!("virtio-blk: used ring 地址非法，设备停止服务");
                 return;
             }
             // 每完成一个请求就让客户机决定要不要中断（EVENT_IDX 下它自己会合并）。
             if queue.needs_interrupt(mem).unwrap_or(true) {
+                let started = profile::now();
                 irq.signal_used();
+                profile::IRQS.fetch_add(1, Ordering::Relaxed);
+                profile::IRQ_NANOS.fetch_add(profile::now() - started, Ordering::Relaxed);
             }
             busy = true;
         }
@@ -162,6 +227,11 @@ fn run(disk: &dyn Disk, mem: &GuestMemory, mut queue: Queue, irq: &VirtioIrq, st
             continue;
         }
         thread::park();
+        let at = notified_at.swap(0, Ordering::Relaxed);
+        if at != 0 {
+            profile::WAKEUPS.fetch_add(1, Ordering::Relaxed);
+            profile::WAKE_NANOS.fetch_add(profile::now().saturating_sub(at), Ordering::Relaxed);
+        }
     }
 }
 
