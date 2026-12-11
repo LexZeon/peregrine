@@ -71,9 +71,10 @@ rem natively with llvm-mingw (scripts\build-gfxstream.ps1). The library is then 
 rem target\release\peregrine.exe too, so every boot below uses the GPU through the default --gpu auto.
 rem (The first GPU run, with a library cross-compiled on macOS: GLES fill 3221 fps and shader 4696 fps against
 rem 188 and 119 with software rendering, touch-to-frame 7.1 ms against 13.4 ms.)
-rem install.ps1 has a UTF-8 BOM (Windows PowerShell 5.1 reads BOM-less scripts in the ANSI code page, and with 936
-rem the Chinese strings break the parse). A BOM left at the start of a string breaks [ScriptBlock]::Create and iex,
-rem so check that irm drops it, served the way raw.githubusercontent.com serves the script.
+rem Windows PowerShell 5.1 reads BOM-less scripts in the ANSI code page (with 936 the Chinese strings break the parse),
+rem but irm keeps a BOM and a BOM at the start of a string breaks [ScriptBlock]::Create and iex. So install.ps1, the
+rem script irm downloads, is ASCII only, and install-main.ps1, which it runs from the source tree, has the BOM.
+rem Check the irm path, served the way raw.githubusercontent.com serves the script.
 echo == powershell
 start "" /b python scripts\win-ci-serve.py scripts\install.ps1 47123
 ping -n 3 127.0.0.1 >nul

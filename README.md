@@ -69,7 +69,7 @@
 - [x] WHPX 后端在 Windows 11 ARM64 真机上通过全部测试并把安卓启动到桌面（性能还不行，见下）
 - [x] vCPU 采样（`PEREGRINE_PC_SAMPLE_US` + `peregrine pc-report`）：不需要客户机配合，按开机阶段列出客户机内核时间花在哪些函数上
 - [x] 键位映射引擎（有单元测试）
-- [x] 一句话安装脚本（macOS 实测过；Windows 的还没在真机上跑过）
+- [x] 一句话安装脚本（macOS 和 Windows 11 ARM64 真机实测过，Windows 上 `-WithGpu` 在本机编译 gfxstream）
 
 已知的问题：
 
