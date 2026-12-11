@@ -218,6 +218,12 @@ impl Vm {
         check("hv_vm_unmap", unsafe { hv_vm_unmap(gpa, len) })
     }
 
+    /// Hypervisor.framework 上客户机第一次碰到内存本来就快（实测首次写入和再次写入差不到一成），
+    /// 不需要提前备，返回 `false`。
+    pub fn prefault_memory(&self, _gpa: u64, _len: usize) -> Result<bool> {
+        Ok(false)
+    }
+
     /// 创建第 `index` 个 vCPU。必须在将要运行它的线程上调用。
     pub fn create_vcpu(self: &Arc<Self>, index: u32) -> Result<Vcpu> {
         let mut id: hv_vcpu_t = 0;

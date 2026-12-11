@@ -124,6 +124,7 @@ whp_api! {
     // x64 上 Windows 10 1809 才有；能跑 ARM64 客户机的系统一定有。两个后端都在建虚拟机时要求它存在。
     optional {
         WHvRequestInterrupt: FnWHvRequestInterrupt,
+        WHvAdviseGpaRange: FnWHvAdviseGpaRange,
     }
 }
 
@@ -255,6 +256,16 @@ unsafe impl Sync for Partition {}
 /// 没有可见窗口的进程（命令行启动的模拟器就是）会被 Windows 归到低一档的调度等级：用电池时
 /// 它的线程被排到能效核上、压在低频率。虚拟机的 vCPU 是我们的线程在跑，跟着一起变慢。
 /// 这里明确退出这种节流（官方叫 HighQoS）。失败了不要紧，只是没有这层保证。
+/// 主机可用物理内存在备好 `len` 字节之后还剩至少 2 GiB。
+pub(crate) fn memory_to_spare(len: u64) -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return false;
+    }
+    status.ullAvailPhys > len + (2 << 30)
+}
+
 pub(crate) fn prefer_performance() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -327,6 +338,28 @@ impl Partition {
             flags |= WHvMapGpaRangeFlagExecute;
         }
         check("WHvMapGpaRange", (self.api.WHvMapGpaRange)(self.handle, host.cast(), gpa, len as u64, flags))
+    }
+
+    /// 让 hypervisor 现在就把这段客户机内存备好：分配、清零主机页，建好二级页表。
+    /// 否则客户机第一次碰到每一页都要经 hypervisor 和主机内核各处理一次缺页。
+    /// 系统没有这个 API 时返回 `Ok(false)`。
+    pub(crate) fn populate(&self, gpa: u64, len: u64) -> Result<bool> {
+        let Some(advise) = self.api.WHvAdviseGpaRange else { return Ok(false) };
+        let range = WHV_MEMORY_RANGE_ENTRY { GuestAddress: gpa, SizeInBytes: len };
+        // 按「写」备：按读备的话清零页可能先以只读方式映射，客户机第一次写还会再缺页一次。
+        let advice =
+            WHV_ADVISE_GPA_RANGE_POPULATE { Flags: WHV_ADVISE_GPA_RANGE_POPULATE_PREFETCH, AccessType: WHV_MEMORY_ACCESS_WRITE };
+        check("WHvAdviseGpaRange", unsafe {
+            advise(
+                self.handle,
+                &range,
+                1,
+                WHvAdviseGpaRangeCodePopulate,
+                (&raw const advice).cast(),
+                size_of::<WHV_ADVISE_GPA_RANGE_POPULATE>() as u32,
+            )
+        })?;
+        Ok(true)
     }
 
     pub(crate) fn unmap(&self, gpa: u64, len: usize) -> Result<()> {

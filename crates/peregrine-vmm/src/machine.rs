@@ -74,6 +74,45 @@ impl VirtioConfig {
     }
 }
 
+
+/// 在后台让 hypervisor 把客户机内存提前备好，和开机同时进行。
+///
+/// Windows 上客户机第一次碰到每一页内存要多花几微秒（实测首次写入只有再次写入的四分之一速度），
+/// 开机要碰几十万页，这是开机比 Mac 慢的主要原因之一。从高地址往低地址备：Linux 的页分配器
+/// 先发高地址的页。客户机已经碰过的页再备一次没有代价。后端不需要或做不到时第一块就会停下。
+fn prefault_in_background(vm: std::sync::Weak<Vm>, mem: GuestMemory) {
+    const CHUNK: usize = 64 << 20;
+    let spawned = std::thread::Builder::new().name("prefault".into()).spawn(move || {
+        let started = Instant::now();
+        let mut end = mem.len();
+        while end > 0 {
+            let start = end.saturating_sub(CHUNK);
+            // 虚拟机没了就停；`mem` 由本线程持有，备的过程中内存不会被释放。
+            let Some(vm) = vm.upgrade() else { return };
+            match vm.prefault_memory(mem.base() + start as u64, end - start) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    log::debug!("提前备好客户机内存：{e}");
+                    break;
+                }
+            }
+            end = start;
+        }
+        let done = mem.len() - end;
+        if done > 0 {
+            log::info!(
+                "提前备好客户机内存 {} MiB，用了 {:.2} 秒",
+                done >> 20,
+                started.elapsed().as_secs_f64()
+            );
+        }
+    });
+    if let Err(e) = spawned {
+        log::debug!("没能启动备内存的线程：{e}");
+    }
+}
+
 pub struct MachineConfig {
     pub cpus: u32,
     pub mem_size: u64,
@@ -275,6 +314,7 @@ impl Machine {
         }
         // 内存整块映射进客户机。内存句柄会被 Machine 和各设备持有，活得比虚拟机久。
         unsafe { vm.map_memory(mem.base(), mem.host_ptr(), mem.len(), MemPerm::RWX)? };
+        prefault_in_background(Arc::downgrade(&vm), mem.clone());
 
         let sink: Arc<dyn IrqSink> = vm.clone();
         let mut bus = Bus::new();

@@ -206,6 +206,16 @@ impl Vm {
         self.partition.map(gpa, host, len, perm)
     }
 
+    /// 提前备好一段已经映射的客户机内存（见 [`crate::Vm`] 各后端的说明）。返回 `false` 表示这里
+    /// 不需要或做不到，调用方不必再试后面的部分。主机可用内存不宽裕时也返回 `false`：
+    /// 备好的内存会立刻占用物理内存，不能为了快把主机挤得去换页。
+    pub fn prefault_memory(&self, gpa: u64, len: usize) -> Result<bool> {
+        if !super::memory_to_spare(len as u64) {
+            return Ok(false);
+        }
+        self.partition.populate(gpa, len as u64)
+    }
+
     pub fn unmap_memory(&self, gpa: u64, len: usize) -> Result<()> {
         self.partition.unmap(gpa, len)
     }

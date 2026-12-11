@@ -191,3 +191,41 @@ pub(crate) type FnWHvRequestInterrupt = unsafe extern "system" fn(
     Interrupt: *const WHV_INTERRUPT_CONTROL,
     InterruptControlSize: u32,
 ) -> HRESULT;
+
+// ---- WHvAdviseGpaRange（x64：Windows 10 20H2 起；两种架构布局相同） ----
+
+pub(crate) type FnWHvAdviseGpaRange = unsafe extern "system" fn(
+    Partition: WHV_PARTITION_HANDLE,
+    GpaRanges: *const WHV_MEMORY_RANGE_ENTRY,
+    GpaRangesCount: u32,
+    Advice: WHV_ADVISE_GPA_RANGE_CODE,
+    AdviceBuffer: *const c_void,
+    AdviceBufferSizeInBytes: u32,
+) -> HRESULT;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WHV_MEMORY_RANGE_ENTRY {
+    pub GuestAddress: u64,
+    pub SizeInBytes: u64,
+}
+const _: () = assert!(size_of::<WHV_MEMORY_RANGE_ENTRY>() == 16);
+
+pub(crate) type WHV_ADVISE_GPA_RANGE_CODE = i32;
+pub(crate) const WHvAdviseGpaRangeCodePopulate: WHV_ADVISE_GPA_RANGE_CODE = 0;
+
+/// `WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS` 的位：`Prefetch:1`、`AvoidHardFaults:1`。
+pub(crate) const WHV_ADVISE_GPA_RANGE_POPULATE_PREFETCH: u32 = 1 << 0;
+pub(crate) const WHV_ADVISE_GPA_RANGE_POPULATE_AVOID_HARD_FAULTS: u32 = 1 << 1;
+
+/// `WHV_MEMORY_ACCESS_TYPE`：读 0、写 1、执行 2。
+pub(crate) type WHV_MEMORY_ACCESS_TYPE = i32;
+pub(crate) const WHV_MEMORY_ACCESS_WRITE: WHV_MEMORY_ACCESS_TYPE = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WHV_ADVISE_GPA_RANGE_POPULATE {
+    pub Flags: u32,
+    pub AccessType: WHV_MEMORY_ACCESS_TYPE,
+}
+const _: () = assert!(size_of::<WHV_ADVISE_GPA_RANGE_POPULATE>() == 8);
