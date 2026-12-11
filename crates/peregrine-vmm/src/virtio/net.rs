@@ -13,7 +13,7 @@
 //!   再睡。大流量时客户机几乎不用陷出来通知我们。
 //! - **没有 `MRG_RXBUF`**：见下面 [`features`](VirtioDevice::features) 处的说明。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -113,6 +113,8 @@ pub struct Net {
     wake: Wake,
     /// 网络线程准备睡下时置位。没置位说明它醒着、自己会看队列，通知就不必再发一次系统调用去唤醒。
     sleeping: Arc<AtomicBool>,
+    /// 客户机发来的队列通知的次数（每次都是一次陷出），只用于调试日志。
+    notifies: Arc<AtomicU64>,
     config: [u8; 12],
     worker: Option<Worker>,
 }
@@ -131,6 +133,7 @@ impl Net {
             backend: Arc::new(Mutex::new(backend)),
             wake,
             sleeping: Arc::new(AtomicBool::new(false)),
+            notifies: Arc::new(AtomicU64::new(0)),
             config,
             worker: None,
         }
@@ -175,9 +178,10 @@ impl VirtioDevice for Net {
         let guest_csum = a.features & F_GUEST_CSUM != 0;
         let stop = Arc::new(AtomicBool::new(false));
         let (flag, sleeping, backend) = (stop.clone(), self.sleeping.clone(), self.backend.clone());
+        let notifies = self.notifies.clone();
         let spawned = thread::Builder::new().name("virtio-net".into()).spawn(move || {
             let mut backend = backend.lock().unwrap_or_else(|e| e.into_inner());
-            let mut io = Io::new(a.mem, a.irq, guest_csum);
+            let mut io = Io::new(a.mem, a.irq, guest_csum, notifies);
             if let Err(e) = run(&mut **backend, &mut io, rx, tx, &flag, &sleeping) {
                 // 驱动给了非法的描述符链或环地址，这个设备没法继续可靠工作了。
                 log::error!("virtio-net: {e}，设备停止服务");
@@ -191,6 +195,7 @@ impl VirtioDevice for Net {
 
     #[inline]
     fn notify(&mut self, _queue: u16) {
+        self.notifies.fetch_add(1, Ordering::Relaxed);
         if self.sleeping.load(Ordering::SeqCst) {
             (self.wake)();
         }
@@ -274,6 +279,7 @@ struct Io {
     have_rx_chain: bool,
     stats: Stats,
     reported: (Instant, Stats),
+    notifies: Arc<AtomicU64>,
 }
 
 /// 累计的收发计数，只用于调试日志。
@@ -289,7 +295,7 @@ struct Stats {
 }
 
 impl Io {
-    fn new(mem: GuestMemory, irq: VirtioIrq, guest_csum: bool) -> Io {
+    fn new(mem: GuestMemory, irq: VirtioIrq, guest_csum: bool, notifies: Arc<AtomicU64>) -> Io {
         Io {
             mem,
             irq,
@@ -300,6 +306,7 @@ impl Io {
             have_rx_chain: false,
             stats: Stats::default(),
             reported: (Instant::now(), Stats::default()),
+            notifies,
         }
     }
 
@@ -310,11 +317,12 @@ impl Io {
         }
         let s = self.stats;
         log::debug!(
-            "virtio-net: 累计发出 {} 帧（中断 {} 次），收到 {} 帧（中断 {} 次），丢弃 {} 帧",
+            "virtio-net: 客户机累计发出 {} 帧（为此给它中断 {} 次）、收到 {} 帧（中断 {} 次），它通知了我们 {} 次，丢弃 {} 帧",
             s.tx_frames,
             s.tx_irqs,
             s.rx_frames,
             s.rx_irqs,
+            self.notifies.load(Ordering::Relaxed),
             s.dropped
         );
         self.reported = (Instant::now(), s);
