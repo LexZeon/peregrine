@@ -250,8 +250,42 @@ pub(crate) struct Partition {
 unsafe impl Send for Partition {}
 unsafe impl Sync for Partition {}
 
+/// 告诉 Windows 这个进程要的是速度，不是省电。
+///
+/// 没有可见窗口的进程（命令行启动的模拟器就是）会被 Windows 归到低一档的调度等级：用电池时
+/// 它的线程被排到能效核上、压在低频率。虚拟机的 vCPU 是我们的线程在跑，跟着一起变慢。
+/// 这里明确退出这种节流（官方叫 HighQoS）。失败了不要紧，只是没有这层保证。
+pub(crate) fn prefer_performance() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // 管这一项（ControlMask），并把它关掉（StateMask 里不置位）。
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY：传的是一个活着的、大小正确的结构体；句柄是当前进程的伪句柄。
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        if ok == 0 {
+            log::debug!("SetProcessInformation(ProcessPowerThrottling) 失败: {}", std::io::Error::last_os_error());
+        }
+    });
+}
+
 impl Partition {
     pub(crate) fn create(api: &'static Api) -> Result<Partition> {
+        prefer_performance();
         let mut handle: WHV_PARTITION_HANDLE = ptr::null_mut();
         check("WHvCreatePartition", unsafe { (api.WHvCreatePartition)(&mut handle) })?;
         Ok(Partition { api, handle })

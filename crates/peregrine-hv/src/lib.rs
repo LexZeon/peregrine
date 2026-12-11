@@ -279,6 +279,13 @@ pub struct HostCheck {
 }
 
 /// 检查当前主机能否创建虚拟机。不会留下任何副作用。
+/// 告诉操作系统这个进程要的是速度、不是省电。创建虚拟机时会自动调用；单独导出来是为了
+/// 让基准测试能量出「调用前后」主机本身差多少。只有 Windows 上有事可做。
+pub fn prefer_performance() {
+    #[cfg(windows)]
+    whpx::prefer_performance();
+}
+
 pub fn check_host() -> HostCheck {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {

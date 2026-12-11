@@ -120,6 +120,22 @@ fn memory_touch(target: &Target, mb: u64) -> Option<(f64, f64)> {
     Some((mb as f64 / first?, mb as f64 / second?))
 }
 
+/// 主机自己跑一段固定的纯计算要多少毫秒（不经过虚拟机）。
+///
+/// 用来对照：客户机里的 CPU 项慢，是这台电脑此刻本来就慢（省电模式、被排到能效核），
+/// 还是虚拟化这一层拖慢的。
+fn host_cpu_ms() -> f64 {
+    let started = Instant::now();
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..300_000_000u32 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+    }
+    std::hint::black_box(x);
+    started.elapsed().as_secs_f64() * 1e3
+}
+
 /// 一次陷出（客户机访问虚拟设备的寄存器）从发生到回到客户机要多久。
 ///
 /// 做法：在安卓里反复读一个 PCI 设备的配置空间，每读一次就是一次陷出；同样的循环读一个普通
@@ -171,6 +187,13 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
             }
         }
     }
+
+    // 主机：同一段计算跑两遍，第二遍之前先声明「要速度不要省电」（只有 Windows 上有区别）。
+    let host = step(quiet, "主机单线程", || {
+        let before = host_cpu_ms();
+        peregrine_hv::prefer_performance();
+        Ok((before, host_cpu_ms()))
+    });
 
     // CPU：纯计算，不碰设备。同一台电脑上它应该和原生差不多；慢了说明指令在被拦截。
     const LOOPS: u32 = 200_000;
@@ -234,6 +257,8 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
     let round = |value: f64, digits: i32| (value * 10f64.powi(digits)).round() / 10f64.powi(digits);
     let per_sec = |secs: f64| round(mb as f64 / secs, 0);
     let result = json!({
+        "host_cpu_ms": host.map(|(before, _)| round(before, 0)),
+        "host_cpu_ms_high_qos": host.map(|(_, after)| round(after, 0)),
         "cpu_loop_ms": cpu.map(|secs| round(secs * 1e3, 0)),
         "exit_round_trip_us": trap.map(|(total, _)| round(total, 1)),
         "exit_vmm_us": trap.map(|(_, vmm)| round(vmm, 1)),
@@ -258,6 +283,11 @@ pub fn run(target: Target, args: BenchArgs) -> Result<i32> {
         Value::Null => "没量出来".to_string(),
         value => value.to_string(),
     };
+    println!(
+        "主机单线程      {} 毫秒；声明要速度之后 {} 毫秒（同一段纯计算，不经过虚拟机）",
+        show("host_cpu_ms"),
+        show("host_cpu_ms_high_qos")
+    );
     println!("CPU             {} 毫秒（shell 空循环 {LOOPS} 次）", show("cpu_loop_ms"));
     println!("陷出往返        {} 微秒（其中 VMM 处理 {} 微秒）", show("exit_round_trip_us"), show("exit_vmm_us"));
     println!("内存写入        首次 {} MiB/s，再次 {} MiB/s（256 MiB）", show("mem_first_touch_mib_s"), show("mem_rewrite_mib_s"));
