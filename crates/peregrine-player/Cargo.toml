@@ -1,0 +1,23 @@
+[package]
+name = "peregrine-player"
+description = "Peregrine 安卓模拟器：带窗口和游戏键位的播放器"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "peregrine-player"
+path = "src/main.rs"
+
+[dependencies]
+peregrine-hv.workspace = true
+peregrine-vmm.workspace = true
+peregrine-keymap = { path = "../peregrine-keymap" }
+anyhow.workspace = true
+log.workspace = true
+clap = { version = "4", features = ["derive"] }
+winit = "0.30"
+softbuffer = "0.4"
+png = "0.18"

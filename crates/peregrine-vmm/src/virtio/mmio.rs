@@ -34,6 +34,8 @@ const REG_QUEUE_AVAIL_LOW: u64 = 0x090;
 const REG_QUEUE_AVAIL_HIGH: u64 = 0x094;
 const REG_QUEUE_USED_LOW: u64 = 0x0a0;
 const REG_QUEUE_USED_HIGH: u64 = 0x0a4;
+const REG_SHM_LEN_LOW: u64 = 0x0b0;
+const REG_SHM_BASE_HIGH: u64 = 0x0bc;
 const REG_CONFIG_GENERATION: u64 = 0x0fc;
 const REG_CONFIG: u64 = 0x100;
 
@@ -159,6 +161,9 @@ impl MmioDevice for VirtioMmio {
             REG_QUEUE_NUM_MAX => self.queue_max.get(s.queue_sel as usize).copied().unwrap_or(0) as u32,
             REG_QUEUE_READY => queue.is_some_and(|q| q.ready) as u32,
             REG_STATUS => s.status,
+            // 没有共享内存区：长度和基址读出来必须全是 1，驱动靠这个判断「不存在」。
+            // 读成 0 会被当成一个长度为 0 的区域（virtio-gpu 驱动因此初始化失败）。
+            REG_SHM_LEN_LOW..=REG_SHM_BASE_HIGH => u32::MAX,
             REG_CONFIG_GENERATION => 0,
             _ => 0,
         }) as u64
