@@ -16,7 +16,9 @@ use crate::devices::pl011::Pl011;
 use crate::devices::pl031::Pl031;
 use crate::irq::{IrqLine, IrqSink};
 use crate::mem::GuestMemory;
+use crate::pci::{self, PciHost};
 use crate::virtio::mmio::VirtioMmio;
+use crate::virtio::pci::VirtioPci;
 use crate::virtio::VirtioDevice;
 
 #[derive(Debug, thiserror::Error)]
@@ -31,10 +33,44 @@ pub enum MachineError {
     Fdt(#[from] vm_fdt::Error),
     #[error("设备地址冲突: {0}")]
     Bus(#[from] crate::bus::Overlap),
+    #[error("PCI: {0}")]
+    Pci(#[from] pci::PciError),
     #[error("配置无效: {0}")]
     Config(String),
     #[error("vCPU 线程启动失败: {0}")]
     Thread(String),
+}
+
+/// virtio 设备挂在哪种传输层上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtioTransport {
+    /// virtio-mmio。
+    Mmio,
+    /// virtio-pci，占 bus 0 上的一个槽位（1..=31，0 号是主桥）。
+    /// `slot` 为 `None` 时自动取最小的空槽位。
+    Pci { slot: Option<u8> },
+}
+
+/// 一个 virtio 设备和它用的传输层。
+pub struct VirtioConfig {
+    pub device: Box<dyn VirtioDevice>,
+    pub transport: VirtioTransport,
+}
+
+impl VirtioConfig {
+    pub fn mmio(device: Box<dyn VirtioDevice>) -> VirtioConfig {
+        VirtioConfig { device, transport: VirtioTransport::Mmio }
+    }
+
+    /// virtio-pci，槽位自动分配。
+    pub fn pci(device: Box<dyn VirtioDevice>) -> VirtioConfig {
+        VirtioConfig { device, transport: VirtioTransport::Pci { slot: None } }
+    }
+
+    /// virtio-pci，固定在 `00:<slot>.0`（安卓 Cuttlefish 要求 GPU 在 2 号槽）。
+    pub fn pci_at(device: Box<dyn VirtioDevice>, slot: u8) -> VirtioConfig {
+        VirtioConfig { device, transport: VirtioTransport::Pci { slot: Some(slot) } }
+    }
 }
 
 pub struct MachineConfig {
@@ -46,8 +82,39 @@ pub struct MachineConfig {
     pub cmdline: String,
     /// 串口输出去向。
     pub serial_out: Box<dyn Write + Send>,
-    /// 按顺序占用 virtio-mmio 插槽的设备。
-    pub virtio: Vec<Box<dyn VirtioDevice>>,
+    /// virtio 设备。走 mmio 的按顺序占用 virtio-mmio 插槽；走 pci 的先满足指定了槽位的，
+    /// 其余按顺序填进最小的空槽位。只要有一个设备走 pci，机器里就会有 PCI 主桥。
+    pub virtio: Vec<VirtioConfig>,
+}
+
+/// 给走 pci 的设备定槽位。返回值与 `transports` 一一对应，走 mmio 的是 `None`。
+fn assign_pci_slots(transports: &[VirtioTransport]) -> Result<Vec<Option<u8>>, MachineError> {
+    let mut taken = [false; pci::SLOTS as usize];
+    taken[0] = true; // 主桥自己
+    for transport in transports {
+        if let VirtioTransport::Pci { slot: Some(slot) } = *transport {
+            if slot == 0 || slot >= pci::SLOTS {
+                return Err(MachineError::Config(format!("PCI 槽位 {slot} 不可用，只能是 1..={}", pci::SLOTS - 1)));
+            }
+            if std::mem::replace(&mut taken[slot as usize], true) {
+                return Err(MachineError::Config(format!("PCI 槽位 {slot} 被指定了两次")));
+            }
+        }
+    }
+    transports
+        .iter()
+        .map(|transport| match *transport {
+            VirtioTransport::Mmio => Ok(None),
+            VirtioTransport::Pci { slot: Some(slot) } => Ok(Some(slot)),
+            VirtioTransport::Pci { slot: None } => {
+                let free = taken.iter().position(|taken| !taken).ok_or_else(|| {
+                    MachineError::Config(format!("virtio-pci 设备太多，bus 0 上只有 {} 个槽位", pci::SLOTS - 1))
+                })?;
+                taken[free] = true;
+                Ok(Some(free as u8))
+            }
+        })
+        .collect()
 }
 
 /// 虚拟机停下来的原因。
@@ -139,13 +206,16 @@ impl Machine {
         if cfg.cpus == 0 {
             return Err(MachineError::Config("至少需要 1 个 vCPU".into()));
         }
-        if cfg.virtio.len() > layout::VIRTIO_SLOTS as usize {
+        let transports: Vec<VirtioTransport> = cfg.virtio.iter().map(|v| v.transport).collect();
+        let mmio_count = transports.iter().filter(|t| **t == VirtioTransport::Mmio).count();
+        if mmio_count > layout::VIRTIO_SLOTS as usize {
             return Err(MachineError::Config(format!(
-                "virtio 设备数 {} 超过插槽数 {}",
-                cfg.virtio.len(),
+                "virtio-mmio 设备数 {mmio_count} 超过插槽数 {}",
                 layout::VIRTIO_SLOTS
             )));
         }
+        let pci_slots = assign_pci_slots(&transports)?;
+        let has_pci = pci_slots.iter().any(Option::is_some);
 
         let mem = GuestMemory::new(layout::RAM_BASE, cfg.mem_size as usize)?;
         let vm = Vm::new(&VmConfig {
@@ -155,8 +225,10 @@ impl Machine {
             gic_redist_base: layout::GIC_REDIST_BASE,
         })?;
         let gic = vm.gic_info();
-        if gic.redist_base + gic.redist_region_size > layout::RAM_BASE {
-            return Err(MachineError::Config("GIC redistributor 区域与内存重叠".into()));
+        // redistributor 区域往上最先碰到的东西：有 PCI 时是它的内存窗口，否则是内存。
+        let (ceiling, what) = if has_pci { (layout::PCI_MMIO_BASE, "PCI 内存窗口") } else { (layout::RAM_BASE, "内存") };
+        if gic.redist_base + gic.redist_region_size > ceiling {
+            return Err(MachineError::Config(format!("GIC redistributor 区域与{what}重叠")));
         }
         // 内存整块映射进客户机。内存句柄会被 Machine 和各设备持有，活得比虚拟机久。
         unsafe { vm.map_memory(mem.base(), mem.host_ptr(), mem.len(), MemPerm::RWX)? };
@@ -172,12 +244,34 @@ impl Machine {
         bus.insert(layout::RTC_BASE, layout::RTC_SIZE, Arc::new(Pl031::new()))?;
 
         let mut slots = Vec::new();
-        for (i, device) in cfg.virtio.into_iter().enumerate() {
-            let base = layout::VIRTIO_BASE + i as u64 * layout::VIRTIO_SLOT_SIZE;
-            let spi = layout::VIRTIO_FIRST_SPI + i as u32;
-            let transport = VirtioMmio::new(device, mem.clone(), IrqLine::new(sink.clone(), spi_intid(spi)));
-            bus.insert(base, layout::VIRTIO_SLOT_SIZE, Arc::new(transport))?;
-            slots.push(VirtioSlot { base, spi });
+        let mut pci_host = None;
+        for (VirtioConfig { device, .. }, pci_slot) in cfg.virtio.into_iter().zip(pci_slots) {
+            match pci_slot {
+                None => {
+                    let i = slots.len();
+                    let base = layout::VIRTIO_BASE + i as u64 * layout::VIRTIO_SLOT_SIZE;
+                    let spi = layout::VIRTIO_FIRST_SPI + i as u32;
+                    let transport = VirtioMmio::new(device, mem.clone(), IrqLine::new(sink.clone(), spi_intid(spi)));
+                    bus.insert(base, layout::VIRTIO_SLOT_SIZE, Arc::new(transport))?;
+                    slots.push(VirtioSlot { base, spi });
+                }
+                Some(slot) => {
+                    let host = pci_host.get_or_insert_with(|| {
+                        let lines = std::array::from_fn(|i| {
+                            IrqLine::new(sink.clone(), spi_intid(layout::PCI_FIRST_SPI + i as u32))
+                        });
+                        PciHost::new(layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE, lines)
+                    });
+                    log::debug!("virtio 设备（类型 {}）挂在 PCI 00:{slot:02x}.0", device.device_type());
+                    let transport = Arc::new(VirtioPci::new(device, mem.clone(), host.intx(slot)?));
+                    host.add_device(slot, transport.config_space(), transport)?;
+                }
+            }
+        }
+        if let Some(host) = pci_host {
+            let regions = host.into_regions();
+            bus.insert(layout::PCI_ECAM_BASE, layout::PCI_ECAM_SIZE, regions.ecam)?;
+            bus.insert(layout::PCI_MMIO_BASE, layout::PCI_MMIO_SIZE, regions.window)?;
         }
 
         // 内核、initrd、设备树。
@@ -202,6 +296,7 @@ impl Machine {
             initrd: place.initrd,
             gic,
             virtio: &slots,
+            pci: has_pci,
             rng_seed,
             kaslr_seed: u64::from_le_bytes(kaslr),
         })?;
@@ -510,4 +605,27 @@ fn handle_hypercall(
     };
     vcpu.set_reg(Reg::X(0), ret as u64)?;
     Ok(Flow::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pci_slots_honor_fixed_assignments_then_fill_gaps_in_order() {
+        use VirtioTransport::{Mmio, Pci};
+        let auto = Pci { slot: None };
+        // 自动分配的从 1 号槽起按顺序填，绕开主桥（0）和被点名的槽位。
+        let slots = assign_pci_slots(&[auto, Mmio, auto, Pci { slot: Some(2) }, auto, Pci { slot: Some(1) }]).unwrap();
+        assert_eq!(slots, vec![Some(3), None, Some(4), Some(2), Some(5), Some(1)]);
+        assert_eq!(assign_pci_slots(&[Mmio, Mmio]).unwrap(), vec![None, None]);
+
+        for bad in [0, 32] {
+            assert!(matches!(assign_pci_slots(&[Pci { slot: Some(bad) }]), Err(MachineError::Config(_))));
+        }
+        let twice = [Pci { slot: Some(7) }, Pci { slot: Some(7) }];
+        assert!(matches!(assign_pci_slots(&twice), Err(MachineError::Config(_))));
+        assert_eq!(assign_pci_slots(&[auto; 31]).unwrap().last(), Some(&Some(31)));
+        assert!(matches!(assign_pci_slots(&[auto; 32]), Err(MachineError::Config(_))));
+    }
 }
