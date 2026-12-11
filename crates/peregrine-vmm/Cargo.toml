@@ -14,9 +14,16 @@ log.workspace = true
 vm-fdt = "0.3"
 flate2 = "1"
 getrandom = "0.3"
+# 用户态 NAT：面向客户机的 TCP 状态机用 smoltcp（只开 IPv4 + TCP，以太网和 ARP 自己处理），
+# 主机一侧的非阻塞套接字用 mio 轮询，socket2 用来设置 std 没暴露的套接字选项。
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+mio = { version = "1", features = ["os-poll", "net"] }
+socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Foundation"] }
+# 读取主机的 DNS 服务器（GetAdaptersAddresses）。
+ipconfig = { version = "0.3", default-features = false }

@@ -36,7 +36,7 @@
 
 ## 构建
 
-需要 Rust 1.85+。
+需要 Rust 1.91+。
 
 ```bash
 cargo test --workspace
