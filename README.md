@@ -2,7 +2,8 @@
 
 用 Rust 从零写的安卓模拟器，目标是 macOS（Apple Silicon）和 Windows（x64 / ARM64）。
 
-> **状态：早期开发中，还不能启动安卓。** 下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
+> **状态：早期开发中。** 在 Apple Silicon 的 Mac 上已经能把 AOSP 的安卓 17（Cuttlefish arm64 镜像）启动到锁屏，
+> 开机约 8.5 秒；网络、GPU 加速和 Windows 真机验证还没做完。下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
 
 ## 设计
 
@@ -19,20 +20,39 @@
 
 | crate | 内容 |
 |---|---|
-| `peregrine-hv` | 虚拟化后端抽象（HVF 已实现，WHPX 进行中） |
-| `peregrine-vmm` | 机器模型：客户机内存、总线、PL011 / PL031、virtio（mmio 传输、blk、console、rng）、arm64 启动（设备树、内核加载、PSCI） |
+| `peregrine-hv` | 虚拟化后端抽象：HVF（macOS）、WHPX（Windows ARM64 / x64） |
+| `peregrine-vmm` | 机器模型：客户机内存、总线、PL011 / PL031、PCI 主桥、virtio（mmio 与 pci 两种传输；blk、console、rng、gpu、input、vsock）、磁盘后端（稀疏镜像、写时复制、GPT 组合盘）、arm64 启动（设备树、内核加载、PSCI） |
+| `peregrine-image` | 认识 Cuttlefish 镜像：拼 initrd、bootconfig、内核命令行和系统盘 |
+| `peregrine-runtime` | 把上面这些拼成一台安卓虚拟机（设备插在哪、各路控制台、传感器），命令行和播放器共用 |
+| `peregrine-adb` | 内置的 adb 客户端（shell、装包、推拉文件） |
 | `peregrine-keymap` | 键鼠 → 多点触控的映射引擎 |
 | `peregrine` | 命令行 |
+| `peregrine-player` | 图形界面 |
 
 ## 进度
 
-- [x] HVF 后端、arm64 机器模型、virtio-blk / console / rng（有单元测试）
-- [x] 键位映射引擎（有单元测试）
-- [ ] 在 macOS 上启动 Linux 到串口 shell
-- [ ] WHPX 后端（ARM64、x64）
-- [ ] virtio-pci、virtio-gpu、virtio-input、vsock（安卓 Cuttlefish 镜像需要）
-- [ ] 启动安卓、图形界面、GPU 加速
-- [ ] 一句话安装脚本
+在 macOS（Apple Silicon）上实际跑通的：
+
+- [x] HVF 后端、arm64 机器模型，启动 Linux 到串口 shell（多核、正常关机）
+- [x] PCI 主桥 + virtio-pci，每个槽位独占一条中断线
+- [x] virtio-blk / console / rng / gpu（2D）/ input（多点触摸、键盘）/ vsock
+- [x] 磁盘后端：安卓稀疏镜像、写时复制、GPT 组合盘（原始镜像只读，改动落在实例目录）
+- [x] 启动安卓 17（AOSP Cuttlefish arm64）到锁屏：`peregrine boot --image <镜像目录> --instance <实例目录>`
+- [x] 传感器（加速度、陀螺仪、地磁、光线、气压等）的主机侧
+- [x] 键位映射引擎、内置 adb 客户端（有单元测试）
+- [x] 一句话安装脚本（macOS 实测过；Windows 的还没在真机上跑过）
+
+写了但还没在真机上验证的：
+
+- [ ] WHPX 后端（ARM64 完整；x64 只有虚拟化层，机器模型没写）
+
+还没做的：
+
+- [ ] 网络（virtio-net + 用户态 NAT，开发中）
+- [ ] 命令行接入 adb（装包、点击、截图）、MCP 服务
+- [ ] 播放器启动安卓（现在只会启动 Linux）
+- [ ] GPU 加速、蓝牙、电话、定位、摄像头的主机侧
+- [ ] 与现有模拟器的性能对比
 
 ## 构建
 

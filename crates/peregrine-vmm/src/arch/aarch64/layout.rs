@@ -6,7 +6,7 @@
 //! 0x0500_0000  virtio-mmio 插槽 ×64  SPI 16..80（每槽 0x200）
 //! 0x0800_0000  GICv3 distributor
 //! 0x080A_0000  GICv3 redistributor（每 vCPU 0x20000，后端可能保留更大一段）
-//! 0x1000_0000  PCI 32 位内存窗口     SPI 3..7（INTA–D）
+//! 0x1000_0000  PCI 32 位内存窗口     SPI 96..128（每个槽位一条）
 //! 0x3EFF_0000  PCI 端口窗口
 //! 0x3F00_0000  PCI ECAM（只有 bus 0）
 //! 0x4000_0000  内存
@@ -40,8 +40,8 @@ pub const PCI_PIO_SIZE: u64 = 0x1_0000;
 pub const PCI_ECAM_BASE: u64 = 0x3f00_0000;
 /// ECAM 里每条总线占 1 MiB。
 pub const PCI_ECAM_SIZE: u64 = 0x10_0000;
-/// INTA–D 四条线依次占用的第一个 SPI。
-pub const PCI_FIRST_SPI: u32 = 3;
+/// PCI 各槽位的中断线依次占用的第一个 SPI（共 32 条，排在 virtio-mmio 的 16..80 之后）。
+pub const PCI_FIRST_SPI: u32 = 96;
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 

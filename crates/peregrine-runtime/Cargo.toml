@@ -1,0 +1,13 @@
+[package]
+name = "peregrine-runtime"
+description = "把内核、系统镜像和虚拟设备拼成一台安卓虚拟机；命令行和播放器共用"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+peregrine-hv.workspace = true
+peregrine-vmm.workspace = true
+peregrine-image = { path = "../peregrine-image" }
+anyhow.workspace = true
+log.workspace = true

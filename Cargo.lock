@@ -1173,7 +1173,9 @@ dependencies = [
  "libc",
  "log",
  "peregrine-hv",
+ "peregrine-runtime",
  "peregrine-vmm",
+ "png",
  "serde_json",
 ]
 
@@ -1224,6 +1226,17 @@ dependencies = [
  "png",
  "softbuffer",
  "winit",
+]
+
+[[package]]
+name = "peregrine-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "peregrine-hv",
+ "peregrine-image",
+ "peregrine-vmm",
 ]
 
 [[package]]

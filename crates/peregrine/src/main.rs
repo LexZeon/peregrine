@@ -1,5 +1,7 @@
 //! `peregrine`：给开发者和 agent 用的命令行。
 
+#[cfg(target_arch = "aarch64")]
+mod boot;
 mod doctor;
 mod logger;
 #[cfg(target_arch = "aarch64")]
@@ -29,6 +31,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// 启动安卓（不开窗口；要窗口和游戏键位请用 peregrine-player）
+    #[cfg(target_arch = "aarch64")]
+    Boot(boot::BootArgs),
     /// 直接启动一个 Linux 内核，串口接到当前终端（调试用）
     #[cfg(target_arch = "aarch64")]
     Run(run::RunArgs),
@@ -39,6 +44,8 @@ fn main() {
     logger::init(cli.verbose);
     let result = match cli.command {
         Command::Doctor { json } => doctor::run(json),
+        #[cfg(target_arch = "aarch64")]
+        Command::Boot(args) => boot::run(args),
         #[cfg(target_arch = "aarch64")]
         Command::Run(args) => run::run(args),
     };

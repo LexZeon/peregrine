@@ -12,12 +12,16 @@ pub use host::{PciError, PciHost, Regions};
 /// bus 0 上的槽位数。
 pub const SLOTS: u8 = 32;
 
-/// 主桥引出的 INTx 线条数（INTA–D）。
-pub const INTX_LINES: usize = 4;
-
-/// 槽位 `slot` 的第 `pin` 根引脚（0 = INTA）接在主桥的第几条 INTx 线上。
+/// 主桥引出的中断线条数：每个槽位一条。
 ///
-/// 按槽位号轮转，让相邻槽位的 INTA 落在不同的线上，少一些共享。
+/// 真实硬件只有 INTA–D 四条线、各槽位轮流共用；共用的代价是每次中断客户机都要把同一条线上
+/// 所有设备的状态寄存器读一遍，在虚拟机里每读一次就是一次陷出。安卓要二十多个设备，
+/// 中断控制器的线又多得用不完，所以这里一个槽位独占一条。
+pub const INTX_LINES: usize = SLOTS as usize;
+
+/// 槽位 `slot` 的第 `pin` 根引脚（0 = INTA）接在主桥的第几条中断线上。
+///
+/// 设备都是单功能、只用 INTA，于是第 n 号槽位就用第 n 条线；其余引脚按惯例轮转，实际用不到。
 /// 主桥和固件表（设备树的 `interrupt-map`）必须用同一条规则，所以放在这里。
 pub const fn intx_line(slot: u8, pin: u8) -> usize {
     (slot as usize + pin as usize) % INTX_LINES

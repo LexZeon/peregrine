@@ -88,7 +88,7 @@ pub struct BootParams {
     pub metadata_size: u64,
     /// `misc` 分区的大小（首次创建时用）。
     pub misc_size: u64,
-    /// 额外的空白可写分区：(分区名, 大小)，放在实例目录的 `<分区名>.img`。
+    /// 排在最后的空白可写分区：(分区名, 大小)，放在实例目录的 `<分区名>.img`。默认只有 `frp`。
     pub extra_partitions: Vec<(String, u64)>,
     /// 对 bootconfig 的改动，在默认值之后依次应用：`Some` 是设置或替换，`None` 是删除。
     pub bootconfig: Vec<(String, Option<String>)>,
@@ -109,7 +109,9 @@ impl BootParams {
             userdata: Userdata::Blank { size: 8 << 30 },
             metadata_size: 64 << 20,
             misc_size: 1 << 20,
-            extra_partitions: Vec::new(),
+            // frp（恢复出厂设置保护）：安卓的系统服务启动时要读写这个分区，
+            // 没有它「持久数据块」服务初始化超时，system_server 每十秒崩溃重启一次。
+            extra_partitions: vec![("frp".into(), 1 << 20)],
             bootconfig: Vec::new(),
         }
     }
@@ -200,7 +202,13 @@ pub fn default_bootconfig(params: &BootParams) -> BootConfig {
             "androidboot.vendor.apex.com.android.hardware.graphics.composer",
             "com.android.hardware.graphics.composer.ranchu",
         ),
-        ("androidboot.vendor.apex.com.google.cf.vulkan", "com.google.cf.vulkan.swiftshader"),
+        // 「pastel」是 SwiftShader 的 Vulkan 实现在镜像里的名字。
+        ("androidboot.vendor.apex.com.google.cf.vulkan", "com.google.cf.vulkan.pastel"),
+        // 镜像里摄像头 HAL 有三个变体，不选一个的话 apexd 一启动就中止、整机重启。
+        (
+            "androidboot.vendor.apex.com.google.emulated.camera.provider.hal",
+            "com.google.emulated.camera.provider.hal",
+        ),
         ("androidboot.cpuvulkan.version", "4206592"),
         ("androidboot.hardware.gralloc", "minigbm"),
         ("androidboot.hardware.hwcomposer", "ranchu"),
@@ -580,11 +588,11 @@ mod tests {
             names,
             [
                 "boot_a", "boot_b", "init_boot_a", "init_boot_b", "vendor_boot_a", "vendor_boot_b", "vbmeta_a",
-                "vbmeta_b", "vbmeta_system_a", "vbmeta_system_b", "super", "userdata", "metadata", "misc"
+                "vbmeta_b", "vbmeta_system_a", "vbmeta_system_b", "super", "userdata", "metadata", "misc", "frp"
             ]
         );
         for p in &plan.partitions {
-            let writable = matches!(p.name.as_str(), "super" | "userdata" | "metadata" | "misc");
+            let writable = matches!(p.name.as_str(), "super" | "userdata" | "metadata" | "misc" | "frp");
             assert_eq!(p.read_only, !writable, "{}", p.name);
             assert_eq!(p.offset % (1 << 20), 0);
         }
@@ -662,7 +670,7 @@ mod tests {
         let instance = TempDir::new("cf-instance");
         let mut params = params();
         params.userdata = Userdata::Packaged;
-        params.extra_partitions.push(("frp".into(), 1 << 20));
+        params.extra_partitions.push(("scratch".into(), 1 << 20));
         let plan = plan(images.dir.path(), instance.path(), &params).unwrap();
         let userdata = part(&plan, "userdata");
         assert_eq!(userdata.size, images.userdata.len() as u64);
@@ -672,8 +680,9 @@ mod tests {
         assert!(instance.path().join("userdata.cow").is_file());
         assert!(!instance.path().join("userdata.img").exists());
         // 额外的分区排在最后。
-        assert_eq!(plan.partitions.last().unwrap().name, "frp");
-        assert!(instance.path().join("frp.img").is_file());
+        assert_eq!(plan.partitions.last().unwrap().name, "scratch");
+        assert!(instance.path().join("scratch.img").is_file());
+        assert!(instance.path().join("frp.img").is_file(), "frp 是默认就有的");
     }
 
     #[test]

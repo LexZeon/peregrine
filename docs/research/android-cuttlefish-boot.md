@@ -265,3 +265,20 @@ fstab 里 `/data` 和 `/metadata` 都带 `formattable`，官方 launcher 默认�
 - **x86_64 直启**：`pnpacpi=off` 是官方 QEMU 配置的一部分。ACPI/MP 表、PCI 配置访问方式这部分我没有调研。
 
 探测脚本和取回的头部文件都在 `<调研时的本地副本>/`（脚本在其下 `scripts/zipprobe.py` 和 `scripts/parsehead.py`）。
+
+
+## 实测更正（build 17174557，在 Peregrine 上启动到锁屏）
+
+上面是启动之前的调研，下面这些是真正跑起来以后才确定的，以这里为准：
+
+- **Vulkan 的 apex 选 `com.google.cf.vulkan.pastel`**，不是 `…swiftshader`：镜像里 SwiftShader 的包名叫 pastel，写错的话那个 apex 被跳过。
+- **摄像头 HAL 必须选一个**：`androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal`。镜像里有三个变体，不选的话 `apexd-bootstrap` 一启动就中止、整机重启。
+- **`frp` 分区是必须的**（上文标了「不确定」）：没有 `/dev/block/by-name/frp`，system_server 的「持久数据块」服务初始化超时，每十秒崩溃重启一次。1 MiB 的空白分区就够。
+- **20 路控制台都要有**，编号以 `android17-qpr2-release` 分支的 `host/libs/vm_manager/crosvm_manager.cpp` 为准：
+  0 内核、1 shell、2 logcat、3 keymaster、4 gatekeeper、5 蓝牙、6 gnss、7 location、8 confirmationui、9 uwb、10 oemlock、11 keymint、12 NFC、13 weaver、14/15 MCU、16 Ti50、17 JCardSim、18 传感器控制、19 传感器数据。
+  confirmationui、uwb、oemlock、传感器这几个服务打不开自己那一路就中止，被 init 每 5 秒拉起一次。
+- **传感器要有主机侧应答**：传感器服务启动时在 hvc18 上发 `list-sensors` 并一直等回答，system_server 又一直等传感器服务（卡在开机动画）。协议见 `crates/peregrine-runtime/src/sensors.rs` 开头的说明。
+- **灯光服务**：要给 `androidboot.vsock_lights_port`（官方默认 6900）和 `androidboot.vsock_lights_cid`，否则它绑定端口失败后中止。
+- **Thread 网络服务**：要给 `androidboot.openthread_node_id`（大于 0）。
+- KeyMint 和 Gatekeeper 用的是镜像自带的「nonsecure」变体，在客户机里自己算，不需要主机侧的 secure_env。
+- 还没解决的：蓝牙进程每 25 秒中止一次（等主机侧的蓝牙模拟器）、`com.android.phone` 无响应（没有调制解调器模拟器）。它们不影响开机。

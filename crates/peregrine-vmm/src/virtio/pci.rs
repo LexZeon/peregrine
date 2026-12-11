@@ -464,7 +464,7 @@ mod tests {
         let transport = Arc::new(VirtioPci::new(Box::new(Rng::new()), mem.clone(), host.intx(slot).unwrap()));
         host.add_device(slot, transport.config_space(), transport).unwrap();
         let bus = pci::bus(host);
-        let intid = pci::INTX_INTIDS[crate::pci::intx_line(slot, 0)];
+        let intid = pci::intx_intid(crate::pci::intx_line(slot, 0));
 
         // —— PCI 枚举 ——
         let found: Vec<u8> = (0..crate::pci::SLOTS).filter(|s| pci::config_read(&bus, *s, 0, 2) != 0xffff).collect();

@@ -230,6 +230,18 @@ impl Machine {
         if gic.redist_base + gic.redist_region_size > ceiling {
             return Err(MachineError::Config(format!("GIC redistributor 区域与{what}重叠")));
         }
+        // 用到的最高一条中断线必须在后端的中断控制器支持的范围内。
+        let spi_needed = if has_pci {
+            layout::PCI_FIRST_SPI + pci::INTX_LINES as u32
+        } else {
+            layout::VIRTIO_FIRST_SPI + layout::VIRTIO_SLOTS
+        };
+        if spi_needed > gic.spi_count {
+            return Err(MachineError::Config(format!(
+                "中断控制器只有 {} 条 SPI，机器布局需要 {spi_needed} 条",
+                gic.spi_count
+            )));
+        }
         // 内存整块映射进客户机。内存句柄会被 Machine 和各设备持有，活得比虚拟机久。
         unsafe { vm.map_memory(mem.base(), mem.host_ptr(), mem.len(), MemPerm::RWX)? };
 

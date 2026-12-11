@@ -186,7 +186,7 @@ fn pci_host(fdt: &mut FdtWriter) -> Result<(), FdtError> {
     }
     fdt.property_array_u32("ranges", &ranges)?;
 
-    // INTx 路由只看槽位号的低两位和引脚号：四个槽位一轮，和主桥里的接线规则同源。
+    // 中断路由看槽位号和引脚号，每个槽位的 INTA 有自己的一条线，和主桥里的接线规则同源。
     let period = pci::INTX_LINES as u8;
     fdt.property_array_u32("interrupt-map-mask", &[(period as u32 - 1) << 11, 0, 0, 7])?;
     let mut map = Vec::new();
@@ -265,9 +265,9 @@ mod tests {
         assert!(contains(&blob, &be(&[0x0200_0000, 0, 0x1000_0000, 0, 0x1000_0000, 0, 0x2eff_0000])));
         // 端口窗口紧跟在内存窗口后面。
         assert!(contains(&blob, &be(&[0x0100_0000, 0, 0, 0, 0x3eff_0000, 0, 0x1_0000])));
-        // 1 号槽的 INTA 接第二条线（SPI 4），3 号槽的 INTB 轮回第一条（SPI 3）；四个槽位一轮，掩码只留槽位号低两位。
-        assert!(contains(&blob, &be(&[1 << 11, 0, 0, 1, GIC_PHANDLE, 0, 0, GIC_SPI, 4, IRQ_TYPE_LEVEL_HIGH])));
-        assert!(contains(&blob, &be(&[3 << 11, 0, 0, 2, GIC_PHANDLE, 0, 0, GIC_SPI, 3, IRQ_TYPE_LEVEL_HIGH])));
-        assert!(contains(&blob, &be(&[3 << 11, 0, 0, 7])));
+        // 每个槽位的 INTA 独占一条线：1 号槽是 SPI 97，2 号槽是 SPI 98；掩码保留完整的槽位号。
+        assert!(contains(&blob, &be(&[1 << 11, 0, 0, 1, GIC_PHANDLE, 0, 0, GIC_SPI, 97, IRQ_TYPE_LEVEL_HIGH])));
+        assert!(contains(&blob, &be(&[2 << 11, 0, 0, 1, GIC_PHANDLE, 0, 0, GIC_SPI, 98, IRQ_TYPE_LEVEL_HIGH])));
+        assert!(contains(&blob, &be(&[31 << 11, 0, 0, 7])));
     }
 }

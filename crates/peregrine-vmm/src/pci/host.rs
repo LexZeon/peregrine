@@ -108,7 +108,7 @@ pub struct Regions {
 
 impl PciHost {
     /// `window_base`/`window_size`：客户机可以把 BAR 分配进去的 32 位内存窗口。
-    /// `lines`：INTA–D 四条线，槽位怎么接到它们上见 [`intx_line`]。
+    /// `lines`：主桥引出的中断线，槽位怎么接到它们上见 [`intx_line`]。
     pub fn new(window_base: u64, window_size: u64, lines: [IrqLine; INTX_LINES]) -> PciHost {
         let mut slots: Vec<Slot> = (0..SLOTS).map(|_| Slot::default()).collect();
         slots[0].config = Some(ConfigSpace::new(HOST_BRIDGE));
@@ -294,11 +294,13 @@ pub(crate) mod testing {
     pub const ECAM_BASE: u64 = 0x3f00_0000;
     pub const WINDOW_BASE: u64 = 0x1000_0000;
     pub const WINDOW_SIZE: u64 = 0x2eff_0000;
-    /// 四条 INTx 线在测试里用的 INTID。
-    pub const INTX_INTIDS: [u32; INTX_LINES] = [35, 36, 37, 38];
+    /// 第 `line` 条中断线在测试里用的 INTID。
+    pub const fn intx_intid(line: usize) -> u32 {
+        128 + line as u32
+    }
 
     pub fn host(sink: &Arc<RecordingSink>) -> PciHost {
-        PciHost::new(WINDOW_BASE, WINDOW_SIZE, INTX_INTIDS.map(|intid| sink.line(intid)))
+        PciHost::new(WINDOW_BASE, WINDOW_SIZE, std::array::from_fn(|line| sink.line(intx_intid(line))))
     }
 
     /// 把主桥的两段挂到一条新总线上。
@@ -481,43 +483,35 @@ mod tests {
     }
 
     #[test]
-    fn slots_sharing_an_intx_line_are_wire_ored() {
+    fn every_slot_has_its_own_interrupt_line() {
         let sink = Arc::new(RecordingSink::default());
         let mut host = host(&sink);
-        // 1 号和 5 号槽的 INTA 轮转到同一条线上，2 号槽在另一条上。
-        let (a, b, c) = (host.intx(1).unwrap(), host.intx(5).unwrap(), host.intx(2).unwrap());
-        assert_eq!((a.intid(), b.intid(), c.intid()), (INTX_INTIDS[1], INTX_INTIDS[1], INTX_INTIDS[2]));
-        for (slot, id) in [(1, 1), (5, 5), (2, 2)] {
+        let (a, b) = (host.intx(1).unwrap(), host.intx(5).unwrap());
+        let (line_a, line_b) = (intx_intid(1), intx_intid(5));
+        assert_eq!((a.intid(), b.intid()), (line_a, line_b));
+        for (slot, id) in [(1, 1), (5, 5)] {
             host.add_device(slot, scratch_config(id), Arc::new(Scratch::default())).unwrap();
         }
         let bus = bus(host);
-        let shared = INTX_INTIDS[1];
         let events = || sink.0.lock().unwrap().clone();
 
         a.set(true);
         a.set(true);
-        b.set(true);
-        assert_eq!(events(), vec![(shared, true)], "线已经是高的，不必再通知中断控制器");
+        assert_eq!(events(), vec![(line_a, true)], "线已经是高的，不必再通知中断控制器");
+        assert!(!sink.level(line_b), "各走各的线");
         assert_ne!(config_read(&bus, 1, 0x06, 2) & 0x8, 0, "状态寄存器的中断位跟着引脚走");
+        assert_eq!(config_read(&bus, 5, 0x06, 2) & 0x8, 0);
         a.set(false);
-        assert!(sink.level(shared), "另一个设备还拉着");
+        assert!(!sink.level(line_a));
         assert_eq!(config_read(&bus, 1, 0x06, 2) & 0x8, 0);
-        assert_ne!(config_read(&bus, 5, 0x06, 2) & 0x8, 0);
-        b.set(false);
-        assert!(!sink.level(shared));
-
-        c.set(true);
-        assert!(sink.level(INTX_INTIDS[2]));
-        assert!(!sink.level(shared), "不同线互不影响");
-        c.set(false);
 
         // 命令寄存器的 INTx 禁止位把这个设备从线上摘掉，解除后电平恢复。
         b.set(true);
-        assert!(sink.level(shared));
+        assert!(sink.level(line_b));
         config_write(&bus, 5, 0x04, 2, 0x400);
-        assert!(!sink.level(shared));
+        assert!(!sink.level(line_b));
         assert_ne!(config_read(&bus, 5, 0x06, 2) & 0x8, 0, "引脚状态不受禁止位影响");
         config_write(&bus, 5, 0x04, 2, 0);
-        assert!(sink.level(shared));
+        assert!(sink.level(line_b));
     }
 }

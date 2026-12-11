@@ -1,0 +1,227 @@
+use std::fs::File;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use peregrine_image::cuttlefish::{self, BootParams};
+use peregrine_vmm::arch::aarch64::layout;
+use peregrine_vmm::display::Display;
+use peregrine_vmm::machine::{Machine, MachineConfig, VirtioConfig};
+use peregrine_vmm::virtio::blk::Blk;
+use peregrine_vmm::virtio::console::{Console, ConsoleInput};
+use peregrine_vmm::virtio::gpu::Gpu;
+use peregrine_vmm::virtio::input::{Keyboard, TouchScreen};
+use peregrine_vmm::virtio::rng::Rng;
+use peregrine_vmm::virtio::vsock::Vsock;
+use peregrine_vmm::virtio::VirtioDevice;
+
+use crate::sensors::{self, Sensors};
+
+/// 安卓里的 adb 代理监听的 vsock 端口（转到 adbd 的 TCP 5555）。
+const ADB_VSOCK_PORT: u32 = 6520;
+/// 客户机在 vsock 里的地址。
+const GUEST_CID: u64 = 3;
+
+// PCI 槽位。显卡必须在 00:02.0：安卓的 SELinux 策略把这个位置写死了。
+// 控制台按槽位从小到大依次成为 hvc0、hvc1……，所以它们必须连着排、顺序不能动。
+const SLOT_DISK: u8 = 1;
+const SLOT_GPU: u8 = 2;
+const SLOT_CONSOLE_FIRST: u8 = 3;
+const SLOT_TOUCH: u8 = 23;
+const SLOT_KEYBOARD: u8 = 24;
+const SLOT_VSOCK: u8 = 25;
+const SLOT_RNG: u8 = 26;
+
+/// 各路控制台，下标就是 hvc 编号，编号和用途照官方启动器的约定（镜像里的硬件服务按编号打开它们）。
+///
+/// 前三路的输出存成日志。其余是各硬件服务通往「主机侧模拟器」的通道（蓝牙、定位、传感器……）。
+/// 传感器那两路由 [`crate::sensors`] 应答；别的模拟器还没有，但设备必须存在：好几个服务打不开
+/// 自己那一路就直接中止并被反复拉起，而系统服务会一直等它们，安卓就卡在开机动画上。
+/// 没人应答的通道只是让对应功能不可用。
+const CONSOLES: [&str; 20] = [
+    "kernel",
+    "shell",
+    "logcat",
+    "keymaster",
+    "gatekeeper",
+    "bluetooth",
+    "gnss",
+    "location",
+    "confirmationui",
+    "uwb",
+    "oemlock",
+    "keymint",
+    "nfc",
+    "weaver",
+    "mcu-control",
+    "mcu-uart",
+    "ti50",
+    "jcardsim",
+    "sensors-control",
+    "sensors-data",
+];
+/// 这几路的输出值得留下来看。
+const LOGGED_CONSOLES: usize = 3;
+const HVC_SENSORS_CONTROL: usize = 18;
+const HVC_SENSORS_DATA: usize = 19;
+/// 灯光服务在 vsock 上监听的端口（官方启动器的默认值）。不告诉它端口它会用 0，绑定失败后中止。
+const LIGHTS_VSOCK_PORT: u32 = 6900;
+
+pub struct AndroidConfig {
+    /// 解压后的系统镜像目录（里面有 boot.img、super.img 等）。
+    pub image_dir: PathBuf,
+    /// 这台虚拟机自己的可写数据放哪（用户数据、写时复制层、日志）。不存在会创建。
+    pub instance_dir: PathBuf,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    pub width: u32,
+    pub height: u32,
+    pub density: u32,
+    pub refresh_hz: u32,
+    /// 内核日志（早期启动和 init 的输出）写到哪。
+    pub serial_out: Box<dyn Write + Send>,
+    /// 在主机的哪个地址上提供 adb（端口填 0 让系统挑）；`None` 表示不提供。
+    pub adb_listen: Option<SocketAddr>,
+    /// 追加或覆盖的 bootconfig 参数。
+    pub bootconfig: Vec<(String, String)>,
+    /// 追加的内核参数。
+    pub extra_cmdline: String,
+}
+
+impl AndroidConfig {
+    /// 手机形态的默认配置：4 核、4 GiB、720×1280。
+    pub fn new(image_dir: impl Into<PathBuf>, instance_dir: impl Into<PathBuf>) -> AndroidConfig {
+        AndroidConfig {
+            image_dir: image_dir.into(),
+            instance_dir: instance_dir.into(),
+            cpus: 4,
+            memory_mb: 4096,
+            width: 720,
+            height: 1280,
+            density: 320,
+            refresh_hz: 60,
+            serial_out: Box::new(std::io::sink()),
+            adb_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            bootconfig: Vec::new(),
+            extra_cmdline: String::new(),
+        }
+    }
+}
+
+/// 一台正在运行的安卓虚拟机，以及从主机这边操作它的各个把手。
+pub struct AndroidVm {
+    pub machine: Arc<Machine>,
+    pub display: Display,
+    pub touch: TouchScreen,
+    pub keyboard: Keyboard,
+    /// adb 在主机上的地址：`adb connect` 它，或者用内置的 adb 客户端连。
+    pub adb: Option<SocketAddr>,
+    /// 往安卓的串口 shell（hvc1）里输入。只有 bootconfig 打开了串口控制台时那头才有人听。
+    pub shell: ConsoleInput,
+    /// 传感器读数（加速度、陀螺仪、光线……），可以随时改。
+    pub sensors: Sensors,
+    /// 各路控制台的输出存成的日志文件。
+    pub logs: Vec<PathBuf>,
+}
+
+fn open_log(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
+    let path = dir.join(format!("{name}.log"));
+    let file = File::create(&path).with_context(|| format!("创建日志文件 {}", path.display()))?;
+    Ok((path, file))
+}
+
+/// 组装并启动。返回时虚拟机已经在跑，安卓进到桌面还需要一段时间。
+pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
+    let check = peregrine_hv::check_host();
+    if !check.available {
+        bail!(
+            "这台电脑现在不能运行虚拟机（{}）：{}{}",
+            check.backend,
+            check.detail,
+            check.fix.map(|fix| format!("\n修复方法：{fix}")).unwrap_or_default()
+        );
+    }
+    std::fs::create_dir_all(&config.instance_dir)
+        .with_context(|| format!("创建实例目录 {}", config.instance_dir.display()))?;
+    let log_dir = config.instance_dir.join("logs");
+    std::fs::create_dir_all(&log_dir).with_context(|| format!("创建日志目录 {}", log_dir.display()))?;
+
+    // 系统盘在 PCI 上，first-stage init 靠这个路径找到它的分区。
+    let boot_devices = format!("{:x}.pcie", layout::PCI_ECAM_BASE);
+    // virtio 控制台是内核模块，加载之前的日志只能走内建的 PL011。
+    let console = format!("console=ttyAMA0 earlycon=pl011,mmio32,{:#x}", layout::UART_BASE);
+    let mut params = BootParams::new(boot_devices, console);
+    params.cpus = config.cpus;
+    params.memory_mb = config.memory_mb;
+    params.display = cuttlefish::Display { width: config.width, height: config.height, density: config.density };
+    params.extra_cmdline = config.extra_cmdline.clone();
+    params.set_bootconfig("androidboot.vsock_lights_port", LIGHTS_VSOCK_PORT.to_string());
+    params.set_bootconfig("androidboot.vsock_lights_cid", GUEST_CID.to_string());
+    // Thread 网络服务要求一个大于 0 的节点号（官方用实例序号）。
+    params.set_bootconfig("androidboot.openthread_node_id", "1");
+    for (key, value) in &config.bootconfig {
+        params.set_bootconfig(key.clone(), value.clone());
+    }
+    let plan = cuttlefish::plan(&config.image_dir, &config.instance_dir, &params)
+        .with_context(|| format!("准备系统镜像 {}", config.image_dir.display()))?;
+    log::debug!("内核命令行: {}", plan.cmdline);
+    log::debug!("bootconfig:\n{}", plan.bootconfig);
+
+    let display = Display::new(config.width, config.height, config.refresh_hz);
+    let (touch_device, touch) = TouchScreen::new(config.width, config.height);
+    let (keyboard_device, keyboard) = Keyboard::new();
+    let (vsock_device, vsock) = Vsock::new(GUEST_CID);
+
+    let mut devices: Vec<(u8, Box<dyn VirtioDevice>)> = vec![
+        (SLOT_DISK, Box::new(Blk::new(plan.disk.clone(), "peregrine-system"))),
+        (SLOT_GPU, Box::new(Gpu::new(display.clone()))),
+        (SLOT_TOUCH, Box::new(touch_device)),
+        (SLOT_KEYBOARD, Box::new(keyboard_device)),
+        (SLOT_VSOCK, Box::new(vsock_device)),
+        (SLOT_RNG, Box::new(Rng::new())),
+    ];
+    let mut logs = Vec::new();
+    let mut inputs = Vec::new();
+    let (sensors_tap, sensors_rx) = sensors::control_channel();
+    let mut sensors_tap = Some(sensors_tap);
+    for (index, name) in CONSOLES.iter().enumerate() {
+        let out: Box<dyn Write + Send> = if index < LOGGED_CONSOLES {
+            let (path, file) = open_log(&log_dir, &format!("hvc{index}-{name}"))?;
+            logs.push(path);
+            Box::new(file)
+        } else if index == HVC_SENSORS_CONTROL {
+            Box::new(sensors_tap.take().expect("控制通道只有一路"))
+        } else {
+            Box::new(std::io::sink())
+        };
+        let (device, input) = Console::new(out);
+        inputs.push(input);
+        devices.push((SLOT_CONSOLE_FIRST + index as u8, Box::new(device)));
+    }
+    let sensors =
+        sensors::spawn(sensors_rx, inputs[HVC_SENSORS_CONTROL].clone(), inputs[HVC_SENSORS_DATA].clone())
+            .context("启动传感器线程")?;
+    let shell = inputs[1].clone();
+
+    let machine = Machine::new(MachineConfig {
+        cpus: plan.cpus,
+        mem_size: plan.memory_mb << 20,
+        kernel: plan.kernel,
+        initrd: Some(plan.initrd),
+        cmdline: plan.cmdline,
+        serial_out: config.serial_out,
+        virtio: devices.into_iter().map(|(slot, device)| VirtioConfig::pci_at(device, slot)).collect(),
+    })
+    .context("创建虚拟机")?;
+    let machine = Arc::new(machine);
+
+    let adb = match config.adb_listen {
+        Some(listen) => Some(vsock.forward_tcp(listen, ADB_VSOCK_PORT).context("为 adb 监听本地端口")?),
+        None => None,
+    };
+    machine.start().context("启动虚拟机")?;
+
+    Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs })
+}
