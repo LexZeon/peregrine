@@ -1,0 +1,29 @@
+diff --git a/host/vulkan/swap_chain_state_vk.cpp b/host/vulkan/swap_chain_state_vk.cpp
+index 01972be..b1b1552 100644
+--- a/host/vulkan/swap_chain_state_vk.cpp
++++ b/host/vulkan/swap_chain_state_vk.cpp
+@@ -17,6 +17,8 @@
+ #include <vulkan/vk_enum_string_helper.h>
+ 
+ #include <cinttypes>
++#include <cstdlib>
++#include <cstring>
+ #include <unordered_set>
+ 
+ #include "gfxstream/common/logging.h"
+@@ -295,6 +297,15 @@ std::optional<SwapchainCreateInfoWrapper> SwapChainStateVk::createSwapChainCi(
+         GFXSTREAM_ERROR("Failed to create swapchain: FIFO present mode not supported.");
+         return std::nullopt;
+     }
++    // Prefer MAILBOX: with FIFO a full present queue makes the next post wait for the display's
++    // vblank, which delays the guest's frames by up to one refresh. MAILBOX replaces the queued
++    // image instead and does not tear either. GFXSTREAM_PRESENT_MODE=fifo keeps FIFO.
++    const char* wantedPresentMode = std::getenv("GFXSTREAM_PRESENT_MODE");
++    const bool forceFifo = wantedPresentMode && std::strcmp(wantedPresentMode, "fifo") == 0;
++    if (!forceFifo && presentModes.count(VK_PRESENT_MODE_MAILBOX_KHR)) {
++        presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
++    }
++    GFXSTREAM_INFO("Swapchain present mode: %s", string_VkPresentModeKHR(presentMode));
+     VkFormatProperties formatProperties = {};
+     vk.vkGetPhysicalDeviceFormatProperties(physicalDevice, k_vkFormat, &formatProperties);
+     // According to the spec, a presentable image is equivalent to a non-presentable image created
