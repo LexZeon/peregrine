@@ -2,7 +2,7 @@
 # Peregrine 安装脚本（macOS，Apple Silicon）。Windows 请用 scripts/install.ps1。
 #
 # 在仓库里运行：
-#   sh scripts/install.sh [--edition dev|player|all] [--prefix 目录] [--with-image]
+#   sh scripts/install.sh [--edition dev|player|all] [--prefix 目录] [--with-image] [--with-gpu]
 # 不先克隆仓库、一条命令安装：
 #   curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all
 #
@@ -14,6 +14,10 @@
 # --with-image：装完顺便下载安卓系统镜像（约 1.3 GB，来自 AOSP 官方的 ci.android.com），
 # 下完就能直接启动。需要装了 peregrine 命令行（dev 或 all）。
 #
+# --with-gpu：再构建 gfxstream（Google 的主机渲染器，Apache-2.0），让安卓用这台 Mac 的显卡渲染，
+# 比软件渲染快几十倍。需要 meson、ninja 和 MoltenVK（brew install meson ninja molten-vk）；
+# 缺了就跳过这一步并提示，照样装好（安卓用软件渲染）。
+#
 # 脚本不需要管理员权限，只往 --prefix（默认 ~/.peregrine）里写东西。
 set -eu
 
@@ -22,6 +26,10 @@ PREFIX="${PEREGRINE_HOME:-$HOME/.peregrine}"
 REPO="${PEREGRINE_REPO:-https://github.com/LexZeon/peregrine.git}"
 REF="${PEREGRINE_REF:-main}"
 WITH_IMAGE=0
+WITH_GPU=0
+# 测过的 gfxstream 版本（2026-12-10）。换版本要按 docs/research/gpu.md 重新测一遍。
+GFXSTREAM_REPO="${PEREGRINE_GFXSTREAM_REPO:-https://github.com/google/gfxstream.git}"
+GFXSTREAM_REF="${PEREGRINE_GFXSTREAM_REF:-603c844ab8330772e43a0fdb8b19d56888aeb16c}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -29,7 +37,8 @@ while [ $# -gt 0 ]; do
         --prefix) PREFIX="$2"; shift 2 ;;
         --ref) REF="$2"; shift 2 ;;
         --with-image) WITH_IMAGE=1; shift ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --with-gpu) WITH_GPU=1; shift ;;
+        -h|--help) awk 'NR > 1 { if (/^set -eu/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
         *) echo "未知参数: $1（--help 查看用法）" >&2; exit 2 ;;
     esac
 done
@@ -89,6 +98,43 @@ for p in $PACKAGES; do
 done
 cp "$SRC"/profiles/*.json "$PREFIX/profiles/" 2>/dev/null || true
 
+# 显卡渲染：构建 gfxstream 的主机库，放到 peregrine 旁边（peregrine 启动时在自己旁边找它）。
+# 这一步失败不影响别的：打个警告，安卓照样能用软件渲染。
+build_gfxstream() {
+    gsrc="$1"
+    say "下载 gfxstream（$GFXSTREAM_REF）"
+    mkdir -p "$gsrc" || return 1
+    [ -d "$gsrc/.git" ] || git -C "$gsrc" init --quiet || return 1
+    git -C "$gsrc" fetch --quiet --depth 1 "$GFXSTREAM_REPO" "$GFXSTREAM_REF" || return 1
+    git -C "$gsrc" checkout --quiet --force FETCH_HEAD || return 1
+    say "编译 gfxstream（约半分钟）"
+    if [ ! -f "$gsrc/build-host/build.ninja" ]; then
+        # 上次配置到一半失败留下的目录先删掉，meson 不接着用半截的构建目录。
+        rm -rf "$gsrc/build-host"
+        (cd "$gsrc" && meson setup -Ddefault_library=shared -Dgfxstream-build=host -Dbuildtype=release build-host >/dev/null) || return 1
+    fi
+    meson compile -C "$gsrc/build-host" >/dev/null || return 1
+}
+GPU_NOTE=""
+if [ "$WITH_GPU" = 1 ]; then
+    missing=""
+    for tool in git meson ninja; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done
+    [ -f /opt/homebrew/lib/libMoltenVK.dylib ] || [ -f /usr/local/lib/libMoltenVK.dylib ] || missing="$missing molten-vk"
+    if [ -n "$missing" ]; then
+        GPU_NOTE="没装显卡渲染：缺$missing。装上（brew install meson ninja molten-vk）后重新运行本脚本并加 --with-gpu。"
+        printf '警告: %s\n' "$GPU_NOTE" >&2
+    else
+        if build_gfxstream "$PREFIX/src-gfxstream"; then
+            cp "$PREFIX/src-gfxstream/build-host/host/libgfxstream_backend.0.dylib" "$PREFIX/bin/libgfxstream_backend.dylib"
+            codesign --sign - --force "$PREFIX/bin/libgfxstream_backend.dylib" 2>/dev/null
+            GPU_NOTE="显卡渲染已装好：安卓会用这台 Mac 的显卡（--gpu software 可以换回软件渲染）。"
+        else
+            GPU_NOTE="显卡渲染没装成（见上面的报错），安卓会用软件渲染。"
+            printf '警告: %s\n' "$GPU_NOTE" >&2
+        fi
+    fi
+fi
+
 say "检查环境"
 first=$(echo "$PACKAGES" | cut -d' ' -f1)
 if [ "$first" = "peregrine" ]; then
@@ -106,6 +152,7 @@ case ":$PATH:" in
     *) printf '\n装好了。把下面这行加进你的 shell 配置（比如 ~/.zshrc）就能直接用命令名：\n    export PATH="%s/bin:$PATH"\n' "$PREFIX" ;;
 esac
 say "完成：$(ls "$PREFIX/bin" | tr '\n' ' ')"
+[ -z "$GPU_NOTE" ] || printf '%s\n' "$GPU_NOTE"
 if [ "$first" = "peregrine" ]; then
     [ "$WITH_IMAGE" = 1 ] || printf '下一步：peregrine image fetch      下载安卓系统镜像（约 1.3 GB）\n'
     printf '启动：  peregrine boot --quiet     无界面运行，另开终端用 peregrine shell / screenshot / tap 操作\n'

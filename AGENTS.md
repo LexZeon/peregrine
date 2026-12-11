@@ -10,11 +10,13 @@ Peregrine 是一个用 Rust 从零写的安卓模拟器（自研 VMM），支持
 **macOS（Apple Silicon，macOS 15+）**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all --with-image
+curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all --with-image --with-gpu
 ```
 
 `--with-image`（Windows 是 `-WithImage`）让脚本装完顺便下载安卓系统镜像（约 1.3 GB），之后 `peregrine boot --quiet`
 或 `peregrine-player` 就能直接启动；不加的话之后单独运行 `peregrine image fetch`。
+`--with-gpu`（只有 macOS）再构建 gfxstream，让安卓用这台 Mac 的显卡渲染（比软件渲染快几十倍，约多半分钟）。
+它要 `meson`、`ninja` 和 MoltenVK，缺了就跳过这一步、给出 `brew install meson ninja molten-vk`，其余照常装好。
 
 **Windows 11（x64 或 ARM64），PowerShell**
 
@@ -25,7 +27,7 @@ irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1
 仓库还是私有的时候上面两个地址需要登录才能访问，这时改用已登录的 git 克隆后在仓库里运行同一个脚本：
 
 ```bash
-git clone https://github.com/LexZeon/peregrine.git && sh peregrine/scripts/install.sh --edition all --with-image
+git clone https://github.com/LexZeon/peregrine.git && sh peregrine/scripts/install.sh --edition all --with-image --with-gpu
 ```
 
 ```powershell
@@ -64,6 +66,7 @@ peregrine doctor --json
 ```
 
 `available` 为 `true` 表示这台机器可以运行虚拟机；为 `false` 时 `fix` 字段是修复方法。
+`gpu.usable` 为 `true` 表示安卓会用显卡渲染；为 `false` 时会用软件渲染（能用，但游戏跑不动），`gpu.fix` 是补法。
 
 ## 启动和操作安卓
 
@@ -108,8 +111,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 
 图形渲染：`boot` 和 `peregrine-player` 默认 `--gpu auto`，找得到 gfxstream 的库（`libgfxstream_backend`，放在
 `peregrine` 旁边或用 `PEREGRINE_GFXSTREAM_LIB` 指定）就用电脑的显卡，否则用软件渲染；`--gpu gfxstream` 要求必须用显卡，
-`--gpu software` 强制软件渲染。实际用的是哪种看 `info` 的 `gpu` 字段。目前只有 macOS 能用显卡，库要自己构建，
-步骤见 [docs/research/gpu.md](docs/research/gpu.md)。
+`--gpu software` 强制软件渲染。实际用的是哪种看 `info` 的 `gpu` 字段。目前只有 macOS 能用显卡，库由安装脚本的
+`--with-gpu` 构建，细节见 [docs/research/gpu.md](docs/research/gpu.md)。
 
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到

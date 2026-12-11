@@ -275,6 +275,49 @@ fn init(options: &Options) -> Result<Renderer, String> {
 
 /// macOS 上替 gfxstream 选主机 Vulkan 的实现（用户自己设了就不动）：
 /// 先找和可执行文件放在一起的，再找 Homebrew 装的 MoltenVK。
+/// 主机的 Vulkan 驱动。macOS 上是 MoltenVK：依次找 peregrine 旁边、Homebrew 的两个位置，
+/// 用户用 `ANDROID_EMU_VK_LOADER_PATH` 指定了的以它为准。其它系统由 gfxstream 自己找系统的 Vulkan。
+pub fn vulkan_driver() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ANDROID_EMU_VK_LOADER_PATH") {
+        return Some(PathBuf::from(path));
+    }
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    exe_dir
+        .iter()
+        .map(|d| d.join("libMoltenVK.dylib"))
+        .chain(["/opt/homebrew/lib/libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib"].map(PathBuf::from))
+        .find(|p| p.exists())
+}
+
+/// 不初始化渲染器，只看用显卡渲染要的文件在不在（给 `doctor` 用）。
+pub struct Probe {
+    pub library: PathBuf,
+    pub library_found: bool,
+    /// macOS 上找到的 MoltenVK；别的系统是 None（交给 gfxstream 找系统的 Vulkan）。
+    pub vulkan: Option<PathBuf>,
+    /// 缺东西时怎么补；齐了是 None。
+    pub fix: Option<&'static str>,
+}
+
+pub fn probe() -> Probe {
+    let library = default_library();
+    let library_found = library.is_file();
+    let vulkan = vulkan_driver();
+    let fix = if cfg!(not(target_os = "macos")) {
+        Some("这个平台上还没接显卡渲染，目前用软件渲染")
+    } else if !library_found {
+        Some("没有 gfxstream 的库：重新运行安装脚本并加 --with-gpu（需要 brew install meson ninja molten-vk）")
+    } else if vulkan.is_none() {
+        Some("没有找到 MoltenVK：brew install molten-vk")
+    } else {
+        None
+    };
+    Probe { library, library_found, vulkan, fix }
+}
+
 fn prepare_vulkan_env() {
     #[cfg(target_os = "macos")]
     {
@@ -284,12 +327,7 @@ fn prepare_vulkan_env() {
                 std::env::set_var(key, value);
             }
         };
-        let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-        let candidates = exe_dir
-            .iter()
-            .map(|d| d.join("libMoltenVK.dylib"))
-            .chain(["/opt/homebrew/lib/libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib"].map(PathBuf::from));
-        if let Some(found) = candidates.into_iter().find(|p| p.exists()) {
+        if let Some(found) = vulkan_driver() {
             set_default("ANDROID_EMU_VK_LOADER_PATH", found.as_os_str());
         }
         // MoltenVK 默认用 Metal 参数缓冲区，gfxstream 的合成着色器在它上面转换失败（上游 CI 也这么关）。

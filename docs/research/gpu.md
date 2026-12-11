@@ -21,8 +21,12 @@ SurfaceFlinger、开机动画、系统界面也都跑在主机 GPU 上（`dumpsy
 
 ## 怎么用
 
+安装脚本加 `--with-gpu` 就全做好了（`brew install meson ninja molten-vk` 之后，约多半分钟），`peregrine doctor`
+里「显卡渲染」一行说明能不能用。手工做的话：
+
 1. 装 MoltenVK（Apache-2.0）：`brew install molten-vk`。
-2. 构建 gfxstream 的主机库（上游 https://github.com/google/gfxstream，19 秒）：
+2. 构建 gfxstream 的主机库（上游 https://github.com/google/gfxstream，19 秒；安装脚本固定用测过的
+   `603c844ab8330772e43a0fdb8b19d56888aeb16c`）：
 
    ```bash
    git clone --depth 1 https://github.com/google/gfxstream && cd gfxstream
@@ -72,8 +76,8 @@ gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、
   通过 Vulkan 1.4 一致性测试）。gfxstream 用 `ANDROID_EMU_VK_ICD=kosmickrisp` 切换，要再测一遍。
 - **GLES 直通**：现在客户机 GLES 是 ANGLE 翻成 Vulkan。capset 8（gfxstream-gles）+ 主机 ANGLE 是另一条路，等有游戏
   在 ANGLE 上出问题再做。
-- **打包**：安装脚本还不带 gfxstream 和 MoltenVK。要么安装时构建（需要 meson、ninja），要么随发行版放预编译的 dylib；
-  gfxstream 的 `third_party/` 的许可要逐个核对。
+- **打包**：安装脚本的 `--with-gpu` 现在是在用户机器上构建（要 meson、ninja、MoltenVK）。以后发版时放预编译的
+  dylib（连 MoltenVK 一起放在 peregrine 旁边），就不用装这些了；那之前要逐个核对 gfxstream `third_party/` 的许可。
 - **Windows**：`gfxstream.rs` 的动态库加载在非 unix 上是空的。要做：`LoadLibrary`、按上游的 CMake + ClangCL 构建
   （官方只写了 x64，ARM64 未核实）、核对 WHPX 的物理地址宽度够不够放 `0x8_0000_0000` 起 8 GiB 的窗口。
 - **游戏实测**：Vulkan 帧率测试、真实游戏；设备复位、渲染器出错时的恢复。
