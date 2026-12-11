@@ -36,7 +36,7 @@ echo host=%COMPUTERNAME% arch=%PROCESSOR_ARCHITECTURE% started=%DATE% %TIME%
 git log --oneline -1
 rustc -vV
 powershell -NoProfile -Command "$c=Get-CimInstance Win32_Processor; 'cpu=' + $c.Name + ' cores=' + $c.NumberOfCores + ' mhz=' + $c.CurrentClockSpeed + '/' + $c.MaxClockSpeed; $b=Get-CimInstance Win32_Battery; if ($b) { 'battery_status=' + $b.BatteryStatus + ' (2 = on AC power) charge=' + $b.EstimatedChargeRemaining } else { 'battery=none' }; powercfg /getactivescheme; 'overlay=' + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue).ActiveOverlayAcPowerScheme"
-for /f "delims=" %%f in ('dir /s /b "%ProgramFiles(x86)%\Windows Kits\10\Include\WinHvPlatform*.h" 2^>nul') do findstr /n /c:"AdviseGpaRange" "%%f"
+for /f "delims=" %%f in ('dir /s /b "%ProgramFiles(x86)%\Windows Kits\10\Include\WinHvPlatform*.h" 2^>nul') do findstr /n /c:"AdviseGpaRange" /c:"Doorbell" /c:"NotificationPort" "%%f"
 echo == cargo build --release
 cargo build --release
 echo BUILD_EXIT=%ERRORLEVEL%
