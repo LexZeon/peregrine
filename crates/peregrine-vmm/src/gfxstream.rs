@@ -12,6 +12,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// 和 C 的 `struct iovec` 布局相同（unix 上就是它；Windows 上头文件自己定义了同样的结构）。
@@ -80,6 +81,8 @@ pub const RENDERER_USE_EGL: u64 = 1 << 0;
 pub const RENDERER_USE_SURFACELESS: u64 = 1 << 3;
 pub const RENDERER_USE_GLES: u64 = 1 << 4;
 pub const RENDERER_USE_VK: u64 = 1 << 5;
+/// 渲染器自己建 Vulkan 交换链，能直接画到窗口上（[`Renderer::attach_window`] 要它）。
+pub const RENDERER_VULKAN_NATIVE_SWAPCHAIN: u64 = 1 << 8;
 
 #[repr(C)]
 struct Command {
@@ -134,6 +137,24 @@ struct Api {
     context_create: unsafe extern "C" fn(u32, u32, *const c_char, u32) -> c_int,
     create_fence: unsafe extern "C" fn(*const Fence) -> c_int,
     resource_map_info: unsafe extern "C" fn(u32, *mut u32) -> c_int,
+    flush: unsafe extern "C" fn(u32),
+    setup_window: Option<SetupWindow>,
+    /// 我们给 gfxstream 打的补丁加的（scripts/gfxstream-patches）：多一个 dpr 参数。没打补丁的库没有它。
+    setup_window_with_dpr: Option<SetupWindowWithDpr>,
+}
+
+type SetupWindow = unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, i32);
+type SetupWindowWithDpr = unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, i32, f32);
+
+/// 渲染器直接画到窗口上时的位置：窗口内容区里的一块，单位是点（point），左上角为原点。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// 每点几个像素（Retina 屏是 2）。
+    pub scale: f32,
 }
 
 /// 已经初始化好的渲染器。
@@ -141,6 +162,10 @@ pub struct Renderer {
     api: Api,
     /// 库所在的路径（日志用）。
     pub path: PathBuf,
+    /// 已经把窗口交给渲染器（[`Renderer::attach_window`]），扫描输出由它直接画上去。
+    window: AtomicBool,
+    /// 初始化时开了 [`RENDERER_VULKAN_NATIVE_SWAPCHAIN`]。没开时往窗口上画会让 gfxstream 直接中止进程。
+    native_swapchain: bool,
 }
 
 /// 栅栏回调要找的人。渲染器是单例，回调也只有一个去处；设备每次激活时换成自己的。
@@ -205,10 +230,18 @@ pub fn exit(code: i32) -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    #[cfg(unix)]
     if RENDERER.get().is_some_and(|r| r.is_ok()) {
-        // SAFETY: _exit 只是结束进程，不碰任何 Rust 状态。
-        unsafe { libc::_exit(code) }
+        // SAFETY: 只是结束进程，不碰任何 Rust 状态。
+        #[cfg(unix)]
+        unsafe {
+            libc::_exit(code)
+        }
+        // ExitProcess 会让各个 DLL 跑卸载通知（C++ 静态析构就在那里），和 exit() 一样有问题。
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
     }
     std::process::exit(code)
 }
@@ -254,6 +287,12 @@ fn init(options: &Options) -> Result<Renderer, String> {
         context_create: sym!("stream_renderer_context_create"),
         create_fence: sym!("stream_renderer_create_fence"),
         resource_map_info: sym!("stream_renderer_resource_map_info"),
+        flush: sym!("stream_renderer_flush"),
+        setup_window: optional(lib, "gfxstream_backend_setup_window\0")
+            // SAFETY：签名照头文件抄的。
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, SetupWindow>(p) }),
+        setup_window_with_dpr: optional(lib, "gfxstream_backend_setup_window_with_dpr\0")
+            .map(|p| unsafe { std::mem::transmute::<*mut c_void, SetupWindowWithDpr>(p) }),
     };
     prepare_vulkan_env();
     let fence: FenceCallback = on_fence;
@@ -270,7 +309,13 @@ fn init(options: &Options) -> Result<Renderer, String> {
     if r != 0 {
         return Err(format!("stream_renderer_init 失败（{r}），详见 gfxstream 的日志"));
     }
-    Ok(Renderer { api, path })
+    let native_swapchain = options.flags & RENDERER_VULKAN_NATIVE_SWAPCHAIN != 0;
+    Ok(Renderer { api, path, window: AtomicBool::new(false), native_swapchain })
+}
+
+fn optional(lib: dynlib::Lib, name: &str) -> Option<*mut c_void> {
+    let p = dynlib::symbol(lib, name);
+    (!p.is_null()).then_some(p)
 }
 
 /// macOS 上替 gfxstream 选主机 Vulkan 的实现（用户自己设了就不动）：
@@ -497,6 +542,55 @@ impl Renderer {
     pub fn create_fence(&self, fence: &Fence) -> Result<(), Status> {
         ok(unsafe { (self.api.create_fence)(fence) })
     }
+
+    /// 把这个资源（扫描输出）直接画到 [`Renderer::attach_window`] 给的窗口上，全在 GPU 里做。
+    pub fn flush(&self, res: u32) {
+        unsafe { (self.api.flush)(res) }
+    }
+
+    /// 能不能直接画到窗口上（库里有没有那个接口）。
+    pub fn can_attach_window(&self) -> bool {
+        self.native_swapchain && (self.api.setup_window_with_dpr.is_some() || self.api.setup_window.is_some())
+    }
+
+    /// 让渲染器在 `native_window`（macOS 上是 `NSWindow*`）里放一个子视图，扫描输出直接画上去；
+    /// 已经放过的话按新的位置挪过去。`fb_width` × `fb_height` 是客户机屏幕的大小。
+    /// 挂不上（见 [`Renderer::can_attach_window`]）返回 `None`；否则返回 dpr 是否生效
+    /// （没打补丁的库只能按每点一个像素画，Retina 屏上会糊一点）。
+    ///
+    /// # Safety
+    /// `native_window` 必须是活着的窗口；只能在界面线程（macOS 的主线程）上调用。
+    pub unsafe fn attach_window(
+        &self,
+        native_window: *mut c_void,
+        at: WindowRect,
+        fb_width: u32,
+        fb_height: u32,
+    ) -> Option<bool> {
+        if !self.can_attach_window() {
+            return None;
+        }
+        let (fw, fh) = (fb_width as i32, fb_height as i32);
+        let exact = if let Some(f) = self.api.setup_window_with_dpr {
+            f(native_window, at.x, at.y, at.width, at.height, fw, fh, at.scale);
+            true
+        } else {
+            let f = self.api.setup_window?;
+            f(native_window, at.x, at.y, at.width, at.height, fw, fh);
+            at.scale == 1.0
+        };
+        self.window.store(true, Ordering::Release);
+        Some(exact)
+    }
+
+    pub fn window_attached(&self) -> bool {
+        self.window.load(Ordering::Acquire)
+    }
+}
+
+/// 已经初始化好的渲染器（没初始化过返回 None）。
+pub fn current() -> Option<&'static Renderer> {
+    RENDERER.get().and_then(|r| r.as_ref().ok())
 }
 
 /// 动态库加载。库一旦加载就不卸载（渲染器活到进程结束）。
@@ -529,12 +623,35 @@ mod dynlib {
         unsafe { libc::dlsym(lib.0, name.as_ptr().cast()) }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn open(path: &Path) -> Result<Lib, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{
+            LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        };
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // 它依赖的 DLL 只从它自己所在的目录和系统目录找，不从当前目录找（防 DLL 劫持）。
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(Lib(handle))
+    }
+
+    #[cfg(windows)]
+    pub fn symbol(lib: Lib, name: &str) -> *mut c_void {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        unsafe { GetProcAddress(lib.0, name.as_ptr()) }.map_or(std::ptr::null_mut(), |f| f as *mut c_void)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn open(_path: &Path) -> Result<Lib, String> {
         Err("这个平台上还没接 gfxstream".into())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn symbol(_lib: Lib, _name: &str) -> *mut c_void {
         std::ptr::null_mut()
     }

@@ -373,7 +373,8 @@ mod server {
             }
             Request::Screenshot => {
                 let (width, height, blob) = {
-                    let frame = t.display.frame();
+                    // 显卡渲染时像素是按需读的：这里让显卡侧读一次最新的。
+                    let frame = t.display.fresh_frame(std::time::Duration::from_secs(1));
                     let mut blob = Vec::with_capacity(frame.pixels.len() * 4);
                     for pixel in &frame.pixels {
                         blob.extend_from_slice(&pixel.to_le_bytes());

@@ -114,6 +114,9 @@ pub struct AndroidConfig {
     pub extra_cmdline: String,
     /// 安卓的图形怎么渲染。
     pub gpu: GpuMode,
+    /// 有窗口要显示画面（播放器）：主机 GPU 渲染时让渲染器准备好直接画到窗口上，
+    /// 画面不用每帧从显存读回再由 CPU 拷到窗口。
+    pub gpu_window: bool,
 }
 
 /// 安卓的图形渲染方式。
@@ -157,6 +160,7 @@ impl AndroidConfig {
             bootconfig: Vec::new(),
             extra_cmdline: String::new(),
             gpu: GpuMode::Auto,
+            gpu_window: false,
         }
     }
 }
@@ -282,7 +286,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     let renderer = |library: Option<PathBuf>| {
         gfxstream::renderer(&gfxstream::Options {
             library,
-            flags: gfxstream::RENDERER_USE_VK,
+            flags: gfxstream::RENDERER_USE_VK
+                | if config.gpu_window { gfxstream::RENDERER_VULKAN_NATIVE_SWAPCHAIN } else { 0 },
             width: config.width,
             height: config.height,
         })
@@ -331,6 +336,9 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     let (vsock_device, vsock) = Vsock::new(GUEST_CID);
 
     let gpu = if accel.is_some() { "gfxstream" } else { "software" };
+    // 显卡渲染时没人每帧要像素：画面要么由 GPU 直接画到窗口上（播放器），要么根本没人看（命令行），
+    // 截图时再从显存读一次。窗口要靠 CPU 画画面的话由界面自己改回来。
+    display.set_pixels_on_demand(accel.is_some());
     let mut devices: Vec<(u8, Box<dyn VirtioDevice>)> = vec![
         (SLOT_DISK, Box::new(Blk::new(plan.disk.clone(), "peregrine-system"))),
         (

@@ -19,6 +19,17 @@ SurfaceFlinger 和显示。`GL_RENDERER` 分别是 `ANGLE (Google, Vulkan 1.3.0 
 `ANGLE (Apple, Vulkan 1.4.357 (Virtio-GPU GFXStream (Apple M2 Max) …), gfxstream (MoltenVK)-26.2.99)`。
 SurfaceFlinger、开机动画、系统界面也都跑在主机 GPU 上（`dumpsys SurfaceFlinger` 的 GLES 一行同上）。
 
+画面怎么上屏（1080×2400，开机后连续 10 秒开关应用列表，两轮）：
+
+| 显示路径 | 播放器进程 CPU（含 vCPU） | 每帧的额外工作 |
+|---|---|---|
+| CPU 拷贝（`--copy-frames`，以前的做法） | 58%、64% 个核 | 显存读回 10 MiB → CPU 缩放进窗口缓冲 → 系统合成 |
+| GPU 直接画（现在的默认） | 43%、47% 个核 | 无：gfxstream 用 Vulkan 交换链直接贴到窗口的 Metal 层 |
+
+720×1280 时读回一帧平均 1.0–1.1 毫秒（GPU 线程上），1080×2400 约 3 毫秒，120 Hz 下就是帧时间的三分之一多。
+命令行（`peregrine boot`，没有窗口）也不再每帧读回：截图时才读，`bench` 量到的触摸到新画面 21.4 毫秒、截图 1.23 毫秒，
+和以前一样。
+
 ## 怎么用
 
 安装脚本加 `--with-gpu` 就全做好了（`brew install meson ninja molten-vk` 之后，约多半分钟），`peregrine doctor`
@@ -43,6 +54,10 @@ SurfaceFlinger、开机动画、系统界面也都跑在主机 GPU 上（`dumpsy
 旁边、`/opt/homebrew/lib`、`/usr/local/lib`）；`MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`，不设的话 gfxstream 合成器的
 SPIR-V 转 Metal 着色器时失败（"Argument buffer resource base type could not be determined"）。用户自己设了的不覆盖。
 
+播放器默认让 gfxstream 直接把画面画到窗口上。显示有问题时加 `--copy-frames` 换回 CPU 拷贝（慢一些，但只依赖读回）。
+安装脚本构建的 gfxstream 打了 `scripts/gfxstream-patches/` 里的两个小补丁（按屏幕缩放比例出像素、不抢窗口焦点）；
+手工构建没打补丁的库也能直接画，只是 Retina 屏上按每点一个像素画，会糊一点。
+
 ## 实现
 
 客户机这边什么都不用改：镜像里的 pastel APEX（`/apex/com.google.cf.vulkan/lib64/hw/`）同时带着 `vulkan.pastel.so` 和
@@ -63,7 +78,15 @@ gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、
 - **blob 映射**：gfxstream 按主机页（16 KiB）对齐 blob，并在 capset 里告诉客户机；客户机按 blob 大小依次分配共享内存区里
   的偏移，所以都对得上。一次开机实测 34 次映射（大多 1 MiB 左右），全部 16 KiB 对齐，没有一次要退回。没对齐的话我们
   拒绝这次映射并打警告（不做拷贝兜底）。
-- **显示**：扫描输出的资源每次 flush 时用 `transfer_read` 读回到 `Display`（扫描输出就是整个资源时直接读进帧缓冲，不经过中间缓冲）。
+- **显示**：显卡渲染时 `Display` 改成「像素按需取」：客户机 flush 扫描输出时只把帧标成过期、代数加一（等新画面的人照样
+  被叫醒），不读回。要像素的人（截图、`--copy-frames` 的窗口）调用 `snapshot` / `fresh_frame`：叫醒 GPU 线程整屏
+  `transfer_read` 一次，等它读完（最多 1 秒，等不到就给手上最新的）。
+- **直接画到窗口**（`peregrine-player`）：初始化渲染器时带 `VULKAN_NATIVE_SWAPCHAIN` 标志（gfxstream 才会建
+  `DisplayVk`；不带的话往窗口上画会直接中止进程）。窗口建好、大小或缩放比例变了时，在界面线程上调用
+  `gfxstream_backend_setup_window_with_dpr`（macOS 传 `NSWindow*`，用 Objective-C 运行时的 `[view window]` 取，
+  不引入绑定库；Windows 传 `HWND`），按保持宽高比居中的位置放子视图。之后每次 flush 调 `stream_renderer_flush`，
+  合成和上屏全在 GPU 上。挂不上（库太旧、没带标志）就退回 CPU 拷贝。四周留的边由 softbuffer 涂一次黑，之后窗口线程
+  每帧什么都不做。
 - **渲染器接口**（`gfxstream.rs`）：自己 dlopen `stream_renderer_*`，没有用 crates.io 上的 `rutabaga_gfx`。少一层、不受它
   的破坏性改动影响，编译时也不需要 gfxstream，库缺了只是退回软件渲染。
 - **退出**：用过 gfxstream 的进程用 `_exit` 结束（`gfxstream::exit`）。正常 `exit()` 析构 C++ 全局对象时，gfxstream
@@ -71,15 +94,15 @@ gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、
 
 ## 还没做的
 
-- **零拷贝显示**：现在每帧读回一次（1080p 约 8 MiB）。下一步把 gfxstream 的扫描输出纹理直接交给窗口的 Metal 层。
 - **KosmicKrisp**：MoltenVK 已被 Khronos 弃用（2026-11），macOS 26 以上推荐 KosmicKrisp（Mesa 的 Vulkan-on-Metal，
   通过 Vulkan 1.4 一致性测试）。gfxstream 用 `ANDROID_EMU_VK_ICD=kosmickrisp` 切换，要再测一遍。
 - **GLES 直通**：现在客户机 GLES 是 ANGLE 翻成 Vulkan。capset 8（gfxstream-gles）+ 主机 ANGLE 是另一条路，等有游戏
   在 ANGLE 上出问题再做。
 - **打包**：安装脚本的 `--with-gpu` 现在是在用户机器上构建（要 meson、ninja、MoltenVK）。以后发版时放预编译的
   dylib（连 MoltenVK 一起放在 peregrine 旁边），就不用装这些了；那之前要逐个核对 gfxstream `third_party/` 的许可。
-- **Windows**：`gfxstream.rs` 的动态库加载在非 unix 上是空的。要做：`LoadLibrary`、按上游的 CMake + ClangCL 构建
-  （官方只写了 x64，ARM64 未核实）、核对 WHPX 的物理地址宽度够不够放 `0x8_0000_0000` 起 8 GiB 的窗口。
+- **Windows**：加载（`LoadLibraryExW`，依赖只从库目录和系统目录找）、退出（`TerminateProcess`，理由同 `_exit`）、
+  窗口（`HWND`）都写好了，还缺：按上游的 CMake + ClangCL 构建 `gfxstream_backend.dll`（官方只写了 x64，ARM64 未核实）、
+  核对 WHPX 的物理地址宽度够不够放 `0x8_0000_0000` 起 8 GiB 的窗口、在 Windows 的 Vulkan 驱动上实测。
 - **游戏实测**：Vulkan 帧率测试、真实游戏；设备复位、渲染器出错时的恢复。
 
 ## 调研时记下的（2026-12）

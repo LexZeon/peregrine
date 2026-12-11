@@ -1,0 +1,13 @@
+diff --git a/host/native_window/native_sub_window_cocoa.mm b/host/native_window/native_sub_window_cocoa.mm
+index 583d060..585e8e2 100644
+--- a/host/native_window/native_sub_window_cocoa.mm
++++ b/host/native_window/native_sub_window_cocoa.mm
+@@ -99,7 +99,7 @@ EGLNativeWindowType createSubWindow(FBNativeWindowType p_window, int x, int y, i
+     }
+     [glView setWantsLayer:YES];
+     [[win contentView] addSubview:glView];
+-    [win makeKeyAndOrderFront:nil];
++    // The embedder owns the window: don't bring it to the front or take keyboard focus here.
+     if (hideWindow) {
+         [glView setHidden:YES];
+     }

@@ -14,6 +14,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::keys;
@@ -39,6 +40,8 @@ pub struct Session {
     pub touch: Arc<Mutex<TouchScreen>>,
     pub keyboard: Arc<Keyboard>,
     pub profile: Profile,
+    /// 安卓用的是显卡渲染（gfxstream）：试着让渲染器直接画到窗口上，画面不经过 CPU。
+    pub gpu_direct: bool,
     /// 关窗口时调用，用来停掉虚拟机。
     pub on_close: Box<dyn FnMut()>,
 }
@@ -58,12 +61,20 @@ struct App {
     last_tick: Instant,
     captured: bool,
     error: Option<String>,
+    /// 画面由渲染器直接画在窗口的子视图里。
+    direct: bool,
+    /// 上次按多大的窗口放子视图、涂边（物理像素）；没变就什么都不用做。
+    direct_size: Option<(u32, u32)>,
 }
 
 /// 运行窗口事件循环直到窗口关闭或虚拟机停机。`setup` 拿到的代理可以从别的线程往窗口发事件。
 pub fn run(session: Session, setup: impl FnOnce(EventLoopProxy<UserEvent>)) -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let redraw_pending = Arc::new(AtomicBool::new(false));
+    if !session.gpu_direct {
+        // 窗口靠 CPU 画画面：每帧都要像素。
+        session.display.set_pixels_on_demand(false);
+    }
 
     // 显卡线程每出一帧就通知窗口；窗口还没来得及画上一帧时不重复通知。
     let proxy = event_loop.create_proxy();
@@ -89,7 +100,10 @@ pub fn run(session: Session, setup: impl FnOnce(EventLoopProxy<UserEvent>)) -> R
         last_tick: Instant::now(),
         captured: false,
         error: None,
+        direct: false,
+        direct_size: None,
     };
+    app.direct = app.session.gpu_direct;
     event_loop.run_app(&mut app)?;
     match app.error {
         Some(e) => Err(anyhow!(e)),
@@ -125,6 +139,27 @@ impl App {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         if surface.resize(w, h).is_err() {
             return;
+        }
+        if self.direct {
+            let display = (self.session.display.width(), self.session.display.height());
+            self.viewport = Viewport::fit(display, (size.width, size.height));
+            if self.direct_size == Some((size.width, size.height)) {
+                return;
+            }
+            if attach_gpu_window(window, self.viewport, display) {
+                // 子视图盖住画面那一块，四周留的边涂黑。
+                if let Ok(mut buffer) = surface.buffer_mut() {
+                    buffer.fill(0);
+                    let _ = buffer.present();
+                }
+                static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+                ANNOUNCED.call_once(|| log::info!("画面由 GPU 直接画到窗口上（不经过 CPU 拷贝）"));
+                self.direct_size = Some((size.width, size.height));
+                return;
+            }
+            log::warn!("渲染器没法直接画到这个窗口上，改用 CPU 把画面拷到窗口");
+            self.direct = false;
+            self.session.display.set_pixels_on_demand(false);
         }
         let Ok(mut buffer) = surface.buffer_mut() else { return };
         {
@@ -205,6 +240,57 @@ impl App {
     }
 }
 
+/// 让渲染器在窗口里画面那一块（`viewport`，物理像素）放一个子视图直接画上去。
+fn attach_gpu_window(window: &Window, viewport: Viewport, display: (u32, u32)) -> bool {
+    let Some(renderer) = peregrine_vmm::gfxstream::current() else { return false };
+    let Some(native) = native_window(window) else { return false };
+    // macOS 按点（point）摆子视图、按 dpr 出像素；Windows 的子窗口直接按物理像素建。
+    let scale = if cfg!(target_os = "macos") { window.scale_factor() } else { 1.0 };
+    let to = |v: u32| (v as f64 / scale).round() as i32;
+    let at = peregrine_vmm::gfxstream::WindowRect {
+        x: to(viewport.x),
+        y: to(viewport.y),
+        width: to(viewport.width).max(1),
+        height: to(viewport.height).max(1),
+        scale: scale as f32,
+    };
+    // SAFETY：窗口活着（self.window 持有它），这里是事件循环所在的界面线程。
+    let Some(exact) = (unsafe { renderer.attach_window(native, at, display.0, display.1) }) else { return false };
+    if !exact {
+        log::info!(
+            "这个 gfxstream 库不支持按屏幕缩放比例画（没打 scripts/gfxstream-patches 的补丁），高分屏上会糊一点"
+        );
+    }
+    true
+}
+
+/// 渲染器要的原生窗口：macOS 上是 `NSWindow*`，Windows 上是 `HWND`。
+fn native_window(window: &Window) -> Option<*mut std::ffi::c_void> {
+    match window.window_handle().ok()?.as_raw() {
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(h) => unsafe { ns_window_of(h.ns_view.as_ptr()) },
+        #[cfg(windows)]
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    }
+}
+
+/// `[view window]`。不为这一个调用引入 Objective-C 的绑定库，直接走运行时。
+#[cfg(target_os = "macos")]
+unsafe fn ns_window_of(view: *mut std::ffi::c_void) -> Option<*mut std::ffi::c_void> {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "objc")]
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    // arm64 上 objc_msgSend 要按被调方法的真实签名调用。
+    let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+    let window = send(view, sel_registerName(c"window".as_ptr()));
+    (!window.is_null()).then_some(window)
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
@@ -239,6 +325,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.render(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                // 挪到缩放比例不同的屏幕上时像素尺寸可能没变，但子视图要按新的比例重新摆。
+                if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                    self.direct_size = None;
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

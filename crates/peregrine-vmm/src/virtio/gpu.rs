@@ -263,6 +263,8 @@ struct Accel3d {
     parked: Vec<Parked>,
     /// 显示 3D 资源时的中转缓冲（资源和屏幕一样大时直接读进显示帧，用不着它）。
     staging: Vec<u32>,
+    /// 显示花的时间：(次数, 总纳秒, 其中 blob 的次数)，攒够一批打一条 debug 日志。
+    present_stats: (u32, u64, u32),
 }
 
 // Iovec 里是客户机内存的指针，State 持有的 GuestMemory 句柄保证它们一直有效。
@@ -355,6 +357,7 @@ impl VirtioDevice for Gpu {
                 signaled: HashMap::new(),
                 parked: Vec::new(),
                 staging: Vec::new(),
+                present_stats: (0, 0, 0),
             }
         });
         let state = State {
@@ -372,6 +375,9 @@ impl VirtioDevice for Gpu {
         self.worker = Worker::spawn("virtio-gpu", move |stop, wake| run(state, control, cursor, &irq, stop, wake));
         if let Some(w) = &self.worker {
             fences.attach(w.signal().clone());
+            // 有人要最新像素（截图）时叫醒工作线程去读。
+            let wake = w.signal().clone();
+            self.display.set_refresher(move || wake.signal());
         }
     }
 
@@ -440,6 +446,9 @@ fn run(mut state: State, mut control: Queue, mut cursor: Queue, irq: &VirtioIrq,
                 }
             }
         }
+        if state.display.take_wanted() {
+            state.refresh_display();
+        }
         // 光标命令不需要回应内容。安卓不用硬件光标，这里只把缓冲区还回去。
         while let Ok(true) = cursor.pop(&mem, &mut chain) {
             if cursor.push_used(&mem, chain.head, 0).is_err() {
@@ -482,6 +491,14 @@ fn fits(r: &Rect, width: u32, height: u32) -> bool {
 }
 
 impl State {
+    /// 有人要最新像素：把当前 3D 扫描输出整屏读回来。没有 3D 扫描输出时手上的就是最新的。
+    fn refresh_display(&mut self) {
+        if let (Some(sc), Some(accel)) = (&self.scanout3d, &mut self.accel) {
+            present_3d(&self.display, accel, sc, sc.view);
+        }
+        // 读成功时已经是最新的了；读不了（资源没了、格式不认）也别让截图干等。
+        self.display.mark_fresh();
+    }
     /// 处理一条控制命令，返回写进回应缓冲区的字节数，以及（带栅栏、交给了渲染器时）要等的栅栏。
     fn handle(&mut self, chain: &Chain) -> (u32, Option<(Timeline, u64)>) {
         let mut request = std::mem::take(&mut self.request);
@@ -1036,7 +1053,30 @@ impl State {
                     return None;
                 }
                 if let Some(sc) = self.scanout3d.as_ref().filter(|s| s.id == res) {
+                    // 窗口交给了渲染器：画面在 GPU 里直接贴上去，不经过 CPU。
+                    if sc.blob.is_none() && accel.accel.renderer.window_attached() {
+                        accel.accel.renderer.flush(res);
+                    }
+                    // 没人每帧要像素（没有窗口，或者窗口由 GPU 直接画）：只记下画面变了，截图时再读。
+                    if self.display.pixels_on_demand() {
+                        self.display.mark_stale();
+                        return Some(RESP_OK_NODATA);
+                    }
+                    let started = std::time::Instant::now();
                     present_3d(&self.display, accel, sc, rect);
+                    let s = &mut accel.present_stats;
+                    *s = (s.0 + 1, s.1 + started.elapsed().as_nanos() as u64, s.2 + sc.blob.is_some() as u32);
+                    if s.0 == 120 {
+                        log::debug!(
+                            "virtio-gpu: 最近 {} 次显示平均每次 {:.0} 微秒（其中 blob {} 次），{}×{}",
+                            s.0,
+                            s.1 as f64 / s.0 as f64 / 1e3,
+                            s.2,
+                            sc.view.width,
+                            sc.view.height
+                        );
+                        *s = (0, 0, 0);
+                    }
                 }
                 RESP_OK_NODATA
             }

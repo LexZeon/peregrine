@@ -107,6 +107,12 @@ build_gfxstream() {
     [ -d "$gsrc/.git" ] || git -C "$gsrc" init --quiet || return 1
     git -C "$gsrc" fetch --quiet --depth 1 "$GFXSTREAM_REPO" "$GFXSTREAM_REF" || return 1
     git -C "$gsrc" checkout --quiet --force FETCH_HEAD || return 1
+    # 我们的补丁（按屏幕缩放比例直接画到窗口上等），见 scripts/gfxstream-patches。
+    # 上面的 checkout --force 已经把上次打过的还原了，这里每次重新打。
+    for patch in "$SRC"/scripts/gfxstream-patches/*.patch; do
+        [ -f "$patch" ] || continue
+        git -C "$gsrc" apply "$patch" || { printf '打补丁 %s 失败\n' "$(basename "$patch")" >&2; return 1; }
+    done
     say "编译 gfxstream（约半分钟）"
     if [ ! -f "$gsrc/build-host/build.ninja" ]; then
         # 上次配置到一半失败留下的目录先删掉，meson 不接着用半截的构建目录。

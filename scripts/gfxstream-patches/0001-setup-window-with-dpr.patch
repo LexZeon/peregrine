@@ -1,0 +1,73 @@
+diff --git a/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h b/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
+index 06ffedc..28ba299 100644
+--- a/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
++++ b/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
+@@ -59,6 +59,11 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
+                                               int32_t window_height, int32_t fb_width,
+                                               int32_t fb_height);
+ 
++VG_EXPORT void gfxstream_backend_setup_window_with_dpr(void* native_window_handle,
++                                                       int32_t window_x, int32_t window_y,
++                                                       int32_t window_width, int32_t window_height,
++                                                       int32_t fb_width, int32_t fb_height, float dpr);
++
+ VG_EXPORT void gfxstream_backend_set_screen_mask(int width, int height, const uint8_t* rgbaData);
+ 
+ VG_EXPORT void gfxstream_backend_set_screen_background(int width, int height,
+diff --git a/host/virtio_gpu_frontend.cpp b/host/virtio_gpu_frontend.cpp
+index 9dd5f9f..887bd92 100644
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -997,7 +997,8 @@ int VirtioGpuFrontend::destroyVirtioGpuObjects() {
+ 
+ void VirtioGpuFrontend::setupWindow(void* nativeWindowHandle, int32_t windowX, int32_t windowY,
+                                     int32_t windowWidth, int32_t windowHeight,
+-                                    int32_t framebufferWidth, int32_t framebufferHeight) {
++                                    int32_t framebufferWidth, int32_t framebufferHeight,
++                                    float dpr) {
+     if (!mRenderer) {
+         GFXSTREAM_ERROR("Failed to setup window: renderer not available.");
+         return;
+@@ -1006,7 +1007,7 @@ void VirtioGpuFrontend::setupWindow(void* nativeWindowHandle, int32_t windowX, i
+     bool success = mRenderer->showOpenGLSubwindow((FBNativeWindowType)(uintptr_t)nativeWindowHandle,
+                                                   windowX, windowY, windowWidth, windowHeight,
+                                                   framebufferWidth, framebufferHeight,
+-                                                  /*dpr=*/1.0f,
++                                                  dpr,
+                                                   /*rotation=*/0,
+                                                   /*deleteExisting=*/false,
+                                                   /*hideWindow=*/false);
+diff --git a/host/virtio_gpu_frontend.h b/host/virtio_gpu_frontend.h
+index bd99c3f..dcefc35 100644
+--- a/host/virtio_gpu_frontend.h
++++ b/host/virtio_gpu_frontend.h
+@@ -110,7 +110,7 @@ class VirtioGpuFrontend {
+ 
+     void setupWindow(void* nativeWindowHandle, int32_t windowX, int32_t windowY,
+                      int32_t windowWidth, int32_t windowHeight, int32_t framebufferWidth,
+-                     int32_t framebufferHeight);
++                     int32_t framebufferHeight, float dpr = 1.0f);
+ 
+     void setScreenMask(int width, int height, const uint8_t* rgbaData);
+     void setScreenBackground(int width, int height, const uint8_t* rgbaData);
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+index fc6ddf2..4867cff 100644
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -915,6 +915,16 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
+                                window_height, fb_width, fb_height);
+ }
+ 
++// Same as gfxstream_backend_setup_window, but with the window's device pixel ratio, so that the
++// sub-window renders at full resolution on high-DPI screens (window_* are in points).
++VG_EXPORT void gfxstream_backend_setup_window_with_dpr(void* native_window_handle, int32_t window_x,
++                                                       int32_t window_y, int32_t window_width,
++                                                       int32_t window_height, int32_t fb_width,
++                                                       int32_t fb_height, float dpr) {
++    sFrontend()->setupWindow(native_window_handle, window_x, window_y, window_width,
++                             window_height, fb_width, fb_height, dpr);
++}
++
+ VG_EXPORT void stream_renderer_teardown() {
+     GFXSTREAM_INFO("Gfxstream shutting down.");
+     sFrontend()->teardown();

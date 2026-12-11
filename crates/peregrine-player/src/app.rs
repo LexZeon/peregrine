@@ -58,6 +58,10 @@ struct Args {
     #[arg(long, default_value = "auto", value_parser = ["auto", "gfxstream", "software"])]
     gpu: String,
 
+    /// 用显卡渲染时也让 CPU 把每帧画面拷到窗口上，而不是由显卡直接画（排查显示问题用，会慢一些）
+    #[arg(long)]
+    copy_frames: bool,
+
     /// 运行这么多秒后把画面存成 PNG 并退出（自动化测试用）
     #[arg(long, requires = "screenshot")]
     exit_after: Option<u64>,
@@ -181,6 +185,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     config.refresh_hz = args.refresh;
     // 普通用户用不上串口里的 logcat，省下的陷出留给游戏。
     config.provision.serial_logcat = false;
+    config.gpu_window = !args.copy_frames;
     config.gpu = match args.gpu.as_str() {
         "gfxstream" => peregrine_runtime::GpuMode::Gfxstream { library: None },
         "software" => peregrine_runtime::GpuMode::Software,
@@ -302,6 +307,7 @@ fn run(args: Args) -> Result<()> {
         touch,
         keyboard,
         profile,
+        gpu_direct: !args.copy_frames && _android.as_ref().is_some_and(|vm| vm.gpu == "gfxstream"),
         // 关窗口不是拔电源：先让安卓把数据落盘。
         on_close: Box::new(move || peregrine_runtime::shutdown(&closer, adb)),
     };

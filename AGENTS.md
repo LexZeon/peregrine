@@ -112,7 +112,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 图形渲染：`boot` 和 `peregrine-player` 默认 `--gpu auto`，找得到 gfxstream 的库（`libgfxstream_backend`，放在
 `peregrine` 旁边或用 `PEREGRINE_GFXSTREAM_LIB` 指定）就用电脑的显卡，否则用软件渲染；`--gpu gfxstream` 要求必须用显卡，
 `--gpu software` 强制软件渲染。实际用的是哪种看 `info` 的 `gpu` 字段。目前只有 macOS 能用显卡，库由安装脚本的
-`--with-gpu` 构建，细节见 [docs/research/gpu.md](docs/research/gpu.md)。
+`--with-gpu` 构建，细节见 [docs/research/gpu.md](docs/research/gpu.md)。用显卡时播放器的画面由显卡直接画到窗口上；
+显示不对时给 `peregrine-player` 加 `--copy-frames` 换回由 CPU 拷贝画面。截图（`screenshot`、`--screenshot`）两种情况都能用。
 
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到
