@@ -1,3 +1,53 @@
+//! `peregrine`：给开发者和 agent 用的命令行。
+
+mod doctor;
+mod logger;
+#[cfg(target_arch = "aarch64")]
+mod run;
+mod term;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "peregrine", version, about = "Peregrine 安卓模拟器（开发者 / agent 命令行）")]
+struct Cli {
+    /// 输出更多日志（可重复：-v 信息，-vv 调试）
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 检查这台电脑能不能运行虚拟机
+    Doctor {
+        /// 以 JSON 输出，方便脚本和 agent 读取
+        #[arg(long)]
+        json: bool,
+    },
+    /// 直接启动一个 Linux 内核，串口接到当前终端（调试用）
+    #[cfg(target_arch = "aarch64")]
+    Run(run::RunArgs),
+}
+
 fn main() {
-    println!("peregrine: 命令行实现中");
+    let cli = Cli::parse();
+    logger::init(cli.verbose);
+    let result = match cli.command {
+        Command::Doctor { json } => doctor::run(json),
+        #[cfg(target_arch = "aarch64")]
+        Command::Run(args) => run::run(args),
+    };
+    let code = match result {
+        Ok(code) => code,
+        Err(e) => {
+            term::restore();
+            eprintln!("错误: {e:#}");
+            1
+        }
+    };
+    term::restore();
+    std::process::exit(code);
 }

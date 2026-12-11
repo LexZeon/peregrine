@@ -12,7 +12,6 @@ rust-version = "1.85"
 [workspace.dependencies]
 peregrine-hv = { path = "crates/peregrine-hv" }
 peregrine-vmm = { path = "crates/peregrine-vmm" }
-peregrine-keymap = { path = "crates/peregrine-keymap" }
 thiserror = "2"
 anyhow = "1"
 log = "0.4"

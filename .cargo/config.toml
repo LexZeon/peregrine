@@ -1,0 +1,3 @@
+# macOS 上运行前自动签名（见 scripts/macos-runner.sh）。
+[target.aarch64-apple-darwin]
+runner = "scripts/macos-runner.sh"
