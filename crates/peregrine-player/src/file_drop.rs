@@ -56,17 +56,166 @@ pub fn action_for(path: &Path) -> Action {
     Action::Push { dir: DOWNLOADS.into(), replace: false }
 }
 
+/// 拖着文件还没松手时的提示：松开后会怎样。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    pub kind: HintKind,
+    pub headline: String,
+    /// 文件名、大小这类补充，可以为空。
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintKind {
+    Install,
+    File,
+    /// 处理不了，松手也没用。
+    Refuse,
+}
+
+impl Hint {
+    /// 一行字的说法（标题栏）。
+    pub fn text(&self) -> String {
+        if self.detail.is_empty() {
+            self.headline.clone()
+        } else {
+            format!("{}：{}", self.headline, self.detail)
+        }
+    }
+}
+
+/// 拖着 `paths` 时该提示什么；`can_drop` 为假时这台虚拟机收不了文件（没开 adb）。
+pub fn hint(paths: &[PathBuf], can_drop: bool) -> Option<Hint> {
+    let refuse = |headline: String, detail: String| Hint { kind: HintKind::Refuse, headline, detail };
+    match paths {
+        [] => None,
+        _ if !can_drop => Some(refuse("这台虚拟机没开 adb，不能拖入文件".into(), String::new())),
+        [one] => {
+            let name = shorten(&file_name(one), 48);
+            let sized = || match std::fs::metadata(one) {
+                Ok(meta) => format!("{name} · {}", human_size(meta.len())),
+                Err(_) => name.clone(),
+            };
+            Some(match action_for(one) {
+                Action::Install => {
+                    Hint { kind: HintKind::Install, headline: "松开鼠标安装".into(), detail: sized() }
+                }
+                Action::Push { dir, .. } if dir != DOWNLOADS => Hint {
+                    kind: HintKind::File,
+                    headline: "松开鼠标放好游戏数据包".into(),
+                    detail: format!("{} → {}", sized(), dir.trim_start_matches("/sdcard/")),
+                },
+                Action::Push { .. } => {
+                    Hint {
+                        kind: HintKind::File, headline: "松开鼠标放进安卓的「下载」".into(), detail: sized()
+                    }
+                }
+                Action::Unsupported(why) => refuse(why, name),
+            })
+        }
+        many => {
+            let (mut packages, mut files, mut refused) = (0, 0, 0);
+            for path in many {
+                match action_for(path) {
+                    Action::Install => packages += 1,
+                    Action::Push { .. } => files += 1,
+                    Action::Unsupported(_) => refused += 1,
+                }
+            }
+            if packages + files == 0 {
+                return Some(refuse(format!("这 {} 个都处理不了", many.len()), "不支持拖入文件夹，请拖文件".into()));
+            }
+            let parts = [(packages, "个安装包直接安装"), (files, "个文件放进安卓"), (refused, "个处理不了，会跳过")];
+            let detail: Vec<String> =
+                parts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+            Some(Hint {
+                kind: if packages > 0 { HintKind::Install } else { HintKind::File },
+                headline: format!("松开鼠标处理这 {} 个", many.len()),
+                detail: detail.join("，"),
+            })
+        }
+    }
+}
+
+/// 太长的文件名从中间省略（最多 `max` 个字），留住开头和扩展名：版本号、`.apkm` 这些在两头。
+pub fn shorten(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max || max < 3 {
+        return name.to_string();
+    }
+    let tail = max / 3;
+    let head = max - tail - 1;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// 给窗口看的进度。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 给窗口看的进度：画面上的卡片按它画，标题栏上是 [`Status::text`]。
+#[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     /// 正在做，一直显示到下一条。
-    Busy(String),
+    Busy(Busy),
     /// 做完了（成功或失败），显示一会儿就消失。
-    Done(String),
+    Done(Done),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Busy {
+    /// 在做什么：「正在安装」「正在传进安卓」……
+    pub doing: &'static str,
+    /// 是安装包（否则是传进安卓的普通文件）。
+    pub package: bool,
+    pub name: String,
+    pub size: u64,
+    /// 做了多少（0 到 1）；`None` 是说不准还要多久（等安卓启动完、安卓在处理安装包）。
+    pub fraction: Option<f32>,
+    /// 后面还排着几个文件。
+    pub queued: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Done {
+    pub ok: bool,
+    /// 一句话的结果：「已安装」「没装上」「3 个文件都处理好了」……
+    pub headline: String,
+    /// 是哪个文件（一批的汇总时为空）。
+    pub name: String,
+    /// 补充：用时、失败的原因。
+    pub note: String,
+}
+
+impl Status {
+    /// 一行字的说法（标题栏、日志）。
+    pub fn text(&self) -> String {
+        match self {
+            Status::Busy(b) => {
+                let progress = b.fraction.map_or_else(|| "…".to_string(), |f| format!(" {}%", percent(f)));
+                let queued = if b.queued > 0 { format!("（后面还有 {} 个）", b.queued) } else { String::new() };
+                format!("{} {}（{}）{progress}{queued}", b.doing, b.name, human_size(b.size))
+            }
+            Status::Done(d) => {
+                let mut text = d.headline.clone();
+                if !d.name.is_empty() {
+                    text = format!("{text} {}", d.name);
+                }
+                match (d.note.is_empty(), d.ok) {
+                    (true, _) => text,
+                    (false, true) => format!("{text}（{}）", d.note),
+                    (false, false) => format!("{text}：{}", d.note),
+                }
+            }
+        }
+    }
+}
+
+/// 0 到 1 换成整数百分比（不到 100% 时不显示 100）。
+pub fn percent(fraction: f32) -> u32 {
+    ((fraction.clamp(0.0, 1.0) * 100.0) as u32).min(if fraction < 1.0 { 99 } else { 100 })
 }
 
 /// 见模块说明。丢掉时后台线程做完手上的这个文件后退出。
@@ -80,9 +229,10 @@ impl Dropper {
         let (tx, rx) = mpsc::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let counter = pending.clone();
+        let reporter = Reporter { pending: counter, report: Box::new(report) };
         let spawned = std::thread::Builder::new()
             .name("drop".into())
-            .spawn(move || Worker { addr: adb, adb: None, pending: counter, report: Box::new(report) }.run(rx));
+            .spawn(move || Worker { addr: adb, adb: None, reporter }.run(rx));
         if let Err(e) = spawned {
             log::warn!("拖入文件的后台线程没建起来：{e}");
         }
@@ -100,8 +250,21 @@ impl Dropper {
 struct Worker {
     addr: SocketAddr,
     adb: Option<Adb>,
+    reporter: Reporter,
+}
+
+/// 往窗口报进度。
+struct Reporter {
+    /// 还没做完的文件数（包括手上这个）。
     pending: Arc<AtomicUsize>,
     report: Box<dyn Fn(Status) + Send>,
+}
+
+impl Reporter {
+    fn busy(&self, doing: &'static str, package: bool, name: &str, size: u64, fraction: Option<f32>) {
+        let queued = self.pending.load(Ordering::Acquire).saturating_sub(1);
+        (self.report)(Status::Busy(Busy { doing, package, name: name.to_string(), size, fraction, queued }));
+    }
 }
 
 /// 一批（连着拖进来、中间没断过）文件的结果，批里不止一个时最后汇总一次。
@@ -111,38 +274,55 @@ struct Batch {
     failed: Vec<String>,
 }
 
+fn seconds(started: Instant) -> String {
+    format!("用时 {:.1} 秒", started.elapsed().as_secs_f64())
+}
+
 impl Worker {
     fn run(mut self, rx: mpsc::Receiver<PathBuf>) {
         let mut batch = Batch::default();
         while let Ok(path) = rx.recv() {
             let name = file_name(&path);
-            let result = self.handle(&path, &name);
-            let left = self.pending.fetch_sub(1, Ordering::AcqRel) - 1;
+            let done = self.handle(&path, &name);
+            let left = self.reporter.pending.fetch_sub(1, Ordering::AcqRel) - 1;
             batch.done += 1;
-            let message = match result {
-                Ok(message) => message,
-                Err(why) => {
-                    log::warn!("拖入的 {}：{why}", path.display());
-                    batch.failed.push(format!("{name}：{why}"));
-                    format!("{name} 没成功：{why}")
-                }
-            };
+            if !done.ok {
+                log::warn!("拖入的 {}：{}", path.display(), done.note);
+                batch.failed.push(format!("{name}：{}", done.note));
+            }
             if left > 0 {
-                (self.report)(Status::Busy(format!("{message}（后面还有 {left} 个）")));
+                // 下一个文件马上会报它自己的进度。
                 continue;
             }
             let summary = match (batch.done, batch.failed.len()) {
-                (1, _) => message,
-                (n, 0) => format!("{n} 个文件都处理好了"),
-                (n, failed) => format!("{n} 个文件，{failed} 个没成功（{}）", batch.failed.join("；")),
+                (1, _) => done,
+                (n, 0) => Done { ok: true, headline: format!("{n} 个文件都处理好了"), ..Done::default() },
+                (n, failed) => Done {
+                    ok: false,
+                    headline: format!("{n} 个文件，{failed} 个没成功"),
+                    note: batch.failed.join("；"),
+                    ..Done::default()
+                },
             };
-            (self.report)(Status::Done(summary));
+            (self.reporter.report)(Status::Done(summary));
             batch = Batch::default();
         }
     }
 
-    fn handle(&mut self, path: &Path, name: &str) -> Result<String, String> {
+    fn handle(&mut self, path: &Path, name: &str) -> Done {
         let action = action_for(path);
+        let headline = match &action {
+            Action::Install => "没装上",
+            Action::Push { .. } => "没放进去",
+            Action::Unsupported(_) => "处理不了",
+        };
+        match self.try_handle(path, name, action) {
+            Ok(done) => done,
+            Err(why) => Done { ok: false, headline: headline.into(), name: name.into(), note: why },
+        }
+    }
+
+    fn try_handle(&mut self, path: &Path, name: &str, action: Action) -> Result<Done, String> {
         if let Action::Unsupported(why) = action {
             return Err(why);
         }
@@ -154,7 +334,7 @@ impl Worker {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs() as u32);
-        self.connect(name)?;
+        self.connect(name, size, action == Action::Install)?;
         let result = match action {
             Action::Install => self.install(path, size, name),
             Action::Push { dir, replace } => self.push(&mut file, size, mtime, name, &dir, replace),
@@ -168,7 +348,7 @@ impl Worker {
     }
 
     /// 连上 adb，并且等到安卓启动完成。
-    fn connect(&mut self, name: &str) -> Result<(), String> {
+    fn connect(&mut self, name: &str, size: u64, package: bool) -> Result<(), String> {
         if self.adb.is_some() {
             return Ok(());
         }
@@ -185,24 +365,31 @@ impl Worker {
                 return Err(format!("等了 {} 秒安卓还没启动完", BOOT_WAIT.as_secs()));
             }
             if !told {
-                (self.report)(Status::Busy(format!("等安卓启动完再处理 {name}…")));
+                self.reporter.busy("等安卓启动完再处理", package, name, size, None);
                 told = true;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
     }
 
-    fn install(&self, path: &Path, size: u64, name: &str) -> Result<String, String> {
+    fn install(&self, path: &Path, size: u64, name: &str) -> Result<Done, String> {
         let adb = self.adb.as_ref().expect("connect 之后才调用");
-        let label = format!("正在安装 {name}（{}）", human_size(size));
-        let report = &*self.report;
-        report(Status::Busy(format!("{label}…")));
+        let reporter = &self.reporter;
+        reporter.busy("正在安装", true, name, size, Some(0.0));
         let started = Instant::now();
         let mut last = Instant::now();
+        let mut finishing = false;
         let mut progress = |done: u64, total: u64| {
-            if last.elapsed() >= PROGRESS_EVERY && total > 0 {
+            if total == 0 || finishing {
+                return;
+            }
+            if done >= total {
+                // 传完了，安卓还要校验、解压、优化一会儿（大游戏几秒），这段时间说不准进度。
+                finishing = true;
+                reporter.busy("正在完成安装", true, name, size, None);
+            } else if last.elapsed() >= PROGRESS_EVERY {
                 last = Instant::now();
-                report(Status::Busy(format!("{label} {}%", (done * 100 / total).min(100))));
+                reporter.busy("正在安装", true, name, size, Some(done as f32 / total as f32));
             }
         };
         let installed = package::install_file(adb, path, INSTALL_OPTIONS, &mut progress).map_err(|e| match e {
@@ -213,7 +400,9 @@ impl Worker {
             0 => String::new(),
             n => format!("，{n} 个数据包已放好"),
         };
-        Ok(format!("已安装 {name}（{:.1} 秒{obbs}）", started.elapsed().as_secs_f64()))
+        Ok(Done {
+            ok: true, headline: "已安装".into(), name: name.into(), note: format!("{}{obbs}", seconds(started))
+        })
     }
 
     fn push(
@@ -224,7 +413,7 @@ impl Worker {
         name: &str,
         dir: &str,
         replace: bool,
-    ) -> Result<String, String> {
+    ) -> Result<Done, String> {
         let adb = self.adb.as_ref().expect("connect 之后才调用");
         // 同名文件已经在了就另起一个名字（照桌面系统的习惯加「 (1)」），不覆盖安卓里已有的东西；
         // 要覆盖的（游戏数据包）就用原名。
@@ -239,13 +428,15 @@ impl Worker {
                 if stderr.is_empty() { String::new() } else { format!("：{stderr}") }
             ));
         }
-        let label = format!("正在把 {name}（{}）传进安卓", human_size(size));
         let started = Instant::now();
-        let mut reader = Progress::new(file, size, &label, &*self.report);
+        let mut reader = Progress::new(file, size, name, &self.reporter);
         adb.push(&mut reader, &format!("{dir}/{target}"), 0o644, mtime).map_err(|e| e.to_string())?;
-        let place =
-            if dir == DOWNLOADS { "「下载」".to_string() } else { dir.trim_start_matches("/sdcard/").to_string() };
-        Ok(format!("{target} 已放进安卓的{place}（{:.1} 秒）", started.elapsed().as_secs_f64()))
+        let headline = if dir == DOWNLOADS {
+            "已放进安卓的「下载」".to_string()
+        } else {
+            format!("已放进 {}", dir.trim_start_matches("/sdcard/"))
+        };
+        Ok(Done { ok: true, headline, name: target, note: seconds(started) })
     }
 }
 
@@ -288,7 +479,7 @@ fn explain_install_failure(reply: &str) -> String {
         .map_or_else(|| reply.to_string(), |(_, text)| (*text).to_string())
 }
 
-fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let b = bytes as f64;
     if b >= KIB * KIB * KIB {
@@ -307,15 +498,17 @@ struct Progress<'a> {
     inner: &'a mut std::fs::File,
     done: u64,
     total: u64,
-    label: &'a str,
-    report: &'a dyn Fn(Status),
+    name: &'a str,
+    reporter: &'a Reporter,
     last: Instant,
 }
 
 impl<'a> Progress<'a> {
-    fn new(inner: &'a mut std::fs::File, total: u64, label: &'a str, report: &'a dyn Fn(Status)) -> Progress<'a> {
-        report(Status::Busy(format!("{label}…")));
-        Progress { inner, done: 0, total, label, report, last: Instant::now() }
+    const DOING: &'static str = "正在传进安卓";
+
+    fn new(inner: &'a mut std::fs::File, total: u64, name: &'a str, reporter: &'a Reporter) -> Progress<'a> {
+        reporter.busy(Self::DOING, false, name, total, Some(0.0));
+        Progress { inner, done: 0, total, name, reporter, last: Instant::now() }
     }
 }
 
@@ -325,8 +518,8 @@ impl Read for Progress<'_> {
         self.done += n as u64;
         if self.last.elapsed() >= PROGRESS_EVERY && self.total > 0 {
             self.last = Instant::now();
-            let percent = (self.done * 100 / self.total).min(100);
-            (self.report)(Status::Busy(format!("{} {percent}%", self.label)));
+            let fraction = self.done as f32 / self.total as f32;
+            self.reporter.busy(Self::DOING, false, self.name, self.total, Some(fraction));
         }
         Ok(n)
     }
@@ -369,6 +562,55 @@ mod tests {
         )
         .contains("64 位 ARM"));
         assert_eq!(explain_install_failure("Failure [SOMETHING_NEW]"), "Failure [SOMETHING_NEW]");
+    }
+
+    #[test]
+    fn long_names_keep_both_ends() {
+        assert_eq!(shorten("short.apk", 20), "short.apk");
+        let long = "com.HoYoverse.Nap_3.4.0-388_1arch_3feat_549912ee8b8e8f5e283fdb3bbd4d2871_apkmirror.com.apkm";
+        let short = shorten(long, 30);
+        assert_eq!(short.chars().count(), 30);
+        assert!(short.starts_with("com.HoYoverse.Nap_3") && short.ends_with("r.com.apkm"), "{short}");
+        assert_eq!(shorten("绝区零国际服安装包最新版本", 7), "绝区零国…版本");
+    }
+
+    #[test]
+    fn hints_say_what_letting_go_does() {
+        let apk = PathBuf::from("/没有这个目录/game.apk");
+        let photo = PathBuf::from("/没有这个目录/照片.png");
+        let one = hint(std::slice::from_ref(&apk), true).unwrap();
+        assert_eq!(
+            (one.kind, one.headline.as_str(), one.detail.as_str()),
+            (HintKind::Install, "松开鼠标安装", "game.apk")
+        );
+        assert_eq!(hint(&[], true), None);
+        assert_eq!(hint(std::slice::from_ref(&apk), false).unwrap().kind, HintKind::Refuse);
+        let both = hint(&[apk, photo, std::env::temp_dir()], true).unwrap();
+        assert_eq!(both.headline, "松开鼠标处理这 3 个");
+        assert_eq!(both.detail, "1 个安装包直接安装，1 个文件放进安卓，1 个处理不了，会跳过");
+    }
+
+    #[test]
+    fn status_reads_as_one_line() {
+        let busy = Status::Busy(Busy {
+            doing: "正在安装",
+            package: true,
+            name: "a.apk".into(),
+            size: 2 << 20,
+            fraction: Some(0.999),
+            queued: 1,
+        });
+        assert_eq!(busy.text(), "正在安装 a.apk（2.0 MiB） 99%（后面还有 1 个）");
+        let failed =
+            Status::Done(Done { ok: false, headline: "没装上".into(), name: "a.apk".into(), note: "坏了".into() });
+        assert_eq!(failed.text(), "没装上 a.apk：坏了");
+        let ok = Status::Done(Done {
+            ok: true,
+            headline: "已安装".into(),
+            name: "a.apk".into(),
+            note: "用时 1.0 秒".into(),
+        });
+        assert_eq!(ok.text(), "已安装 a.apk（用时 1.0 秒）");
     }
 
     #[test]

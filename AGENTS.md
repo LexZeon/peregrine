@@ -214,7 +214,9 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 新装的应用记成「用户自己装的」（`--install-reason 4`，`install` 命令和 MCP 的 `install_apk` 也是），安卓桌面会自动给它放图标；
 分包 `.xapk` / `.apks` / `.apkm`（zip，APKPure、SAI、APKMirror、bundletool 生成的都行）里的 APK 在一个安装会话里一起装，
 包里的 OBB 放到 `/sdcard/Android/obb/<包名>/`；`main|patch.<版本>.<包名>.obb` 放到 `/sdcard/Android/obb/<包名>/`
-（同名覆盖），其他文件放进 `/sdcard/Download/`（同名时另起「名字 (1)」）。安卓还没启动完时先等它；进度和结果在标题栏上。自动化测试可以用隐藏参数 `--drop <文件>`（可重复），
+（同名覆盖），其他文件放进 `/sdcard/Download/`（同名时另起「名字 (1)」）。安卓还没启动完时先等它。拖着文件时画面上盖一层提示（松开后会怎样，处理不了的标红）；松手后画面下方一张卡片显示
+进度和结果（成功 8 秒、失败 15 秒后消失，只画不接收点击），标题栏上同时有一行字。画这些东西时画面要经过 CPU，所以用显卡
+直接画的窗口只在拖着、传着的这段时间临时换成 CPU 拷贝（和打开键位编辑一样），卡片消失后换回来（`drop_ui.rs`）。自动化测试可以用隐藏参数 `--drop <文件>`（可重复），
 效果和拖进窗口一样。
 
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`

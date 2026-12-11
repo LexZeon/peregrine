@@ -16,6 +16,13 @@ pub enum Icon {
     Power,
     Trash,
     Gamepad,
+    /// 往下的箭头落进托盘：安装。
+    Install,
+    /// 折了角的纸：普通文件。
+    File,
+    Check,
+    /// 圆圈里一个感叹号：出错了、做不了。
+    Alert,
 }
 
 /// 在 `rect` 里画一个图标（按短边缩放、居中）。
@@ -99,6 +106,23 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.add(line(vec![p(5.25, 12.25), p(9.75, 12.25)]));
             painter.circle_filled(p(15.5, 11.0), 1.1 * s, color);
             painter.circle_filled(p(18.0, 13.5), 1.1 * s, color);
+        }
+        Icon::Install => {
+            painter.add(line(vec![p(12.0, 3.5), p(12.0, 14.5)]));
+            painter.add(line(vec![p(7.5, 10.0), p(12.0, 14.5), p(16.5, 10.0)]));
+            painter.add(line(vec![p(4.0, 14.5), p(4.0, 19.5), p(20.0, 19.5), p(20.0, 14.5)]));
+        }
+        Icon::File => {
+            painter.add(line(vec![p(14.0, 3.0), p(6.0, 3.0), p(6.0, 21.0), p(18.0, 21.0), p(18.0, 7.0), p(14.0, 3.0)]));
+            painter.add(line(vec![p(14.0, 3.0), p(14.0, 7.0), p(18.0, 7.0)]));
+        }
+        Icon::Check => {
+            painter.add(line(vec![p(5.0, 12.5), p(10.0, 17.5), p(19.0, 7.0)]));
+        }
+        Icon::Alert => {
+            painter.circle_stroke(p(12.0, 12.0), 9.0 * s, stroke);
+            painter.add(line(vec![p(12.0, 7.5), p(12.0, 13.0)]));
+            painter.circle_filled(p(12.0, 16.3), 1.1 * s, color);
         }
     }
 }

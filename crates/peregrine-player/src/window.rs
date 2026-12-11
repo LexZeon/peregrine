@@ -26,17 +26,21 @@ use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-use crate::file_drop::{self, Action, Dropper, Status};
+use crate::file_drop::{self, Dropper, Status};
 use crate::gamepad::Gamepads;
 use crate::keymap_ui::{self, Editor};
 use crate::menu::Command;
 use crate::profiles::{self, Store};
 use crate::scale::{Scaler, Viewport};
 use crate::ui::Canvas;
-use crate::{keys, sidebar, typing};
+use crate::{drop_ui, keys, sidebar, typing};
 
 /// 标题栏上的提示（拖入文件的结果、截图存在哪）留多久。
 const STATUS_SHOWN: Duration = Duration::from_secs(8);
+/// 拖入的文件没成功时，画面上的结果卡片留久一点，好看清原因。
+const FAILURE_SHOWN: Duration = Duration::from_secs(15);
+/// 结果卡片消失前渐隐多久。
+const CARD_FADE: Duration = Duration::from_millis(400);
 
 /// 键位引擎的推进间隔。摇杆平滑、连点、宏都靠它驱动；4 毫秒对应 250 Hz，高于任何屏幕的刷新率。
 const TICK: Duration = Duration::from_millis(4);
@@ -115,6 +119,8 @@ struct App {
     hovered: Vec<PathBuf>,
     /// 标题栏上的提示，以及（做完了的话）什么时候撤掉。
     status: Option<(String, Option<Instant>)>,
+    /// 画面上拖入文件的进度、结果卡片，以及（做完了的话）什么时候撤掉。
+    drop_card: Option<(Status, Option<Instant>)>,
 
     canvas: Canvas,
     /// 界面要重新排一遍（鼠标在侧边栏上动了、开关了编辑……）。
@@ -223,6 +229,7 @@ pub fn run(
         dropper,
         hovered: Vec::new(),
         status: None,
+        drop_card: None,
         canvas: Canvas::new(),
         ui_dirty: true,
         ui_unpainted: false,
@@ -315,9 +322,12 @@ impl App {
         self.redraw();
     }
 
-    /// 画面上面要不要画东西（要的话画面得经过 CPU）。
+    /// 画面上面要不要画东西（要的话画面得经过 CPU）。拖入文件的提示和卡片只在拖着、传着的时候有。
     fn overlay(&self) -> bool {
-        self.editor.is_some() || (self.hints && !self.engine.profile().mappings.is_empty())
+        self.editor.is_some()
+            || (self.hints && !self.engine.profile().mappings.is_empty())
+            || !self.hovered.is_empty()
+            || self.drop_card.is_some()
     }
 
     /// 按要不要在画面上画东西，在「显卡直接画」和「CPU 拷贝」之间切换。
@@ -426,6 +436,12 @@ impl App {
             gamepad: self.gamepads.connected(),
         };
         let show_hints = self.hints && self.editor.is_none();
+        let hovering = file_drop::hint(&self.hovered, self.dropper.is_some());
+        let now = Instant::now();
+        let card = self.drop_card.as_ref().map(|(status, until)| {
+            let left = until.map_or(CARD_FADE, |until| until.saturating_duration_since(now));
+            (status, (left.as_secs_f32() / CARD_FADE.as_secs_f32()).min(1.0))
+        });
         let profile = self.engine.profile();
         let editor = &mut self.editor;
         let commands = &mut self.commands;
@@ -440,6 +456,12 @@ impl App {
                 }
                 None if show_hints => keymap_ui::hints(ctx, profile, vp),
                 None => {}
+            }
+            if let Some((status, fade)) = card {
+                drop_ui::card(ctx, status, vp, fade);
+            }
+            if let Some(hint) = &hovering {
+                drop_ui::hint(ctx, hint, vp);
             }
         });
         if action.is_some() {
@@ -726,24 +748,9 @@ impl App {
     fn update_title(&self) {
         let Some(window) = &self.window else { return };
         let base = &self.session.title;
-        let extra = if !self.hovered.is_empty() {
-            Some(match self.hovered.as_slice() {
-                [one] => {
-                    let name = one.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    match file_drop::action_for(one) {
-                        _ if self.dropper.is_none() => "这台虚拟机没开 adb，不能拖入文件".to_string(),
-                        Action::Install => format!("松开鼠标安装 {name}"),
-                        Action::Push { dir, .. } if dir.starts_with("/sdcard/Android/obb/") => {
-                            format!("松开鼠标把游戏数据包 {name} 放进 {}", dir.trim_start_matches("/sdcard/"))
-                        }
-                        Action::Push { .. } => format!("松开鼠标把 {name} 放进安卓的「下载」"),
-                        Action::Unsupported(why) => why,
-                    }
-                }
-                many => format!("松开鼠标处理这 {} 个文件（安装包安装，其他放进安卓的「下载」）", many.len()),
-            })
-        } else {
-            self.status.as_ref().map(|(text, _)| text.clone())
+        let extra = match file_drop::hint(&self.hovered, self.dropper.is_some()) {
+            Some(hint) => Some(hint.text()),
+            None => self.status.as_ref().map(|(text, _)| text.clone()),
         };
         match extra {
             // 窗口常是竖着的、很窄，标题放不下时从末尾截掉：要紧的放前面。
@@ -1100,14 +1107,17 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::Drop(status) => {
-                self.status = Some(match status {
-                    Status::Busy(text) => (text, None),
-                    Status::Done(text) => {
-                        log::info!("{text}");
-                        (text, Some(Instant::now() + STATUS_SHOWN))
+                let until = match &status {
+                    Status::Busy(_) => None,
+                    Status::Done(done) => {
+                        log::info!("{}", status.text());
+                        Some(Instant::now() + if done.ok { STATUS_SHOWN } else { FAILURE_SHOWN })
                     }
-                });
+                };
+                self.status = Some((status.text(), until));
+                self.drop_card = Some((status, until));
                 self.update_title();
+                self.ui_changed();
             }
             UserEvent::Command(command) => self.command(event_loop, command),
             UserEvent::Foreground(package) => self.on_foreground(package),
@@ -1142,21 +1152,32 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::HoveredFile(path) => {
                 self.hovered.push(path);
                 self.update_title();
+                self.ui_changed();
             }
             WindowEvent::HoveredFileCancelled => {
                 self.hovered.clear();
                 self.update_title();
+                self.ui_changed();
             }
             WindowEvent::DroppedFile(path) => {
                 self.hovered.clear();
                 match &self.dropper {
                     Some(dropper) => dropper.drop_file(path),
                     None => {
-                        self.status =
-                            Some(("这台虚拟机没开 adb，不能拖入文件".into(), Some(Instant::now() + STATUS_SHOWN)))
+                        let until = Some(Instant::now() + FAILURE_SHOWN);
+                        let done = file_drop::Done {
+                            ok: false,
+                            headline: "不能拖入文件".into(),
+                            note: "这台虚拟机没开 adb".into(),
+                            ..Default::default()
+                        };
+                        let status = Status::Done(done);
+                        self.status = Some((status.text(), until));
+                        self.drop_card = Some((status, until));
                     }
                 }
                 self.update_title();
+                self.ui_changed();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let width = window.inner_size().width;
@@ -1230,6 +1251,10 @@ impl ApplicationHandler<UserEvent> for App {
         if self.status.as_ref().is_some_and(|(_, until)| until.is_some_and(|until| now >= until)) {
             self.status = None;
             self.update_title();
+        }
+        if self.drop_card.as_ref().is_some_and(|(_, until)| until.is_some_and(|until| now >= until)) {
+            self.drop_card = None;
+            self.ui_changed();
         }
         self.gamepad();
         if self.canvas.next_repaint.is_some_and(|at| now >= at) {

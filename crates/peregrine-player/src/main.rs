@@ -5,6 +5,8 @@
 #[cfg(target_arch = "aarch64")]
 mod app;
 #[cfg(target_arch = "aarch64")]
+mod drop_ui;
+#[cfg(target_arch = "aarch64")]
 mod file_drop;
 #[cfg(target_arch = "aarch64")]
 mod foreground;
