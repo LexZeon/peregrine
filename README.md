@@ -3,8 +3,8 @@
 用 Rust 从零写的安卓模拟器，目标是 macOS（Apple Silicon）和 Windows（x64 / ARM64）。
 
 > **状态：早期开发中。** 在 Apple Silicon 的 Mac 上已经能把 AOSP 的安卓 17（Cuttlefish arm64 镜像）启动到桌面
-> （从启动命令到开机完成约 8 秒），触摸、按键、截图、adb 都能用；网络、GPU 加速、图形界面里跑安卓和
-> Windows 真机验证还没做完。下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
+> （从启动命令到开机完成约 4 秒，空闲时每秒只陷出几十次），能上网，触摸、按键、截图、adb 都能用；
+> GPU 加速和 Windows 真机验证还没做完。下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
 
 ## 设计
 
@@ -43,6 +43,9 @@
 - [x] 控制通道：截图直接读显存（约 20 毫秒）、触摸和按键直接进虚拟设备，不绕 adb
 - [x] 内置 adb 客户端接入命令行：`shell` / `install` / `push` / `pull` / `wait-boot`（用法见 [AGENTS.md](AGENTS.md)）
 - [x] 播放器（`peregrine-player`）用同一套运行时启动安卓：窗口显示、鼠标点击、键位方案
+- [x] 网络：virtio-net + 用户态 NAT（DHCP、DNS、TCP、UDP、ping；不需要管理员权限）。安卓里显示为连着
+      名叫 VirtWifi 的 Wi-Fi，开机后自动连上
+- [x] `peregrine image fetch` 一条命令下载系统镜像
 - [x] 键位映射引擎（有单元测试）
 - [x] 一句话安装脚本（macOS 实测过；Windows 的还没在真机上跑过）
 
@@ -52,14 +55,13 @@
 
 还没做的：
 
-- [ ] 网络（virtio-net + 用户态 NAT，开发中）
 - [ ] MCP 服务
 - [ ] GPU 加速、蓝牙、电话、定位、摄像头的主机侧
 - [ ] 与现有模拟器的性能对比
 
 ## 构建
 
-需要 Rust 1.85+。
+需要 Rust 1.91+。
 
 ```bash
 cargo test --workspace

@@ -180,6 +180,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     config.provision.serial_logcat = false;
     if args.verbose > 0 {
         config.serial_out = Box::new(std::io::stdout());
+        config.kernel_log = true;
     }
     let vm = peregrine_runtime::start(config)?;
     if let Some(adb) = vm.adb {

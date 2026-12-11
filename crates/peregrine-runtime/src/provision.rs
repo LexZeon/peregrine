@@ -2,6 +2,8 @@
 //!
 //! - 关掉锁屏。模拟器里没有要防的人，每次开机先滑一下只是添麻烦。
 //! - 保持亮屏。不然一分钟没操作屏幕就黑了。
+//! - 打开 Wi-Fi 并连上虚拟热点。安卓不会自己去连一个没存过的热点，第一次得替用户连；
+//!   之后它记住了，开机会自动连。
 //! - （可选）停掉把 logcat 写到串口的服务。它每 16 字节就让虚拟机陷出一次，
 //!   是空闲时陷出的最大来源；日志仍然可以随时用 `logcat` 命令通过 adb 取。
 
@@ -19,6 +21,8 @@ pub struct Provision {
     pub skip_lock_screen: bool,
     /// 保持亮屏。
     pub stay_awake: bool,
+    /// 打开 Wi-Fi 并连上虚拟热点 VirtWifi（没有网卡时不做）。
+    pub connect_wifi: bool,
     /// 保留「logcat 写到串口」的服务（日志存进实例目录的 `logs/hvc2-logcat.log`）。
     /// 调试启动问题时有用；关掉以后空闲时的陷出少一个数量级。
     pub serial_logcat: bool,
@@ -26,7 +30,7 @@ pub struct Provision {
 
 impl Default for Provision {
     fn default() -> Self {
-        Provision { skip_lock_screen: true, stay_awake: true, serial_logcat: true }
+        Provision { skip_lock_screen: true, stay_awake: true, connect_wifi: true, serial_logcat: true }
     }
 }
 
@@ -40,6 +44,11 @@ impl Provision {
         }
         if self.stay_awake {
             steps.push("svc power stayon true");
+        }
+        if self.connect_wifi {
+            steps.push("cmd wifi set-wifi-enabled enabled");
+            // 已经存过就不再连一次，免得把开机时自动连上的连接又断开重连。
+            steps.push("cmd wifi list-networks | grep -q VirtWifi || cmd wifi connect-network VirtWifi open");
         }
         if !self.serial_logcat {
             // 停服务要 root；userdebug 镜像里有 su。
@@ -101,13 +110,16 @@ mod tests {
 
     #[test]
     fn script_reflects_the_chosen_steps() {
-        let all = Provision { skip_lock_screen: true, stay_awake: true, serial_logcat: false };
+        let all = Provision { skip_lock_screen: true, stay_awake: true, connect_wifi: true, serial_logcat: false };
         assert_eq!(
             all.script().unwrap(),
-            "locksettings set-disabled true; wm dismiss-keyguard; svc power stayon true; su 0 stop seriallogging"
+            "locksettings set-disabled true; wm dismiss-keyguard; svc power stayon true; \
+             cmd wifi set-wifi-enabled enabled; \
+             cmd wifi list-networks | grep -q VirtWifi || cmd wifi connect-network VirtWifi open; \
+             su 0 stop seriallogging"
         );
         assert_eq!(Provision::default().script().unwrap().matches("seriallogging").count(), 0);
-        let none = Provision { skip_lock_screen: false, stay_awake: false, serial_logcat: true };
+        let none = Provision { skip_lock_screen: false, stay_awake: false, connect_wifi: false, serial_logcat: true };
         assert_eq!(none.script(), None);
     }
 }

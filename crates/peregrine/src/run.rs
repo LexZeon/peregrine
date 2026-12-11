@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use peregrine_vmm::disk::FileDisk;
 use peregrine_vmm::machine::{ExitReason, Machine, MachineConfig, VirtioConfig};
+use peregrine_vmm::net::{Nat, NatConfig};
 use peregrine_vmm::virtio::blk::Blk;
+use peregrine_vmm::virtio::net::Net;
 use peregrine_vmm::virtio::rng::Rng;
 use peregrine_vmm::virtio::VirtioDevice;
 
@@ -52,6 +54,14 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = Transport::Mmio)]
     transport: Transport,
 
+    /// 启用网卡（用户态 NAT：客户机 10.0.2.15，网关 10.0.2.2，DNS 10.0.2.3）
+    #[arg(long)]
+    net: bool,
+
+    /// 让客户机能通过 10.0.2.2 访问主机 127.0.0.1 上的服务（只在开发调试时用）
+    #[arg(long, requires = "net")]
+    net_host_loopback: bool,
+
     /// 运行这么多秒后强制停机（自动化测试用）
     #[arg(long)]
     timeout: Option<u64>,
@@ -81,6 +91,11 @@ pub fn run(args: RunArgs) -> Result<i32> {
         };
         let disk = FileDisk::open(path, read_only).with_context(|| format!("打开磁盘 {path}"))?;
         devices.push(Box::new(Blk::new(Arc::new(disk), &format!("peregrine-disk{i}"))));
+    }
+    if args.net {
+        let nat = Nat::new(NatConfig { host_loopback: args.net_host_loopback, ..NatConfig::default() }).context("初始化用户态网络")?;
+        let mac = nat.config().guest_mac;
+        devices.push(Box::new(Net::new(Box::new(nat), mac)));
     }
     let virtio = devices
         .into_iter()

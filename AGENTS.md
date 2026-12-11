@@ -116,6 +116,18 @@ peregrine-player --image <镜像目录> --instance <实例目录> [--size 1280x7
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`
 （`PEREGRINE_HOME` 可以改这个根目录）。播放器里的安卓同样开着控制通道，上面那些命令对它也能用。
 
+### 在 Windows 真机上自检
+
+```bat
+scripts\win-ci.cmd
+scripts\win-ci.cmd android
+```
+
+第一条：release 编译、`peregrine doctor`、全部测试。第二条再多做一步：下载系统镜像、启动安卓、截一张图。
+每做完一段，日志会推到本仓库的 `ci-logs/<电脑名>` 分支（`ci.log`，以及安卓的截图 `screen.png`），
+别的电脑 `git fetch origin 'refs/heads/ci-logs/*:refs/remotes/origin/ci-logs/*'` 就能看到。
+这些分支里有电脑名和路径，仓库公开前要删掉。
+
 ## 在仓库里开发
 
 ```bash

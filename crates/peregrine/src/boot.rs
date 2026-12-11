@@ -34,9 +34,16 @@ pub struct BootArgs {
     /// 追加的内核参数
     #[arg(long, default_value = "")]
     cmdline: String,
-    /// 不把内核日志打到终端
+    /// 不把内核日志打到终端；控制台上也只留错误（完整日志用 peregrine shell dmesg 看），
+    /// 虚拟机陷出少得多
     #[arg(long)]
     quiet: bool,
+    /// 不给安卓网卡
+    #[arg(long)]
+    no_net: bool,
+    /// 让安卓能通过 10.0.2.2 访问这台电脑 127.0.0.1 上的服务（只在开发调试时用）
+    #[arg(long, conflicts_with = "no_net")]
+    net_host_loopback: bool,
     /// 保留锁屏（默认开机后自动关掉锁屏）
     #[arg(long)]
     keep_lock_screen: bool,
@@ -95,6 +102,8 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     config.height = height;
     config.density = args.density;
     config.extra_cmdline = args.cmdline;
+    config.network = !args.no_net;
+    config.net_host_loopback = args.net_host_loopback;
     config.provision.skip_lock_screen = !args.keep_lock_screen;
     config.provision.stay_awake = !args.allow_sleep;
     config.provision.serial_logcat = !args.no_serial_logcat;
@@ -104,6 +113,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
     }
     if !args.quiet {
         config.serial_out = Box::new(std::io::stdout());
+        config.kernel_log = true;
     }
 
     let started = Instant::now();

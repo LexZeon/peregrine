@@ -106,6 +106,12 @@ impl Queue {
         if self.avail_idx(mem)? == self.next_avail {
             return Ok(false);
         }
+        // 驱动是先写环位、再推进下标的。我们必须先看到新下标、再读环位，这两次读之间要有屏障：
+        // 在弱内存序的 CPU（ARM）上，没有屏障时后一次读可以先执行，于是看到新下标却读到那个环位
+        // 上一圈留下的旧内容，把一条不相干的链当成新请求处理并归还，驱动随即判定队列损坏
+        // （Linux 报 `id N is not a head!`，之后这个队列再也不能用）。一直轮询队列的设备（网卡）
+        // 实测每传几个 GB 就会撞上一次。Linux 的 vhost 在同一处也有一道 smp_rmb()。
+        fence(Ordering::SeqCst);
         let slot = (self.next_avail % self.size) as u64;
         let head = mem.read_obj::<u16>(self.avail + 4 + slot * 2)?;
         self.next_avail = self.next_avail.wrapping_add(1);

@@ -10,5 +10,6 @@ pub mod irq;
 #[cfg(target_arch = "aarch64")]
 pub mod machine;
 pub mod mem;
+pub mod net;
 pub mod pci;
 pub mod virtio;

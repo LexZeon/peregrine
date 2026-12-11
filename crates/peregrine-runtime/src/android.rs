@@ -13,6 +13,8 @@ use peregrine_vmm::virtio::blk::Blk;
 use peregrine_vmm::virtio::console::{Console, ConsoleInput};
 use peregrine_vmm::virtio::gpu::Gpu;
 use peregrine_vmm::virtio::input::{Keyboard, TouchScreen};
+use peregrine_vmm::net::{Nat, NatConfig};
+use peregrine_vmm::virtio::net::Net;
 use peregrine_vmm::virtio::rng::Rng;
 use peregrine_vmm::virtio::vsock::Vsock;
 use peregrine_vmm::virtio::VirtioDevice;
@@ -36,6 +38,13 @@ const SLOT_TOUCH: u8 = 23;
 const SLOT_KEYBOARD: u8 = 24;
 const SLOT_VSOCK: u8 = 25;
 const SLOT_RNG: u8 = 26;
+/// 三块网卡，按槽位顺序在安卓里依次叫 eth0、eth1、eth2。Cuttlefish 镜像按名字分配用途：
+/// eth0 给移动数据（要配合调制解调器模拟器，还没做）、eth1 是受限的有线网、eth2 给 Wi-Fi
+/// （安卓在它上面套一层虚拟 Wi-Fi 网卡 wlan0，热点名叫 VirtWifi）。真正通网的是第三块，
+/// 前两块没插网线，只是占住名字。
+const SLOT_NET_MOBILE: u8 = 27;
+const SLOT_NET_ETHERNET: u8 = 28;
+const SLOT_NET_WIFI: u8 = 29;
 
 /// 各路控制台，下标就是 hvc 编号，编号和用途照官方启动器的约定（镜像里的硬件服务按编号打开它们）。
 ///
@@ -85,8 +94,17 @@ pub struct AndroidConfig {
     pub refresh_hz: u32,
     /// 内核日志（早期启动和 init 的输出）除了存进日志文件以外还写到哪，比如终端。
     pub serial_out: Box<dyn Write + Send>,
+    /// 把完整的内核日志（包括 init 的每一行）都送到控制台。调试启动问题时打开；
+    /// 关着的时候控制台上只有错误，虚拟机陷出少得多。
+    pub kernel_log: bool,
     /// 在主机的哪个地址上提供 adb（端口填 0 让系统挑）；`None` 表示不提供。
     pub adb_listen: Option<SocketAddr>,
+    /// 让安卓能上网：给它一块网卡，经用户态 NAT 出去（不需要管理员权限，也不改主机的网络设置）。
+    /// 安卓里看到的是连着名叫 VirtWifi 的 Wi-Fi。
+    pub network: bool,
+    /// 让安卓里的程序能通过网关地址 10.0.2.2 访问主机 127.0.0.1 上的服务。
+    /// 默认关闭：安卓应用是不可信代码，主机回环上常有只打算给本机用的服务。
+    pub net_host_loopback: bool,
     /// 安卓启动完成后自动做的事（关锁屏、保持亮屏……）。需要 adb，`adb_listen` 为 `None` 时不做。
     pub provision: Provision,
     /// 追加或覆盖的 bootconfig 参数。
@@ -108,7 +126,10 @@ impl AndroidConfig {
             density: 320,
             refresh_hz: 60,
             serial_out: Box::new(std::io::sink()),
+            kernel_log: false,
             adb_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            network: true,
+            net_host_loopback: false,
             provision: Provision::default(),
             bootconfig: Vec::new(),
             extra_cmdline: String::new(),
@@ -203,7 +224,12 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     // virtio 控制台是内核模块，加载之前的日志只能走它。不让 PL011 当正式控制台是因为它
     // 每输出一个字符要陷出两次（查状态、写数据），安卓开机时内核日志有几十万字符，
     // 空闲时每秒也有几千，全走它的话九成的陷出都花在打日志上。
-    let console = format!("console=hvc0 earlycon=pl011,mmio32,{:#x}", layout::UART_BASE);
+    //
+    // 控制台默认只输出「错误」及以上（loglevel=4）：安卓的 init 和 servicemanager 平时就不停地往
+    // 内核日志里写（找不到某个硬件服务之类），每一行都要陷出通知一次。被挡在控制台外的日志并没有丢，
+    // 仍然在内核的环形缓冲区里，`peregrine shell dmesg` 能看到。
+    let level = if config.kernel_log { "" } else { " loglevel=4" };
+    let console = format!("console=hvc0 earlycon=pl011,mmio32,{:#x}{level}", layout::UART_BASE);
     let mut params = BootParams::new(boot_devices, console);
     params.cpus = config.cpus;
     params.memory_mb = config.memory_mb;
@@ -234,6 +260,14 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         (SLOT_VSOCK, Box::new(vsock_device)),
         (SLOT_RNG, Box::new(Rng::new())),
     ];
+    if config.network {
+        let nat = Nat::new(NatConfig { host_loopback: config.net_host_loopback, ..NatConfig::default() })
+            .context("初始化用户态网络")?;
+        let mac = nat.config().guest_mac;
+        devices.push((SLOT_NET_MOBILE, Box::new(Net::unplugged([0x52, 0x54, 0x00, 0x12, 0x34, 0x50]))));
+        devices.push((SLOT_NET_ETHERNET, Box::new(Net::unplugged([0x52, 0x54, 0x00, 0x12, 0x34, 0x51]))));
+        devices.push((SLOT_NET_WIFI, Box::new(Net::new(Box::new(nat), mac))));
+    }
     let serial_out = SharedOut(Arc::new(Mutex::new(config.serial_out)));
     let mut logs = Vec::new();
     let mut inputs = Vec::new();
@@ -294,7 +328,9 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     let run_file = RunFile(config.instance_dir.clone());
     machine.start().context("启动虚拟机")?;
     if let Some(adb) = adb {
-        provision::spawn(config.provision, Arc::downgrade(&machine), adb).context("启动开机整备线程")?;
+        let mut provision = config.provision;
+        provision.connect_wifi &= config.network;
+        provision::spawn(provision, Arc::downgrade(&machine), adb).context("启动开机整备线程")?;
     }
 
     Ok(AndroidVm { machine, display, touch, keyboard, adb, shell, sensors, logs, control, _run_file: run_file })
