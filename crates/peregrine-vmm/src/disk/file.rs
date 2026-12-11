@@ -24,7 +24,11 @@ impl HostFile {
     pub(crate) fn new(file: File, writable: bool) -> HostFile {
         #[cfg(windows)]
         {
-            let lanes: Box<[File]> = (1..os::lane_count()).map_while(|_| os::reopen(&file, writable)).collect();
+            // 直写（对照试验）：每个句柄都带上直写标志，主句柄也换成带标志的。
+            let flags = if writable && os::write_through() { os::FILE_FLAG_WRITE_THROUGH } else { 0 };
+            let file = if flags != 0 { os::reopen(&file, writable, flags).unwrap_or(file) } else { file };
+            let lanes: Box<[File]> =
+                (1..os::lane_count()).map_while(|_| os::reopen(&file, writable, flags)).collect();
             if writable {
                 for handle in std::iter::once(&file).chain(lanes.iter()) {
                     os::freeze_times(handle);
@@ -310,12 +314,29 @@ mod os {
         })
     }
 
-    /// 给同一个文件再开一个独立的文件对象。失败（比如共享方式不允许）就少一条车道，不算错误。
-    pub fn reopen(file: &File, writable: bool) -> Option<File> {
+    pub const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+
+    /// 环境变量 `PEREGRINE_WRITE_THROUGH=1`：可写的盘每次写都等数据落到盘上（对照试验）。
+    /// 刷盘时主机把攒下的脏数据一段段串行写下去，分散的段越多越慢；直写让各个工作线程
+    /// 同时把自己的写落盘，FLUSH 时就没多少要刷的了。
+    pub fn write_through() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("PEREGRINE_WRITE_THROUGH").is_ok_and(|v| v == "1");
+            if on {
+                log::info!("可写的盘改为直写（PEREGRINE_WRITE_THROUGH=1）");
+            }
+            on
+        })
+    }
+
+    /// 给同一个文件再开一个独立的文件对象（`flags` 是 CreateFile 的那些 FILE_FLAG_*）。
+    /// 失败（比如共享方式不允许）就少一条车道，不算错误。
+    pub fn reopen(file: &File, writable: bool, flags: u32) -> Option<File> {
         use std::os::windows::io::FromRawHandle;
         let access = GENERIC_READ | if writable { GENERIC_WRITE } else { 0 };
         // SAFETY：`file` 的句柄在调用期间有效；返回的是一个新句柄，交给 File 管理关闭。
-        let handle = unsafe { ReOpenFile(file.as_raw_handle().cast(), access, SHARE_ALL, 0) };
+        let handle = unsafe { ReOpenFile(file.as_raw_handle().cast(), access, SHARE_ALL, flags) };
         if handle.is_null() || handle as isize == -1 {
             log::debug!("ReOpenFile 失败：{}", io::Error::last_os_error());
             return None;

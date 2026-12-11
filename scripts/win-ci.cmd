@@ -98,6 +98,8 @@ rem A second sampled set: the occasional ~10 s boot stall shows up in maybe one 
 call :cmpboot pcs2 PEREGRINE_PC_SAMPLE_US 1000 --no-serial-logcat
 rem Guest FLUSH completes without a host flush (experiment only): how much of the boot waits on flushing.
 call :cmpboot noflush PEREGRINE_BLK_FLUSH 0 --no-serial-logcat
+rem Writable disks write through, so the 4 queue workers land their writes in parallel instead of a flush doing it serially.
+call :cmpboot through PEREGRINE_WRITE_THROUGH 1 --no-serial-logcat
 exit /b 0
 
 :publish
