@@ -12,7 +12,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::{Error, GicInfo, HostCheck, MemPerm, Reg, Result, VcpuExit, VmConfig};
+use crate::{Caps, Error, GicInfo, HostCheck, MemPerm, Reg, Result, VcpuExit, VmConfig};
 use ffi::*;
 
 fn check(op: &'static str, ret: hv_return_t) -> Result<()> {
@@ -189,6 +189,11 @@ impl Vm {
 
     pub fn gic_info(&self) -> GicInfo {
         self.gic
+    }
+
+    /// HVF 不替我们处理 PSCI：HVC / SMC 会以 [`VcpuExit::Hypercall`] 交给 VMM。
+    pub fn caps(&self) -> Caps {
+        Caps { psci: false }
     }
 
     /// 把主机内存映射进客户机物理地址空间。
