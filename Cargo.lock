@@ -1200,7 +1200,7 @@ dependencies = [
  "crc32fast",
  "log",
  "peregrine-vmm",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
