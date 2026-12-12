@@ -1,0 +1,28 @@
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 48f783b..feabc82 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -14077,7 +14077,10 @@ class VkDecoderGlobalState::Impl {
+         }
+ 
+         // If the feature is present, check if it supports required features
+-        // on most commonly used formats.
++        // on most commonly used formats. Only optimal tiling is required: the Vulkan
++        // spec mandates ASTC support for optimal tiling only, and some drivers (MoltenVK
++        // on Apple GPUs) never support compressed formats with linear tiling. Emulating
++        // there would replace native ASTC with a decompressed copy that is up to 36x larger.
+         std::vector<VkFormat> formatsToCheck = {
+             VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+             VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK,
+@@ -14088,9 +14091,8 @@ class VkDecoderGlobalState::Impl {
+             VkFormatProperties props;
+             vk->vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &props);
+ 
+-            if ((props.linearTilingFeatures & requiredTilingFeatures) != requiredTilingFeatures ||
+-                (props.optimalTilingFeatures & requiredTilingFeatures) != requiredTilingFeatures) {
+-                // Linear tiling is not supported, emulate
++            if ((props.optimalTilingFeatures & requiredTilingFeatures) != requiredTilingFeatures) {
++                // Optimal tiling is not supported, emulate
+                 return true;
+             }
+         }

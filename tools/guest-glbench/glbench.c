@@ -5,12 +5,30 @@
 // __libc_init。
 //
 // 用法：glbench [宽 高 秒数]，默认 1920 1080 3。输出每项的帧率，以及 GL_RENDERER。
+//
+//       glbench astc <目录> [秒数]：ASTC 压缩纹理。目录里放 astcenc 编码的 .astc 文件（见 make-astc.sh）：
+//       逐张 1:1 画出来、读回像素写成 <名字>.out（主机对照 astcenc 自己解出来的结果，见 check-astc.py），
+//       再量上传和采样的速度，最后建 64 张 2048×2048 的 8×8 纹理停 10 秒，留给主机量显存占用。
 
 #include <stddef.h>
 #include <stdint.h>
 
 int printf(const char *, ...);
 int atoi(const char *);
+int strcmp(const char *, const char *);
+char *strstr(const char *, const char *);
+int snprintf(char *, size_t, const char *, ...);
+void *malloc(size_t);
+void free(void *);
+void *memcpy(void *, const void *, size_t);
+int open(const char *, int, ...);
+long read(int, void *, size_t);
+long write(int, const void *, size_t);
+int close(int);
+unsigned sleep(unsigned);
+int fflush(void *);
+#define O_RDONLY 0
+#define O_WRONLY_CREAT_TRUNC 01101
 struct timespec { long tv_sec; long tv_nsec; };
 int clock_gettime(int, struct timespec *);
 #define CLOCK_MONOTONIC 1
@@ -84,6 +102,16 @@ typedef char GLchar;
 #define GL_ONE 1
 #define GL_RGBA 0x1908
 #define GL_UNSIGNED_BYTE 0x1401
+#define GL_EXTENSIONS 0x1F03
+#define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_NEAREST 0x2600
+#define GL_LINEAR 0x2601
+#define GL_NEAREST_MIPMAP_NEAREST 0x2700
+#define GL_PACK_ALIGNMENT 0x0D05
+#define GL_COMPRESSED_RGBA_ASTC_4x4 0x93B0
+#define GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 0x93D0
 const GLubyte *glGetString(GLenum);
 GLuint glCreateShader(GLenum);
 void glShaderSource(GLuint, GLsizei, const GLchar *const *, const GLint *);
@@ -112,6 +140,15 @@ void glDisable(GLenum);
 void glBlendFunc(GLenum, GLenum);
 void glReadPixels(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 void glFinish(void);
+GLenum glGetError(void);
+void glUniform1i(GLint, GLint);
+void glGenTextures(GLsizei, GLuint *);
+void glDeleteTextures(GLsizei, const GLuint *);
+void glBindTexture(GLenum, GLuint);
+void glTexParameteri(GLenum, GLenum, GLint);
+void glPixelStorei(GLenum, GLint);
+void glCompressedTexImage2D(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *);
+void glCompressedTexSubImage2D(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
 
 static double now(void) {
     struct timespec t;
@@ -194,9 +231,258 @@ static double run(GLuint prog, int layers, double seconds) {
     return frames / (now() - start);
 }
 
+// ---- ASTC ----
+
+typedef struct {
+    int bx, by, w, h;  // 块的宽高、图的宽高（像素）
+    GLenum format;
+    unsigned char *blocks;
+    int size;  // 压缩数据的字节数
+} Astc;
+
+// 读 astcenc 的 .astc 文件：16 字节文件头（魔数、块尺寸、图尺寸）后面紧跟各个 16 字节的块。
+static int load_astc(const char *dir, const char *name, int srgb, Astc *a) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s.astc", dir, name);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("打不开 %s\n", path);
+        return 0;
+    }
+    unsigned char h[16];
+    if (read(fd, h, 16) != 16 || h[0] != 0x13 || h[1] != 0xAB || h[2] != 0xA1 || h[3] != 0x5C) {
+        printf("%s 不是 .astc 文件\n", path);
+        close(fd);
+        return 0;
+    }
+    static const unsigned char dims[][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6},
+                                            {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    a->bx = h[4];
+    a->by = h[5];
+    a->w = h[7] | h[8] << 8 | h[9] << 16;
+    a->h = h[10] | h[11] << 8 | h[12] << 16;
+    a->format = 0;
+    for (int i = 0; i < 14; i++)
+        if (dims[i][0] == a->bx && dims[i][1] == a->by)
+            a->format = (srgb ? GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4 : GL_COMPRESSED_RGBA_ASTC_4x4) + i;
+    a->size = ((a->w + a->bx - 1) / a->bx) * ((a->h + a->by - 1) / a->by) * 16;
+    a->blocks = malloc(a->size);
+    long got = 0, r;
+    while (got < a->size && (r = read(fd, a->blocks + got, a->size - got)) > 0) got += r;
+    close(fd);
+    if (!a->format || got != a->size) {
+        printf("%s 读不全或块尺寸 %dx%d 不认识\n", path, a->bx, a->by);
+        return 0;
+    }
+    return 1;
+}
+
+static GLuint new_texture(GLenum min_filter) {
+    GLuint t;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, min_filter == GL_LINEAR ? GL_LINEAR : GL_NEAREST);
+    return t;
+}
+
+// 把纹理铺满 w×h 画出来，读回像素写到 <目录>/<名字>.out。
+static int draw_and_save(int w, int h, const char *dir, const char *name) {
+    glViewport(0, 0, w, h);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    unsigned char *px = malloc((size_t)w * h * 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    GLenum err = glGetError();
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s.out", dir, name);
+    int fd = open(path, O_WRONLY_CREAT_TRUNC, 0644);
+    long left = (long)w * h * 4, off = 0, r;
+    while (left > 0 && (r = write(fd, px + off, left)) > 0) off += r, left -= r;
+    close(fd);
+    free(px);
+    printf("  %s：%dx%d 已读回%s\n", name, w, h, err ? "（有 GL 错误）" : "");
+    return err == 0;
+}
+
+// 一直传新纹理（每张都画一下，逼驱动真的传完），量每秒能传多少。
+static void upload_bench(const Astc *a, const char *name, double seconds) {
+    glViewport(0, 0, 64, 64);
+    GLuint tex[8];
+    int n = 0;
+    double start = now();
+    while (now() - start < seconds) {
+        for (int i = 0; i < 8; i++) {
+            tex[i] = new_texture(GL_NEAREST);
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, a->format, a->w, a->h, 0, a->size, a->blocks);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        glFinish();
+        glDeleteTextures(8, tex);
+        n += 8;
+    }
+    double t = now() - start;
+    printf("上传 %s（%dx%d）：%.0f 张/秒，%.0f MB/秒（压缩数据），每张 %.2f 毫秒\n", name, a->w, a->h, n / t,
+           n * (double)a->size / t / 1e6, t / n * 1e3);
+    printf("RESULT upload_%s_per_s=%.1f\n", name, n / t);
+}
+
+static const char *FS_TEX =
+    "precision highp float; varying vec2 uv; uniform sampler2D tex;\n"
+    "void main() { gl_FragColor = texture2D(tex, uv); }\n";
+
+// 采样：每像素从纹理里取 4 个错开的点再平均，量的是纹理带宽。
+static const char *FS_SAMPLE =
+    "precision highp float; varying vec2 uv; uniform sampler2D tex; uniform float t;\n"
+    "void main() {\n"
+    "  vec2 p = uv * 1.7 + vec2(t, t * 0.3);\n"
+    "  gl_FragColor = (texture2D(tex, p) + texture2D(tex, p + 0.31) + texture2D(tex, p * 1.13)\n"
+    "                  + texture2D(tex, p.yx)) * 0.03;\n"
+    "}\n";
+
+static int astc_main(const char *dir, double seconds) {
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    if (!ext || !strstr(ext, "GL_KHR_texture_compression_astc_ldr")) {
+        printf("GL 不支持 ASTC（没有 GL_KHR_texture_compression_astc_ldr）\n");
+        return 1;
+    }
+    static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    GLuint vbo;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glEnableVertexAttribArray(0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glClearColor(0, 0, 0, 0);
+
+    GLuint tex_prog = program(VS, FS_TEX);
+    glUseProgram(tex_prog);
+    glUniform1i(glGetUniformLocation(tex_prog, "tex"), 0);
+    int ok = 1;
+
+    printf("画面对照（读回的像素写到 %s/*.out）：\n", dir);
+    static const char *names[] = {"t4x4", "t6x6", "t8x8", "t12x12"};
+    Astc a[4], s4, u8, m8;
+    for (int i = 0; i < 4; i++) {
+        if (!load_astc(dir, names[i], 0, &a[i])) return 1;
+        GLuint t = new_texture(GL_NEAREST);
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, a[i].format, a[i].w, a[i].h, 0, a[i].size, a[i].blocks);
+        ok &= draw_and_save(a[i].w, a[i].h, dir, names[i]);
+        glDeleteTextures(1, &t);
+    }
+    // sRGB：采样时转成线性值。
+    if (!load_astc(dir, "s4x4", 1, &s4)) return 1;
+    GLuint t = new_texture(GL_NEAREST);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, s4.format, s4.w, s4.h, 0, s4.size, s4.blocks);
+    ok &= draw_and_save(s4.w, s4.h, dir, "s4x4");
+    glDeleteTextures(1, &t);
+
+    // 局部更新：先画过一次（纹理已经在用），再把中间 512×512 换成另一张图的同一块。游戏边玩边换纹理就是这样。
+    if (!load_astc(dir, "u8x8", 0, &u8)) return 1;
+    const Astc *t8 = &a[2];
+    t = new_texture(GL_NEAREST);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, t8->format, t8->w, t8->h, 0, t8->size, t8->blocks);
+    glViewport(0, 0, 64, 64);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glFinish();
+    {
+        const int x0 = 512, y0 = 512, w = 512, h = 512, row = u8.w / 8;
+        unsigned char *sub = malloc(w / 8 * h / 8 * 16);
+        for (int r = 0; r < h / 8; r++)
+            memcpy(sub + r * (w / 8) * 16, u8.blocks + ((y0 / 8 + r) * row + x0 / 8) * 16, w / 8 * 16);
+        glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, w, h, t8->format, w / 8 * h / 8 * 16, sub);
+        free(sub);
+    }
+    ok &= draw_and_save(t8->w, t8->h, dir, "sub8x8");
+    glDeleteTextures(1, &t);
+
+    // mip：0 级是 t8x8，1 级是另一张 1024×1024 的图，再往下各级是纯色（「空范围」块）。
+    // 缩到 1024×1024 画，正好取 1 级。
+    if (!load_astc(dir, "m8x8", 0, &m8)) return 1;
+    t = new_texture(GL_NEAREST_MIPMAP_NEAREST);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, t8->format, t8->w, t8->h, 0, t8->size, t8->blocks);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 1, m8.format, m8.w, m8.h, 0, m8.size, m8.blocks);
+    {
+        // 空范围块：低 64 位是固定的标记，高 64 位是 RGBA 各 16 位。
+        // 2 级是 512×512，最多 64×64 个块。
+        unsigned char *solid = malloc(64 * 64 * 16);
+        for (int i = 0; i < 64 * 64; i++) {
+            static const unsigned char block[16] = {0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                                    0x00, 0x80, 0x00, 0x40, 0x00, 0xC0, 0xFF, 0xFF};
+            memcpy(solid + i * 16, block, 16);
+        }
+        for (int level = 2, size = 512; size >= 1; level++, size /= 2) {
+            int blocks = (size + 7) / 8;
+            glCompressedTexImage2D(GL_TEXTURE_2D, level, t8->format, size, size, 0, blocks * blocks * 16, solid);
+        }
+        free(solid);
+    }
+    ok &= draw_and_save(m8.w, m8.h, dir, "mip8x8");
+    glDeleteTextures(1, &t);
+
+    upload_bench(&a[0], "4x4", seconds);
+    upload_bench(&a[2], "8x8", seconds);
+    upload_bench(&a[3], "12x12", seconds);
+
+    // 采样：1920×1080，每帧画 16 层、每层换一张纹理（每像素 4 次线性采样）。
+    // 16 张 2048×2048 的 8×8 纹理原样是 16 MiB；要是被解压成 RGBA8 就是 256 MiB，放不进显卡的缓存。
+    GLuint sample = program(VS, FS_SAMPLE);
+    glUseProgram(sample);
+    glUniform1i(glGetUniformLocation(sample, "tex"), 0);
+    GLint tu = glGetUniformLocation(sample, "t");
+    GLuint many[16];
+    for (int i = 0; i < 16; i++) {
+        many[i] = new_texture(GL_LINEAR);
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, t8->format, t8->w, t8->h, 0, t8->size, t8->blocks);
+    }
+    glViewport(0, 0, 1920, 1080);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glFinish();
+    int frames = 0;
+    double start = now();
+    while (now() - start < seconds) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        for (int l = 0; l < 16; l++) {
+            glBindTexture(GL_TEXTURE_2D, many[l]);
+            glUniform1f(tu, frames * 0.01f + l * 0.07f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        if (++frames % 4 == 0) glFinish();
+    }
+    glFinish();
+    double fps = frames / (now() - start);
+    glDisable(GL_BLEND);
+    glDeleteTextures(16, many);
+    printf("采样 8x8（1920x1080，每帧 16 层、每层一张纹理、每像素 4 次）：%.1f 帧/秒\n", fps);
+    printf("RESULT sample_8x8_fps=%.1f\n", fps);
+
+    // 占用：建 64 张 2048×2048 的 8×8 纹理（压缩数据共 64 MiB），停 10 秒让主机量。
+    glUseProgram(tex_prog);
+    glViewport(0, 0, 64, 64);
+    GLuint keep[64];
+    for (int i = 0; i < 64; i++) {
+        keep[i] = new_texture(GL_NEAREST);
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, t8->format, t8->w, t8->h, 0, t8->size, t8->blocks);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glFinish();
+    printf("HOLD 64 张 8x8 纹理已建好，停 10 秒\n");
+    fflush(0);
+    sleep(10);
+    glDeleteTextures(64, keep);
+    glFinish();
+    printf("RESULT astc_draw_ok=%d\n", ok);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
-    int width = argc > 2 ? atoi(argv[1]) : 1920;
-    int height = argc > 2 ? atoi(argv[2]) : 1080;
+    // glbench astc <目录> [秒数]：2048×2048 的 pbuffer 放得下按 1:1 画的纹理。
+    int astc = argc > 2 && strcmp(argv[1], "astc") == 0;
+    int width = astc ? 2048 : argc > 2 ? atoi(argv[1]) : 1920;
+    int height = astc ? 2048 : argc > 2 ? atoi(argv[2]) : 1080;
     double seconds = argc > 3 ? atoi(argv[3]) : 3;
 
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -223,6 +509,7 @@ int main(int argc, char **argv) {
     }
     printf("GL_RENDERER: %s\n", (const char *)glGetString(GL_RENDERER));
     printf("分辨率 %dx%d，每项 %d 秒\n", width, height, (int)seconds);
+    if (astc) return astc_main(argv[2], seconds);
 
     static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     GLuint vbo;

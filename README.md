@@ -72,7 +72,8 @@
       macOS 上走 MoltenVK：1080p 下 GLES 填充 3460 帧/秒、复杂着色器 2843 帧/秒，软件渲染分别是 131 和 65
       （`tools/guest-glbench`）。Windows 上走显卡驱动的 Vulkan（ARM64 真机，NVIDIA 显卡）：填充 3221、着色器 4696 帧/秒，
       软件渲染 188 和 119，触摸到画面 7.1 毫秒（软件渲染 13.4）。有 gfxstream 的库就自动用，没有就退回软件渲染
-      （`--gpu`，见 [AGENTS.md](AGENTS.md)）
+      （`--gpu`，见 [AGENTS.md](AGENTS.md)）。Mac 上游戏的 ASTC 压缩纹理直接交给显卡（gfxstream 原来先解压成普通纹理）：
+      新建纹理快 17–30 倍、显存省九成（[docs/research/gpu.md](docs/research/gpu.md)）
 - [x] 磁盘后端：安卓稀疏镜像、写时复制、GPT 组合盘（原始镜像只读，改动落在实例目录）
 - [x] 启动安卓 17（AOSP Cuttlefish arm64）到桌面：`peregrine boot --image <镜像目录> --instance <实例目录>`
 - [x] 传感器（加速度、陀螺仪、地磁、光线、气压等）的主机侧
@@ -123,6 +124,8 @@
 
 - [ ] Windows x64 上的 GPU 加速实测（库照样能构建，但 x64 上安卓还起不来）
 - [ ] 蓝牙、电话、定位、摄像头、麦克风的主机侧
+- [ ] 安卓里的 ANGLE 只建得出 GLES 2.0 的上下文（系统属性写的是 3.1），只支持 GLES 3 的应用可能打不开；
+      走 Vulkan 的游戏不受影响。原因还没查
 - [ ] 与现有模拟器的性能对比
 
 ## 构建

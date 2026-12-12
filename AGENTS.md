@@ -154,6 +154,9 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 会按寄存器地址列出陷出最多的 30 个。`bench` 里「客户机」开头的几项是在安卓里跑同一段代码
 （`tools/guest-probe`），和主机上的结果直接对比，包括缓存维护指令、第一次执行一页代码的代价。
 `tools/guest-glbench` 在安卓里量 GLES 的填充率和着色器算力，用来对比软件渲染和显卡渲染（构建方法见它的 `build.sh`）。
+同一目录的 `glbench astc` 和 `vkastc`（Vulkan）测 ASTC 压缩纹理：读回像素和 astcenc 的结果逐像素对照，再量上传、
+局部更新的速度和显存占用（数据和对照程序：`astc/make-astc.sh`）。改 gfxstream 的纹理相关代码后用它们验证。
+gfxstream 的日志里每个应用建 VkDevice 时有一行 `ASTC emulation:off/on`：Mac 上打了补丁 0004 应该是 off。
 隐藏命令 `peregrine hv-bench`（只在 ARM64 主机上有）单独量 hypervisor 本身读写一次寄存器、发一次中断要多久。
 
 看客户机开机时 CPU 花在哪：开机时设 `PEREGRINE_PC_SAMPLE_US=1000`（每个 vCPU 每毫秒采一次 PC，

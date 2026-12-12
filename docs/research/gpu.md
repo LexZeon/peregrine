@@ -19,6 +19,33 @@ SurfaceFlinger 和显示。`GL_RENDERER` 分别是 `ANGLE (Google, Vulkan 1.3.0 
 `ANGLE (Apple, Vulkan 1.4.357 (Virtio-GPU GFXStream (Apple M2 Max) …), gfxstream (MoltenVK)-26.2.99)`。
 SurfaceFlinger、开机动画、系统界面也都跑在主机 GPU 上（`dumpsys SurfaceFlinger` 的 GLES 一行同上）。
 
+## ASTC 压缩纹理（2026-12-11）
+
+手游的纹理大多是 ASTC。Apple 的显卡本身支持全部 ASTC 格式（MoltenVK 报 `textureCompressionASTC_LDR=1`，4×4 到 12×12
+在优化排布下都能采样、过滤、拷贝），但压缩格式没有线性排布。gfxstream 原来要求两种排布都支持，不然就「模拟」：
+每张 ASTC 纹理另建一张 RGBA8，数据传上来后用计算着色器解压进去，之后采样的是解压后的那张。补丁 0004
+（`scripts/gfxstream-patches`）改成只看优化排布，Mac 上就直接用原生 ASTC。日志里每个应用建 VkDevice 时的
+`ASTC emulation:off/on` 说明用的是哪种。
+
+M2 Max 上用 `tools/guest-glbench/vkastc`（安卓里直接调 Vulkan，游戏多半是这样）量的，2048×2048 的纹理：
+
+| 项目 | 模拟（补丁前） | 原生（补丁后） | |
+|---|---|---|---|
+| 新建并上传 4×4 | 4.30 毫秒 | 0.18 毫秒 | 24× |
+| 新建并上传 8×8 | 2.06 毫秒 | 0.12 毫秒 | 17× |
+| 新建并上传 12×12 | 3.30 毫秒 | 0.11 毫秒 | 30× |
+| 局部更新（已在用的纹理里换 256×256） | 2.48 毫秒 | 0.67 毫秒 | 3.7× |
+| 留着 64 张 8×8（原样 64 MiB）时主机进程多占 | 1144 MB | 112 MB | |
+| 日志「Compressed image is being transitioned from readable to writable」 | 1211 条 | 0 | |
+
+最后一行就是玩游戏时刷屏的那条警告（一局绝区零 4920 条）。画面对照：把纹理 blit 成 RGBA8 读回，和 astcenc 自己解出来的
+结果逐像素比，两种都对（最多差 1，舍入）。数据和对照程序见 `tools/guest-glbench/astc/make-astc.sh`。
+
+走 GLES（ANGLE）时两种几乎没差别：`glbench astc` 量到上传、采样速度一样，画面也都对（另外测了 sRGB、mip、局部更新）。
+模拟版日志里 ANGLE 只为 sRGB 的 ASTC 建了解压管线，普通 ASTC 没交给 gfxstream 模拟。另外顺带发现：安卓里的 ANGLE
+只建得出 GLES 2.0 的上下文（要 3.0 返回 `EGL_BAD_MATCH`，SurfaceFlinger 的 RenderEngine 也是 2.0），虽然
+`ro.opengles.version` 是 3.1。只支持 GLES 3 的应用可能因此打不开，原因还没查。
+
 画面怎么上屏（1080×2400，开机后连续 10 秒开关应用列表，两轮）：
 
 | 显示路径 | 播放器进程 CPU（含 vCPU） | 每帧的额外工作 |
