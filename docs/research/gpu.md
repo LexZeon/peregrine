@@ -72,6 +72,27 @@ MoltenVK 不认识，直接忽略。设环境变量 `GFXSTREAM_NO_PROVOKING_VERT
 三角形的顶点轮换一下，条带、扇形另算，没有索引的绘制要先生成索引），ANGLE 的 Metal 后端就是这么做的。
 补丁后 ASTC 的两套测试（`glbench astc`、`vkastc`）照样逐像素全对，速度没变。
 
+## 设置页只剩色块（2026-12-12）
+
+用显卡渲染时，设置页的文字和图标都画不出来，只剩卡片和色块，状态栏的电池图标成了一团噪点；软件渲染时都正常。
+这时 ANGLE 在设置和系统界面里报 `initMemoryAndNonZeroFillIfNeeded` 失败（`VK_ERROR_FEATURE_NOT_PRESENT`）。
+
+ANGLE 在分块渲染的显卡（Apple 的就是）上模拟 `GL_EXT_multisampled_render_to_texture`：给隐式的多重采样图像要
+「设备本地 + 延迟分配」的显存，颜色图像还带着「输入附件」用途（`vk_helpers.cpp` 的
+`initImplicitMultisampledRenderToTexture`，注释里说找不到合适显存的情况不处理）。MoltenVK 不让带输入附件的图像用
+延迟分配（Metal 的无存储纹理不能当纹理读）。在安卓里直接问驱动（4 倍多重采样，显存类型 2 是延迟分配的）：
+
+| 图像用途 | 允许的显存类型 |
+|---|---|
+| 暂存 + 颜色 + 输入附件（ANGLE 的颜色图像） | 0、1 |
+| 暂存 + 颜色 | 0、1、2 |
+| 暂存 + 深度模板（ANGLE 的深度模板图像） | 0、2 |
+
+所以 VMA 找不到合适的类型，返回 -8，用到这个扩展的那一遍绘制全丢了。修法是开机参数加
+`androidboot.hardware.angle_feature_overrides_disabled=enableMultisampledRenderToTexture`（只在 macOS 上；镜像的
+`init_graphics.vendor.rc` 把它转成 `debug.angle.feature_overrides_disabled`），ANGLE 不再提供这个扩展，应用改用普通的
+多重采样再解析。之后设置页、电池图标都正常，分配失败 0 次；GLES 3.1 和 `glbench` 的数字不变。
+
 ## 画面上屏和刷新率
 
 画面怎么上屏（1080×2400，开机后连续 10 秒开关应用列表，两轮）：
@@ -173,7 +194,8 @@ meson compile -C build-win-arm64     # 产物 build-win-arm64/host/libgfxstream_
 
 客户机这边什么都不用改：镜像里的 pastel APEX（`/apex/com.google.cf.vulkan/lib64/hw/`）同时带着 `vulkan.pastel.so` 和
 gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、`cpuvulkan.version=0`、
-`hardware.gltransport=virtio-gpu-asg` 就换过去了（`egl=angle` 不变）。
+`hardware.gltransport=virtio-gpu-asg` 就换过去了（`egl=angle` 不变）。macOS 上另加
+`hardware.angle_feature_overrides_disabled=enableMultisampledRenderToTexture`（原因见「设置页只剩色块」）。
 
 我们这边（`crates/peregrine-vmm`）：
 
@@ -207,8 +229,8 @@ gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、
 
 - **KosmicKrisp**：MoltenVK 已被 Khronos 弃用（2026-11），macOS 26 以上推荐 KosmicKrisp（Mesa 的 Vulkan-on-Metal，
   通过 Vulkan 1.4 一致性测试）。gfxstream 用 `ANDROID_EMU_VK_ICD=kosmickrisp` 切换，要再测一遍。
-- **设置页停在骨架屏**：打开设置时 ANGLE 报 `initMemoryAndNonZeroFillIfNeeded` 失败（`VK_ERROR_FEATURE_NOT_PRESENT`，
-  给图像分配显存时），系统界面也报过；补丁 0005 前后都有，GLES 2.0 时也一样。可能就是骨架屏的原因，还没查。
+- **多重采样渲染到纹理**：现在是关掉 ANGLE 的模拟（见「设置页只剩色块」）。要留着它，得让 gfxstream 在主机不给
+  延迟分配时，用普通显存撑起客户机的延迟分配类型（VMA 是整块分配再切的，分配时不知道给哪张图像用）。
 - **flat 变量取最后一个顶点**：见上面「GLES 3.1」一节，要在 gfxstream 里重排索引。
 - **GLES 直通**：现在客户机 GLES 是 ANGLE 翻成 Vulkan。capset 8（gfxstream-gles）+ 主机 ANGLE 是另一条路，等有游戏
   在 ANGLE 上出问题再做。

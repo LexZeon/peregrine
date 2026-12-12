@@ -356,6 +356,16 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
             params.set_bootconfig("androidboot.hardware.vulkan", "ranchu");
             params.set_bootconfig("androidboot.cpuvulkan.version", "0");
             params.set_bootconfig("androidboot.hardware.gltransport", "virtio-gpu-asg");
+            // ANGLE 在分块渲染的显卡（Apple 的就是）上模拟 GL_EXT_multisampled_render_to_texture：隐式的
+            // 多重采样颜色图像带「输入附件」用途，又要求延迟分配（无存储）的显存。MoltenVK 不让带输入附件的
+            // 图像用无存储显存，于是分配失败，那一遍画的东西全丢（设置页只剩色块、电池图标成了噪点）。
+            // 关掉这个模拟，应用改用普通的多重采样再解析。镜像的 init 脚本把它转成
+            // debug.angle.feature_overrides_disabled。
+            #[cfg(target_os = "macos")]
+            params.set_bootconfig(
+                "androidboot.hardware.angle_feature_overrides_disabled",
+                "enableMultisampledRenderToTexture",
+            );
             Some(Accel {
                 renderer,
                 capsets: vec![gfxstream::CAPSET_GFXSTREAM_VULKAN, gfxstream::CAPSET_GFXSTREAM_COMPOSER],
