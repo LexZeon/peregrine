@@ -157,6 +157,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 同一目录的 `glbench astc` 和 `vkastc`（Vulkan）测 ASTC 压缩纹理：读回像素和 astcenc 的结果逐像素对照，再量上传、
 局部更新的速度和显存占用（数据和对照程序：`astc/make-astc.sh`）。改 gfxstream 的纹理相关代码后用它们验证。
 gfxstream 的日志里每个应用建 VkDevice 时有一行 `ASTC emulation:off/on`：Mac 上打了补丁 0004 应该是 off。
+`glbench gles3` 建 GLES 3 上下文，检查版本、flat 变量取哪个顶点、实例化、变换反馈、计算着色器；Mac 上打了补丁 0005
+应该是 `RESULT version=3.1 flat_vertex=1 instanced=1 xfb=1 compute=1`（没打只有 GLES 2.0，建不出上下文）。
 隐藏命令 `peregrine hv-bench`（只在 ARM64 主机上有）单独量 hypervisor 本身读写一次寄存器、发一次中断要多久。
 
 看客户机开机时 CPU 花在哪：开机时设 `PEREGRINE_PC_SAMPLE_US=1000`（每个 vCPU 每毫秒采一次 PC，

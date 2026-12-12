@@ -13,7 +13,8 @@ Windows 构建）保留，跨平台的库照常用，但新功能只在 Mac 上�
 
 2026-12-11 之后加的功能**都没在 Windows 上实测过**：拖入文件的画面提示和进度卡片（`drop_ui.rs`）、声音（`audio.rs`）、
 gfxstream 补丁 0004（ASTC 纹理只要优化排布支持就用原生的；Windows 构建也会打上，骁龙显卡要是支持 ASTC 就会从模拟换成原生，
-NVIDIA 显卡不支持 ASTC，照旧模拟）。
+NVIDIA 显卡不支持 ASTC，照旧模拟）、补丁 0005（主机驱动没有 `VK_EXT_provoking_vertex` 时替它报上，让安卓里的 GLES 从 2.0
+变成 3.1；NVIDIA 的驱动本来就有这个扩展，应该不受影响，骁龙的不清楚）。
 它们都能编译（拖入界面是纯 egui；声音走 cpal 的 WASAPI），恢复时先在真机上过一遍。
 
 ## 想法和要做的事

@@ -1,0 +1,87 @@
+--- a/host/vulkan/cereal/common/vk_struct_id.h
++++ b/host/vulkan/cereal/common/vk_struct_id.h
+@@ -120,6 +120,8 @@
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT);
+ REGISTER_VK_STRUCT_ID(VkPhysicalDevicePrivateDataFeatures,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES);
++REGISTER_VK_STRUCT_ID(VkPhysicalDeviceProvokingVertexFeaturesEXT,
++                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT);
+ REGISTER_VK_STRUCT_ID(VkPhysicalDeviceInlineUniformBlockFeatures,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES);
+ REGISTER_VK_STRUCT_ID(VkPhysicalDeviceRobustness2FeaturesEXT,
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -2081,6 +2081,13 @@
+             ycbcrFeatures->samplerYcbcrConversion |= m_vkEmulation->isYcbcrEmulationEnabled();
+         }
+ 
++        VkPhysicalDeviceProvokingVertexFeaturesEXT* provokingVertexFeatures =
++            vk_find_struct<VkPhysicalDeviceProvokingVertexFeaturesEXT>(pFeatures);
++        if (provokingVertexFeatures != nullptr && needEmulatedProvokingVertex(vk, physicalDevice)) {
++            provokingVertexFeatures->provokingVertexLast = VK_TRUE;
++            provokingVertexFeatures->transformFeedbackPreservesProvokingVertex = VK_FALSE;
++        }
++
+         // Disable a set of Vulkan features if BypassVulkanDeviceFeatureOverrides is NOT enabled.
+         if (!m_vkEmulation->getFeatures().BypassVulkanDeviceFeatureOverrides.enabled()) {
+             VkPhysicalDeviceVulkan11Features* vulkan11Features =
+@@ -2867,6 +2874,15 @@
+         }
+ #endif
+ 
++        if (!hasDeviceExtension(properties, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME) &&
++            needEmulatedProvokingVertex(vk, physicalDevice)) {
++            VkExtensionProperties provoking_vertex_props;
++            strncpy(provoking_vertex_props.extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
++                    sizeof(provoking_vertex_props.extensionName));
++            provoking_vertex_props.specVersion = VK_EXT_PROVOKING_VERTEX_SPEC_VERSION;
++            properties.push_back(provoking_vertex_props);
++        }
++
+         if (enableProtectedMemoryEmulation()) {
+             if (!hasDeviceExtension(properties, VK_EXT_PIPELINE_PROTECTED_ACCESS_EXTENSION_NAME)) {
+                 // Enable VK_EXT_pipeline_protected_access extension support
+@@ -2917,6 +2933,17 @@
+         VkDeviceCreateInfo createInfoFiltered;
+         deepcopy_VkDeviceCreateInfo(pool, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, pCreateInfo,
+                                       &createInfoFiltered);
++
++        // See needEmulatedProvokingVertex(): the host driver does not know the extension.
++        if (needEmulatedProvokingVertex(vk, physicalDevice)) {
++            updatedDeviceExtensions.erase(
++                std::remove_if(updatedDeviceExtensions.begin(), updatedDeviceExtensions.end(),
++                               [](const char* name) {
++                                   return strcmp(name, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME) == 0;
++                               }),
++                updatedDeviceExtensions.end());
++            vk_struct_chain_filter<VkPhysicalDeviceProvokingVertexFeaturesEXT>(&createInfoFiltered);
++        }
+ 
+         // According to the spec, it seems that the application can use compressed texture formats
+         // without enabling the feature when creating the VkDevice, as long as
+@@ -9855,6 +9882,25 @@
+         properties.resize(propertyCount);
+         return vk->vkEnumerateDeviceExtensionProperties(physicalDevice, pLayerName, &propertyCount,
+                                                         properties.data());
++    }
++
++    // VK_EXT_provoking_vertex: GLES uses the last vertex of a primitive for flat varyings, and
++    // ANGLE caps the guest at GLES 2.0 unless provokingVertexLast is supported. Metal (MoltenVK)
++    // only has the first-vertex convention. When the host driver lacks the extension, advertise it
++    // anyway and drop it before calling the driver: flat varyings then take the first vertex's
++    // value, which only matters when they differ within a primitive. Set
++    // GFXSTREAM_NO_PROVOKING_VERTEX_EMULATION=1 to turn this off.
++    bool needEmulatedProvokingVertex(VulkanDispatch* vk, VkPhysicalDevice physicalDevice) {
++        if (gfxstream::base::getEnvironmentVariable("GFXSTREAM_NO_PROVOKING_VERTEX_EMULATION") ==
++            "1") {
++            return false;
++        }
++        std::vector<VkExtensionProperties> properties;
++        if (enumerateDeviceExtensionProperties(vk, physicalDevice, nullptr, properties) !=
++            VK_SUCCESS) {
++            return false;
++        }
++        return !hasDeviceExtension(properties, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+     }
+ 
+     // VK_ANDROID_native_buffer

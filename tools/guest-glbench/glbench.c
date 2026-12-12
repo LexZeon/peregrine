@@ -9,6 +9,9 @@
 //       glbench astc <目录> [秒数]：ASTC 压缩纹理。目录里放 astcenc 编码的 .astc 文件（见 make-astc.sh）：
 //       逐张 1:1 画出来、读回像素写成 <名字>.out（主机对照 astcenc 自己解出来的结果，见 check-astc.py），
 //       再量上传和采样的速度，最后建 64 张 2048×2048 的 8×8 纹理停 10 秒，留给主机量显存占用。
+//
+//       glbench gles3：建 GLES 3 上下文，逐项检查 3.0 / 3.1 的功能（flat 着色取哪个顶点、实例化、
+//       变换反馈、计算着色器），每项打印结果，最后一行 RESULT 汇总。
 
 #include <stddef.h>
 #include <stdint.h>
@@ -67,6 +70,7 @@ typedef unsigned int EGLBoolean, EGLenum;
 #define EGL_PBUFFER_BIT 0x0001
 #define EGL_RENDERABLE_TYPE 0x3040
 #define EGL_OPENGL_ES2_BIT 0x0004
+#define EGL_OPENGL_ES3_BIT 0x0040
 #define EGL_WIDTH 0x3057
 #define EGL_HEIGHT 0x3056
 #define EGL_CONTEXT_CLIENT_VERSION 0x3098
@@ -149,6 +153,31 @@ void glTexParameteri(GLenum, GLenum, GLint);
 void glPixelStorei(GLenum, GLint);
 void glCompressedTexImage2D(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *);
 void glCompressedTexSubImage2D(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
+
+// ---- GLES 3.0 / 3.1（glbench gles3 用）----
+#define GL_SHADING_LANGUAGE_VERSION 0x8B8C
+#define GL_MAJOR_VERSION 0x821B
+#define GL_MINOR_VERSION 0x821C
+#define GL_POINTS 0x0000
+#define GL_INTERLEAVED_ATTRIBS 0x8C8C
+#define GL_RASTERIZER_DISCARD 0x8C89
+#define GL_TRANSFORM_FEEDBACK_BUFFER 0x8C8E
+#define GL_SHADER_STORAGE_BUFFER 0x90D2
+#define GL_COMPUTE_SHADER 0x91B9
+#define GL_DYNAMIC_READ 0x88E9
+#define GL_MAP_READ_BIT 0x0001
+#define GL_ALL_BARRIER_BITS 0xFFFFFFFFu
+void glGetIntegerv(GLenum, GLint *);
+void glDisableVertexAttribArray(GLuint);
+void glDrawArraysInstanced(GLenum, GLint, GLsizei, GLsizei);
+void glTransformFeedbackVaryings(GLuint, GLsizei, const GLchar *const *, GLenum);
+void glBeginTransformFeedback(GLenum);
+void glEndTransformFeedback(void);
+void glBindBufferBase(GLenum, GLuint, GLuint);
+void *glMapBufferRange(GLenum, ptrdiff_t, ptrdiff_t, unsigned int);
+unsigned char glUnmapBuffer(GLenum);
+void glDispatchCompute(GLuint, GLuint, GLuint);
+void glMemoryBarrier(unsigned int);
 
 static double now(void) {
     struct timespec t;
@@ -478,11 +507,197 @@ static int astc_main(const char *dir, double seconds) {
     return ok ? 0 : 1;
 }
 
+// ---- glbench gles3 ----
+// 64×64 的 pbuffer。每项不过就打印原因，返回 0 / 1。
+
+static GLuint link_checked(GLuint p, const char *what) {
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) printf("%s：程序链接失败\n", what);
+    return ok ? p : 0;
+}
+
+static GLuint program3(const char *vs, const char *fs, const char *what) {
+    GLuint p = glCreateProgram();
+    glAttachShader(p, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(p, compile(GL_FRAGMENT_SHADER, fs));
+    glBindAttribLocation(p, 0, "pos");
+    glBindAttribLocation(p, 1, "color");
+    return link_checked(p, what);
+}
+
+static void pixel(int x, int y, GLubyte out[4]) {
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+}
+
+// flat 变量取哪个顶点的值。GLES 规定取图元的最后一个顶点（provoking vertex），Vulkan 默认取第一个，
+// 要 VK_EXT_provoking_vertex 才能改。三个顶点分别是红、绿、蓝，盖满画面，看中间是什么颜色。
+// 返回取的是第几个顶点（1..3），看不出来返回 0。
+static int check_flat(void) {
+    static const char *vs = "#version 300 es\n"
+        "in vec2 pos; in vec4 color; flat out vec4 c;\n"
+        "void main() { c = color; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *fs = "#version 300 es\n"
+        "precision mediump float; flat in vec4 c; out vec4 o;\n"
+        "void main() { o = c; }\n";
+    static const float v[] = {-1, -1, 1, 0, 0, 1,   3, -1, 0, 1, 0, 1,   -1, 3, 0, 0, 1, 1};
+    GLuint p = program3(vs, fs, "flat");
+    if (!p) return 0;
+    GLuint vbo;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 24, 0);
+    glVertexAttribPointer(1, 4, GL_FLOAT, 0, 24, (void *)8);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glUseProgram(p);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    GLubyte c[4];
+    pixel(32, 32, c);
+    glDisableVertexAttribArray(1);
+    printf("flat 着色：画面中间是 (%d,%d,%d)，", c[0], c[1], c[2]);
+    int which = c[0] > 200 && c[1] < 50 && c[2] < 50 ? 1 : c[1] > 200 && c[0] < 50 && c[2] < 50 ? 2
+              : c[2] > 200 && c[0] < 50 && c[1] < 50 ? 3 : 0;
+    if (which) printf("取的是第 %d 个顶点（GLES 规定第 3 个）\n", which);
+    else printf("看不出取的是哪个顶点\n");
+    return which;
+}
+
+// 实例化：画 4 个实例，每个占一个象限，颜色由 flat 的 gl_InstanceID 决定（一个图元里各顶点相同，
+// 是 flat 最常见的用法，和取哪个顶点无关）。
+static int check_instanced(void) {
+    static const char *vs = "#version 300 es\n"
+        "in vec2 pos; flat out int inst;\n"
+        "void main() {\n"
+        "  inst = gl_InstanceID;\n"
+        "  vec2 o = vec2(float(gl_InstanceID % 2), float(gl_InstanceID / 2)) - 0.5;\n"
+        "  gl_Position = vec4(pos * 0.5 + o, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs = "#version 300 es\n"
+        "precision mediump float; flat in int inst; out vec4 o;\n"
+        "void main() { o = vec4(float(inst) * 0.25, 1.0 - float(inst) * 0.25, 0.5, 1.0); }\n";
+    static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    GLuint p = program3(vs, fs, "实例化");
+    if (!p) return 0;
+    GLuint vbo;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glUseProgram(p);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 4);
+    int ok = 1;
+    for (int i = 0; i < 4; i++) {
+        GLubyte c[4];
+        pixel(16 + 32 * (i % 2), 16 + 32 * (i / 2), c);
+        int r = (int)(i * 0.25f * 255 + 0.5f), g = 255 - r;
+        if (c[0] < r - 2 || c[0] > r + 2 || c[1] < g - 2 || c[1] > g + 2) {
+            printf("实例化：第 %d 个实例颜色是 (%d,%d,%d)，应该是 (%d,%d,128)\n", i, c[0], c[1], c[2], r, g);
+            ok = 0;
+        }
+    }
+    if (ok) printf("实例化：4 个实例的位置和颜色都对\n");
+    return ok;
+}
+
+// 变换反馈：顶点着色器写 gl_VertexID * 2 + 1，抓进缓冲读回来。MoltenVK 上 ANGLE 用顶点阶段写存储缓冲来模拟。
+static int check_xfb(void) {
+    static const char *vs = "#version 300 es\n"
+        "out float v;\n"
+        "void main() { v = float(gl_VertexID) * 2.0 + 1.0; gl_Position = vec4(0.0); gl_PointSize = 1.0; }\n";
+    static const char *fs = "#version 300 es\n"
+        "precision mediump float; out vec4 o; void main() { o = vec4(1.0); }\n";
+    GLuint p = glCreateProgram();
+    glAttachShader(p, compile(GL_VERTEX_SHADER, vs));
+    glAttachShader(p, compile(GL_FRAGMENT_SHADER, fs));
+    const char *names[] = {"v"};
+    glTransformFeedbackVaryings(p, 1, names, GL_INTERLEAVED_ATTRIBS);
+    if (!link_checked(p, "变换反馈")) return 0;
+    GLuint buf;
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 8 * sizeof(float), 0, GL_DYNAMIC_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+    glDisableVertexAttribArray(0);
+    glUseProgram(p);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, 0, 8);
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    glEnableVertexAttribArray(0);
+    const float *f = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 8 * sizeof(float), GL_MAP_READ_BIT);
+    if (!f) {
+        printf("变换反馈：映射缓冲失败 %#x\n", glGetError());
+        return 0;
+    }
+    int ok = 1;
+    for (int i = 0; i < 8; i++) ok &= f[i] == i * 2 + 1;
+    printf("变换反馈：读回 %g %g %g … %g，%s\n", f[0], f[1], f[2], f[7], ok ? "对" : "不对（应该是 1 3 5 … 15）");
+    glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
+    return ok;
+}
+
+// 计算着色器（GLES 3.1）：256 个线程各写 i*i 进存储缓冲，读回来核对。
+static int check_compute(void) {
+    static const char *cs = "#version 310 es\n"
+        "layout(local_size_x = 64) in;\n"
+        "layout(std430, binding = 0) buffer B { uint d[]; };\n"
+        "void main() { uint i = gl_GlobalInvocationID.x; d[i] = i * i; }\n";
+    GLuint p = glCreateProgram();
+    glAttachShader(p, compile(GL_COMPUTE_SHADER, cs));
+    if (!link_checked(p, "计算着色器")) return 0;
+    GLuint buf;
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 256 * 4, 0, GL_DYNAMIC_READ);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glUseProgram(p);
+    glDispatchCompute(4, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    const uint32_t *d = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 256 * 4, GL_MAP_READ_BIT);
+    if (!d) {
+        printf("计算着色器：映射缓冲失败 %#x\n", glGetError());
+        return 0;
+    }
+    int bad = 0;
+    for (uint32_t i = 0; i < 256; i++) bad += d[i] != i * i;
+    printf("计算着色器：256 个值 %s\n", bad ? "有错" : "全对");
+    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    return !bad;
+}
+
+static int gles3_main(void) {
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    printf("GL_VERSION: %s\n", (const char *)glGetString(GL_VERSION));
+    printf("GLSL: %s\n", (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    int flat = check_flat();
+    int inst = check_instanced();
+    int xfb = check_xfb();
+    int comp = major > 3 || (major == 3 && minor >= 1) ? check_compute() : -1;
+    if (comp < 0) printf("计算着色器：不是 GLES 3.1，跳过\n");
+    GLenum err = glGetError();
+    if (err) printf("还有没取走的 GL 错误：%#x\n", err);
+    printf("RESULT version=%d.%d flat_vertex=%d instanced=%d xfb=%d compute=%d\n", major, minor, flat, inst,
+           xfb, comp);
+    return !(inst && xfb && comp != 0);
+}
+
 int main(int argc, char **argv) {
+    // glbench gles3：64×64 的 pbuffer、GLES 3 上下文。
+    int gles3 = argc > 1 && strcmp(argv[1], "gles3") == 0;
     // glbench astc <目录> [秒数]：2048×2048 的 pbuffer 放得下按 1:1 画的纹理。
     int astc = argc > 2 && strcmp(argv[1], "astc") == 0;
-    int width = astc ? 2048 : argc > 2 ? atoi(argv[1]) : 1920;
-    int height = astc ? 2048 : argc > 2 ? atoi(argv[2]) : 1080;
+    int width = gles3 ? 64 : astc ? 2048 : argc > 2 ? atoi(argv[1]) : 1920;
+    int height = gles3 ? 64 : astc ? 2048 : argc > 2 ? atoi(argv[2]) : 1080;
     double seconds = argc > 3 ? atoi(argv[3]) : 3;
 
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -491,7 +706,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     const EGLint attrs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-                            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+                            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                            gles3 ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT, EGL_NONE};
     EGLConfig config;
     EGLint n = 0;
     if (!eglChooseConfig(dpy, attrs, &config, 1, &n) || n == 0) {
@@ -501,13 +717,14 @@ int main(int argc, char **argv) {
     const EGLint surface_attrs[] = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE};
     EGLSurface surface = eglCreatePbufferSurface(dpy, config, surface_attrs);
     eglBindAPI(EGL_OPENGL_ES_API);
-    const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, gles3 ? 3 : 2, EGL_NONE};
     EGLContext ctx = eglCreateContext(dpy, config, 0, ctx_attrs);
     if (!surface || !ctx || !eglMakeCurrent(dpy, surface, surface, ctx)) {
         printf("建上下文失败：%#x\n", eglGetError());
         return 1;
     }
     printf("GL_RENDERER: %s\n", (const char *)glGetString(GL_RENDERER));
+    if (gles3) return gles3_main();
     printf("分辨率 %dx%d，每项 %d 秒\n", width, height, (int)seconds);
     if (astc) return astc_main(argv[2], seconds);
 

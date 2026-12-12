@@ -73,7 +73,8 @@
       （`tools/guest-glbench`）。Windows 上走显卡驱动的 Vulkan（ARM64 真机，NVIDIA 显卡）：填充 3221、着色器 4696 帧/秒，
       软件渲染 188 和 119，触摸到画面 7.1 毫秒（软件渲染 13.4）。有 gfxstream 的库就自动用，没有就退回软件渲染
       （`--gpu`，见 [AGENTS.md](AGENTS.md)）。Mac 上游戏的 ASTC 压缩纹理直接交给显卡（gfxstream 原来先解压成普通纹理）：
-      新建纹理快 17–30 倍、显存省九成（[docs/research/gpu.md](docs/research/gpu.md)）
+      新建纹理快 17–30 倍、显存省九成（[docs/research/gpu.md](docs/research/gpu.md)）。安卓里的 GLES 是 3.1
+      （ANGLE 要的 `VK_EXT_provoking_vertex` MoltenVK 没有，由 gfxstream 替它报上，代价见下面已知问题）
 - [x] 磁盘后端：安卓稀疏镜像、写时复制、GPT 组合盘（原始镜像只读，改动落在实例目录）
 - [x] 启动安卓 17（AOSP Cuttlefish arm64）到桌面：`peregrine boot --image <镜像目录> --instance <实例目录>`
 - [x] 传感器（加速度、陀螺仪、地磁、光线、气压等）的主机侧
@@ -117,6 +118,9 @@
 - [ ] Windows x64：只有虚拟化层，机器模型没写，也没在真机上跑过（Windows 暂停开发，见 [docs/windows.md](docs/windows.md)）
 - [ ] 声音的延迟约 0.18 秒：安卓的音频驱动层（镜像里自带的 AIDL 默认实现）把混音周期写死成 85 毫秒（4096 帧），
       声卡缓冲又是 85 毫秒。要降得换掉安卓里的音频驱动层（或者做 AAudio 的 MMAP 低延迟通路）
+- [ ] Mac 上 GLES 的 flat 变量取图元的第一个顶点（GLES 规定取最后一个）。Metal 只支持第一个；为了让 ANGLE 开放
+      GLES 3.x，gfxstream 替 MoltenVK 报了 `VK_EXT_provoking_vertex`（补丁 0005）。一个图元里各顶点的 flat 值相同时
+      （最常见的用法，比如实例号、材质号）没区别，不同时会取到另一个顶点的值。要彻底解决得在 gfxstream 里重排索引
 - [ ] 只能装有 64 位 ARM（arm64-v8a）版本的应用。系统镜像是纯 64 位的，Apple Silicon 和新的 ARM 大核本身也不能执行
       32 位 ARM 代码；只有 32 位版本的老应用（谷歌商店 2019 年起要求 64 位）安装时会提示装不了，要支持得做 32→64 位的指令翻译
 
@@ -124,8 +128,6 @@
 
 - [ ] Windows x64 上的 GPU 加速实测（库照样能构建，但 x64 上安卓还起不来）
 - [ ] 蓝牙、电话、定位、摄像头、麦克风的主机侧
-- [ ] 安卓里的 ANGLE 只建得出 GLES 2.0 的上下文（系统属性写的是 3.1），只支持 GLES 3 的应用可能打不开；
-      走 Vulkan 的游戏不受影响。原因还没查
 - [ ] 与现有模拟器的性能对比
 
 ## 构建

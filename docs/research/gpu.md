@@ -42,9 +42,37 @@ M2 Max 上用 `tools/guest-glbench/vkastc`（安卓里直接调 Vulkan，游戏�
 结果逐像素比，两种都对（最多差 1，舍入）。数据和对照程序见 `tools/guest-glbench/astc/make-astc.sh`。
 
 走 GLES（ANGLE）时两种几乎没差别：`glbench astc` 量到上传、采样速度一样，画面也都对（另外测了 sRGB、mip、局部更新）。
-模拟版日志里 ANGLE 只为 sRGB 的 ASTC 建了解压管线，普通 ASTC 没交给 gfxstream 模拟。另外顺带发现：安卓里的 ANGLE
-只建得出 GLES 2.0 的上下文（要 3.0 返回 `EGL_BAD_MATCH`，SurfaceFlinger 的 RenderEngine 也是 2.0），虽然
-`ro.opengles.version` 是 3.1。只支持 GLES 3 的应用可能因此打不开，原因还没查。
+模拟版日志里 ANGLE 只为 sRGB 的 ASTC 建了解压管线，普通 ASTC 没交给 gfxstream 模拟。另外顺带发现安卓里的 ANGLE
+只建得出 GLES 2.0 的上下文，原因和修法见下一节。
+
+## GLES 3.1（2026-12-12）
+
+原来安卓里的 ANGLE 只建得出 GLES 2.0 的上下文（要 3.0 返回 `EGL_BAD_MATCH`，SurfaceFlinger 的 RenderEngine 也是 2.0），
+虽然 `ro.opengles.version` 是 3.1。原因在 ANGLE（镜像里的是 `b1320fdb`）的 `vk_renderer.cpp`：`getMaxSupportedESVersion()`
+在 `VK_EXT_provoking_vertex` 的 `provokingVertexLast` 不支持时把版本压到 2.0。GLES 的 flat 变量取图元最后一个顶点的值，
+Vulkan 默认取第一个，要这个扩展才能改。其他条件（独立混合、标准采样位置、顶点阶段写存储缓冲、描述符数量）都满足，
+没有几何着色器所以封顶 3.1。Metal 只有「第一个顶点」一种约定，MoltenVK（1.4.2）没有这个扩展，gfxstream 也就报不出来
+（安卓里的 gfxstream 驱动是认识它的）。
+
+补丁 0005 让 gfxstream 在主机驱动没有这个扩展时替它报上（扩展列表里加上，功能里 `provokingVertexLast=1`），
+建设备时再把扩展名和功能结构拿掉，不交给 MoltenVK；管线里带的 `VkPipelineRasterizationProvokingVertexStateCreateInfoEXT`
+MoltenVK 不认识，直接忽略。设环境变量 `GFXSTREAM_NO_PROVOKING_VERTEX_EMULATION=1` 关掉（ANGLE 退回 2.0）。
+
+| | 补丁前 | 补丁后 |
+|---|---|---|
+| SurfaceFlinger 的 RenderEngine | OpenGL ES 2.0 | OpenGL ES 3.1 |
+| `glbench gles3` 建 ES3 上下文 | 没有合适的 EGL 配置 | 3.1，GLSL ES 3.10 |
+| 实例化、变换反馈（ANGLE 用顶点阶段写存储缓冲模拟）、计算着色器 | — | 都对 |
+| flat 变量取哪个顶点 | — | 第 1 个（GLES 规定第 3 个） |
+| `glbench` 1080p 填充 / 着色器（各两次的平均） | 3480 / 2895 帧/秒 | 3500 / 2870 帧/秒 |
+
+代价就是 flat 变量取的是图元的第一个顶点。一个图元里各顶点的 flat 值相同时（最常见的用法：实例号、材质号、骨骼索引）
+没区别；不同时（比如共用顶点的低多边形网格用 flat 法线）会取到另一个顶点的值，面的明暗会不对。Vulkan 应用自己选了
+`VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT` 也一样。要彻底解决得在 gfxstream 里按这个模式重排索引（三角形列表把每个
+三角形的顶点轮换一下，条带、扇形另算，没有索引的绘制要先生成索引），ANGLE 的 Metal 后端就是这么做的。
+补丁后 ASTC 的两套测试（`glbench astc`、`vkastc`）照样逐像素全对，速度没变。
+
+## 画面上屏和刷新率
 
 画面怎么上屏（1080×2400，开机后连续 10 秒开关应用列表，两轮）：
 
@@ -179,6 +207,9 @@ gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、
 
 - **KosmicKrisp**：MoltenVK 已被 Khronos 弃用（2026-11），macOS 26 以上推荐 KosmicKrisp（Mesa 的 Vulkan-on-Metal，
   通过 Vulkan 1.4 一致性测试）。gfxstream 用 `ANDROID_EMU_VK_ICD=kosmickrisp` 切换，要再测一遍。
+- **设置页停在骨架屏**：打开设置时 ANGLE 报 `initMemoryAndNonZeroFillIfNeeded` 失败（`VK_ERROR_FEATURE_NOT_PRESENT`，
+  给图像分配显存时），系统界面也报过；补丁 0005 前后都有，GLES 2.0 时也一样。可能就是骨架屏的原因，还没查。
+- **flat 变量取最后一个顶点**：见上面「GLES 3.1」一节，要在 gfxstream 里重排索引。
 - **GLES 直通**：现在客户机 GLES 是 ANGLE 翻成 Vulkan。capset 8（gfxstream-gles）+ 主机 ANGLE 是另一条路，等有游戏
   在 ANGLE 上出问题再做。
 - **打包**：安装脚本的 `--with-gpu` 现在是在用户机器上构建（要 meson、ninja、MoltenVK）。以后发版时放预编译的
