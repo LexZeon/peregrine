@@ -77,8 +77,9 @@ peregrine doctor --json
 
 ## 启动和操作安卓
 
-Apple Silicon 的 Mac 上可以正常用。Windows 11 ARM64 上能启动到桌面并联网（再次开机到桌面约 5.1 秒，Mac 约 3.4 秒，还在优化）；
-Windows x64 还不能启动安卓。
+Apple Silicon 的 Mac 上可以正常用。Windows 11 ARM64 上能启动到桌面并联网（再次开机到桌面约 5.1 秒，Mac 约 3.4 秒）；
+Windows x64 还不能启动安卓。Windows 方面 2026-12-11 起暂停开发，之后加的功能（拖入界面、声音）没在 Windows 上实测过，
+想法和要做的事见 [docs/windows.md](docs/windows.md)。在这个仓库里开发时先只在 Mac 上做和验证。
 
 系统镜像用 AOSP 的 Cuttlefish 版（arm64 主机用 `aosp_cf_arm64_only_phone-userdebug`）。一条命令下载并解压
 （1.3 GB，实测 26 秒下完、共 42 秒）：
@@ -95,6 +96,12 @@ peregrine image fetch
 ```bash
 peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 ```
+
+声音：`boot` 默认不给安卓声卡（安卓的音频服务把声音丢掉，agent 跑测试时不出声）。`--audio speaker` 从电脑的默认
+输出设备放出来；`--audio silent` 有声卡、安卓里一切照常但不出声；`--audio wav:<文件>` 把安卓放的声音录成 16 位立体声 WAV
+（按真实时间录，安卓停止放音时补好文件头，中途被杀掉也能打开），用来检查应用有没有出声、出的什么声。
+环境变量 `PEREGRINE_AUDIO_OUT`（取值同上，另有 `off`）优先于命令行。实际用的是哪种看 `info` 的 `audio` 字段。
+声音的延迟约 0.18 秒（安卓的音频驱动层写死了 85 毫秒的混音周期），不适合拿来测音画同步。
 
 新实例的用户数据盘（`/data`）默认 64 GiB，`--data-size <GiB>` 可以改，只在第一次创建实例时生效；盘是稀疏文件，
 用多少占多少。大型游戏（比如绝区零）装好后还要在游戏里下载几十 GB 资源，内存也建议给 `--mem 8192`。
@@ -167,6 +174,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `PEREGRINE_IO_HANDLES` | 8 | 仅 Windows：每个镜像文件多开几个句柄，让几个线程同时读写时不在同一个文件对象上排队，1..32 |
 | `PEREGRINE_IO_PERF` | — | 0 不提升设备线程的调度等级，2 像以前那样把设备线程也限定在性能核上（会和 vCPU 抢核） |
 | `PEREGRINE_HOST_BOOST` | auto | 同 `--host-boost`，优先于命令行参数 |
+| `PEREGRINE_AUDIO_OUT` | — | 同 `--audio`（`off` / `speaker` / `silent` / `wav:<文件>`），优先于命令行参数和播放器的设置 |
 | `PEREGRINE_GFXSTREAM_FEATURES` | — | 原样交给 gfxstream 的特性开关，形如 `VulkanAllocateHostMemory:enabled,名字:disabled` |
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
@@ -205,6 +213,11 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 （72 的倍数，720 到 2160 之间），画面一比一显示：Retina 屏上是 2560×1440 左右，Windows 150% 缩放的屏上是 1920×1080，
 不缩放的屏上还是 1280×720。也可以选 720p / 1080p / 1440p / 2160p。屏幕密度按分辨率跟着变（720p 是 240 dpi，1080p 是 360），
 安卓界面的大小不变、只是更细；`--size` 不给 `--density` 时也这样算。分辨率越高越吃显卡，游戏卡时降一档。
+
+声音：播放器默认从电脑的默认输出设备出声（插耳机、连蓝牙时跟过去），启动器设置里的「声音」可以关（存在 `player.json`
+的 `sound`），`--audio` 和 `boot` 的同名参数一样、优先于设置。打开时 `player.log` 里有一行「声音输出：<设备>（采样率、声道）」
+和「声卡：48000 Hz、2 声道，缓冲 … 毫秒」；放音中途断续（欠载）时记一行「欠载 N 次」，用户说声音卡时先看这个。
+安卓停止放音 15 秒后关掉输出设备，再有声音时重新打开。
 
 安卓的屏幕刷新率：用显卡渲染时默认和主显示器一样（120 Hz 时触摸到画面比 60 Hz 快将近一半），软件渲染时 60
 （软件渲染提高刷新率不更快，只更费 CPU）；`--refresh <Hz>` 可以指定。`boot` 默认 60，也有 `--refresh`。

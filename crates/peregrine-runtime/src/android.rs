@@ -17,6 +17,7 @@ use peregrine_vmm::virtio::input::{Keyboard, TouchScreen};
 use peregrine_vmm::net::{Nat, NatConfig};
 use peregrine_vmm::virtio::net::Net;
 use peregrine_vmm::virtio::rng::Rng;
+use peregrine_vmm::virtio::snd::Sound;
 use peregrine_vmm::virtio::vsock::Vsock;
 use peregrine_vmm::virtio::VirtioDevice;
 
@@ -46,6 +47,8 @@ const SLOT_RNG: u8 = 26;
 const SLOT_NET_MOBILE: u8 = 27;
 const SLOT_NET_ETHERNET: u8 = 28;
 const SLOT_NET_WIFI: u8 = 29;
+/// 声卡。安卓里是唯一的一块，所以总是 0 号声卡，音频服务就认这个。
+const SLOT_SOUND: u8 = 30;
 
 /// 各路控制台，下标就是 hvc 编号，编号和用途照官方启动器的约定（镜像里的硬件服务按编号打开它们）。
 ///
@@ -126,6 +129,8 @@ pub struct AndroidConfig {
     /// 性能保持：虚拟机忙时不让主机的电源管理降频（见 `peregrine_hv::HostBoost`）。
     /// 环境变量 `PEREGRINE_HOST_BOOST`（auto / on / off）优先。
     pub host_boost: peregrine_hv::BoostMode,
+    /// 安卓的声音往哪去。环境变量 `PEREGRINE_AUDIO_OUT` 优先。
+    pub audio: crate::AudioMode,
 }
 
 /// 安卓的图形渲染方式。
@@ -177,6 +182,7 @@ impl AndroidConfig {
             gpu: GpuMode::Auto,
             gpu_window: false,
             host_boost: peregrine_hv::BoostMode::Auto,
+            audio: crate::AudioMode::Off,
         }
     }
 }
@@ -202,6 +208,8 @@ pub struct AndroidVm {
     pub gpu: &'static str,
     /// 性能保持的状态。
     pub boost: Arc<peregrine_hv::HostBoost>,
+    /// 声音的去向（`AudioMode::name`）：`"off"`、`"speaker"`……
+    pub audio: &'static str,
     _run_file: RunFile,
 }
 
@@ -354,6 +362,12 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
             })
         }
     };
+    let audio = config.audio.clone().with_env_override();
+    if audio != crate::AudioMode::Off {
+        // 默认（没有声卡时）音频服务把声音直接丢掉；有了声卡就让它写到 0 号声卡。
+        // 麦克风仍然用模拟的（静音），不碰主机的麦克风。
+        params.set_bootconfig("androidboot.audio.tinyalsa.ignore_output", "false");
+    }
     for (key, value) in &config.bootconfig {
         params.set_bootconfig(key.clone(), value.clone());
     }
@@ -396,6 +410,11 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         devices.push((SLOT_NET_MOBILE, Box::new(Net::unplugged([0x52, 0x54, 0x00, 0x12, 0x34, 0x50]))));
         devices.push((SLOT_NET_ETHERNET, Box::new(Net::unplugged([0x52, 0x54, 0x00, 0x12, 0x34, 0x51]))));
         devices.push((SLOT_NET_WIFI, Box::new(Net::new(Box::new(nat), mac))));
+    }
+    let audio_name = audio.name();
+    if audio != crate::AudioMode::Off {
+        let out = crate::audio::output(audio).context("启动放音线程")?;
+        devices.push((SLOT_SOUND, Box::new(Sound::new(out))));
     }
     let serial_out = SharedOut(Arc::new(Mutex::new(config.serial_out)));
     let mut logs = Vec::new();
@@ -458,6 +477,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         adb,
         stage: stage.clone(),
         gpu,
+        audio: audio_name,
         boost: boost.clone(),
     })
     .context("打开控制通道")?;
@@ -485,6 +505,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         control,
         gpu,
         boost,
+        audio: audio_name,
         _run_file: run_file,
     })
 }

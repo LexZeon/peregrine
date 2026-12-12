@@ -10,6 +10,7 @@ pub mod net;
 pub mod pci;
 pub mod queue;
 pub mod rng;
+pub mod snd;
 pub mod vsock;
 mod worker;
 
@@ -30,6 +31,7 @@ pub mod device_type {
     pub const GPU: u32 = 16;
     pub const INPUT: u32 = 18;
     pub const VSOCK: u32 = 19;
+    pub const SOUND: u32 = 25;
 }
 
 /// 与设备无关的特性位。

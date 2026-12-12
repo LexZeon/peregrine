@@ -259,6 +259,8 @@ mod server {
         pub stage: Arc<std::sync::atomic::AtomicU8>,
         /// 实际用的渲染方式（`"gfxstream"` 或 `"software"`）。
         pub gpu: &'static str,
+        /// 声音的去向（`"off"`、`"speaker"`、`"silent"`、`"wav"`）。
+        pub audio: &'static str,
         pub boost: Arc<peregrine_hv::HostBoost>,
     }
 
@@ -384,6 +386,7 @@ mod server {
                         "frames": t.display.generation(),
                         "adb": t.adb.map(|a| a.to_string()),
                         "gpu": t.gpu,
+                        "audio": t.audio,
                         "host_boost": boost,
                         "booted": stage >= crate::provision::STAGE_BOOTED,
                         "ready": stage >= crate::provision::STAGE_READY,

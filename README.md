@@ -7,6 +7,8 @@
 > Windows 11 ARM64 真机上同一套代码也能把安卓启动到桌面并联网（再次开机到桌面约 5.3 秒，Mac 约 3.4 秒），还在优化。
 > GPU 加速（virtio-gpu 3D + gfxstream，用电脑自己的显卡）在 Mac 和 Windows ARM64 上都能用了：安卓里 GLES 比软件渲染
 > 快十几到几十倍，安装脚本加 `--with-gpu`（Windows 是 `-WithGpu`）就会装上（见 [AGENTS.md](AGENTS.md)）。
+> 有声音了：安卓的声音经虚拟声卡从电脑的扬声器 / 耳机放出来。
+> **Windows 方面暂停开发（2026-12-11 起），先专心 Mac**；已有的想法和要做的事记在 [docs/windows.md](docs/windows.md)。
 > 下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
 
 ## 设计
@@ -28,6 +30,9 @@
   游戏的 OBB 数据包（单独拖的、分包里带的）自动放到 `Android/obb/<包名>/`，
   别的文件放进安卓的「下载」目录（相册、文件管理里马上能看到，同名不覆盖）。拖着还没松手时画面上就说明松开后会怎样；
   松手后画面下方一张卡片显示进度（百分比、已传多少）和结果，装好或出错都看得见，几秒后自己消失，不挡点击。
+- **有声音**：虚拟声卡（virtio-snd）接到电脑的默认输出设备，插耳机、连蓝牙时自动跟过去；采样率不同时在主机这边转换。
+  安卓按声音实际放出去的进度写数据，不会越放越快或越积越多。放音本身几乎不占 CPU（量不出来）。不碰电脑的麦克风
+  （安卓里的麦克风是静音的模拟设备）。播放器默认出声、启动器里可以关；命令行默认不给声卡，`--audio` 打开。
 - **两个可以分别或一起安装的组件**，共用同一个内核：
   - `peregrine`：给开发者和 agent 用的命令行（无头运行、截图 / 点击 / 装包 / 日志、MCP 服务）。
   - `peregrine-player`：给普通用户的图形界面（安卓画面 + 游戏键位映射）。
@@ -46,7 +51,7 @@
 | crate | 内容 |
 |---|---|
 | `peregrine-hv` | 虚拟化后端抽象：HVF（macOS）、WHPX（Windows ARM64 / x64） |
-| `peregrine-vmm` | 机器模型：客户机内存、总线、PL011 / PL031、PCI 主桥、virtio（mmio 与 pci 两种传输；blk、console、rng、gpu、input、vsock）、磁盘后端（稀疏镜像、写时复制、GPT 组合盘）、arm64 启动（设备树、内核加载、PSCI） |
+| `peregrine-vmm` | 机器模型：客户机内存、总线、PL011 / PL031、PCI 主桥、virtio（mmio 与 pci 两种传输；blk、console、rng、gpu、input、vsock、snd）、磁盘后端（稀疏镜像、写时复制、GPT 组合盘）、arm64 启动（设备树、内核加载、PSCI） |
 | `peregrine-image` | 认识 Cuttlefish 镜像：拼 initrd、bootconfig、内核命令行和系统盘 |
 | `peregrine-runtime` | 把上面这些拼成一台安卓虚拟机（设备插在哪、各路控制台、传感器），命令行和播放器共用 |
 | `peregrine-adb` | 内置的 adb 客户端（shell、装包、推拉文件） |
@@ -60,7 +65,9 @@
 
 - [x] HVF 后端、arm64 机器模型，启动 Linux 到串口 shell（多核、正常关机）
 - [x] PCI 主桥 + virtio-pci：MSI-X（每个队列一个向量，经 GICv2m 帧落到 SPI 上），不支持 MSI 时每个槽位独占一条 INTx 线
-- [x] virtio-blk / console / rng / gpu / input（多点触摸、键盘）/ vsock
+- [x] virtio-blk / console / rng / gpu / input（多点触摸、键盘）/ vsock / snd
+- [x] 声音：virtio-snd 声卡 + 主机放音（cpal，macOS 上是 CoreAudio）。实测从应用经安卓音频服务到电脑扬声器整条链路、
+      数据逐样本原样到达；也能录成 WAV（`--audio wav:<文件>`，给自动化检查用）
 - [x] GPU 加速：virtio-gpu 3D + gfxstream，安卓的 SurfaceFlinger、系统界面、应用的 GLES / Vulkan 都跑在电脑的显卡上。
       macOS 上走 MoltenVK：1080p 下 GLES 填充 3460 帧/秒、复杂着色器 2843 帧/秒，软件渲染分别是 131 和 65
       （`tools/guest-glbench`）。Windows 上走显卡驱动的 Vulkan（ARM64 真机，NVIDIA 显卡）：填充 3221、着色器 4696 帧/秒，
@@ -106,14 +113,16 @@
       这台 Mac 上 539 毫秒）。
 - [ ] Windows 上客户机里 `ping` 不通：Windows 没有不需要管理员权限的 ICMP 套接字。TCP、UDP、DNS 正常
       （安卓自己的联网验证通过）
-- [ ] Windows x64：只有虚拟化层，机器模型没写，也没在真机上跑过
+- [ ] Windows x64：只有虚拟化层，机器模型没写，也没在真机上跑过（Windows 暂停开发，见 [docs/windows.md](docs/windows.md)）
+- [ ] 声音的延迟约 0.18 秒：安卓的音频驱动层（镜像里自带的 AIDL 默认实现）把混音周期写死成 85 毫秒（4096 帧），
+      声卡缓冲又是 85 毫秒。要降得换掉安卓里的音频驱动层（或者做 AAudio 的 MMAP 低延迟通路）
 - [ ] 只能装有 64 位 ARM（arm64-v8a）版本的应用。系统镜像是纯 64 位的，Apple Silicon 和新的 ARM 大核本身也不能执行
       32 位 ARM 代码；只有 32 位版本的老应用（谷歌商店 2019 年起要求 64 位）安装时会提示装不了，要支持得做 32→64 位的指令翻译
 
 还没做的：
 
 - [ ] Windows x64 上的 GPU 加速实测（库照样能构建，但 x64 上安卓还起不来）
-- [ ] 蓝牙、电话、定位、摄像头的主机侧
+- [ ] 蓝牙、电话、定位、摄像头、麦克风的主机侧
 - [ ] 与现有模拟器的性能对比
 
 ## 构建

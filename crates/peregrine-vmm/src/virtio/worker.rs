@@ -13,8 +13,9 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    /// 启动线程。`body` 拿到的标志变真时应尽快返回；没活干时在拿到的 [`Wake`] 上睡下。
-    pub fn spawn(name: &str, body: impl FnOnce(&AtomicBool, &Wake) + Send + 'static) -> Option<Worker> {
+    /// 启动线程。`body` 拿到的标志变真时应尽快返回；没活干时在拿到的 [`Wake`] 上睡下
+    /// （也可以把它交给别的线程，让它们有事时拍醒这个线程）。
+    pub fn spawn(name: &str, body: impl FnOnce(&AtomicBool, &Arc<Wake>) + Send + 'static) -> Option<Worker> {
         let wake = match Wake::new() {
             Ok(wake) => Arc::new(wake),
             Err(e) => {

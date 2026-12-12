@@ -428,6 +428,7 @@ fn class_code(device_type: u32) -> u32 {
         device_type::CONSOLE => 0x07_80_00,
         device_type::GPU => 0x03_80_00,
         device_type::INPUT => 0x09_80_00,
+        device_type::SOUND => 0x04_01_00,
         _ => 0x00_ff_00,
     }
 }

@@ -76,6 +76,19 @@ impl Wake {
         std::thread::park();
     }
 
+    /// 和 [`Wake::wait`] 一样，但最多睡 `timeout`。
+    #[inline]
+    pub fn wait_timeout(&self, timeout: std::time::Duration) {
+        #[cfg(windows)]
+        unsafe {
+            // 不足 1 毫秒的按 1 毫秒睡，免得变成忙等。
+            let ms = timeout.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+            windows_sys::Win32::System::Threading::WaitForSingleObject(self.event, ms);
+        }
+        #[cfg(not(windows))]
+        std::thread::park_timeout(timeout);
+    }
+
     /// 事件句柄，登记门铃用。在 `self` 存活期间有效。
     #[cfg(windows)]
     pub fn raw_event(&self) -> std::os::windows::io::RawHandle {

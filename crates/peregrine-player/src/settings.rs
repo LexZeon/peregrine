@@ -101,6 +101,8 @@ pub struct Settings {
     pub skip_launcher: bool,
     /// 玩的时候在画面上标出按键（播放器侧边栏的「提示」）。
     pub key_hints: bool,
+    /// 安卓的声音从电脑放出来（默认开）。关掉时不给安卓声卡，安卓把声音丢掉。
+    pub sound: bool,
 }
 
 impl Default for Settings {
@@ -116,6 +118,7 @@ impl Default for Settings {
             data_gib: peregrine_runtime::DEFAULT_DATA_GIB,
             skip_launcher: false,
             key_hints: false,
+            sound: true,
         }
     }
 }

@@ -83,6 +83,10 @@ pub struct BootArgs {
     /// on（忙就开）、off
     #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
     host_boost: String,
+    /// 安卓的声音往哪去：off（默认：不给声卡，安卓把声音丢掉）、speaker（电脑的默认输出设备）、
+    /// silent（有声卡、照常放，但不出声）、wav:<文件>（录成 16 位立体声 WAV）
+    #[arg(long, default_value = "off", value_name = "去向", value_parser = peregrine_runtime::AudioMode::parse)]
+    audio: peregrine_runtime::AudioMode,
 }
 
 fn save_png(frame: &Frame, path: &Path) -> Result<()> {
@@ -135,6 +139,7 @@ pub fn run(args: BootArgs, target: &crate::ctl::Target) -> Result<i32> {
         _ => peregrine_runtime::GpuMode::Auto,
     };
     config.host_boost = args.host_boost.parse().map_err(anyhow::Error::msg)?;
+    config.audio = args.audio;
     for item in &args.bootconfig {
         let (key, value) = item.split_once('=').with_context(|| format!("--bootconfig 的格式是 键=值：{item}"))?;
         config.bootconfig.push((key.to_string(), value.to_string()));

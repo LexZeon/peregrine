@@ -87,6 +87,11 @@ struct Args {
     #[arg(long, value_parser = ["auto", "on", "off"])]
     host_boost: Option<String>,
 
+    /// 安卓的声音往哪去：speaker（电脑的默认输出设备）、off（不给声卡）、silent（有声卡但不出声）、
+    /// wav:<文件>（录成 WAV）。不给时按启动设置里的「声音」，默认 speaker
+    #[arg(long, value_name = "去向", value_parser = peregrine_runtime::AudioMode::parse)]
+    audio: Option<peregrine_runtime::AudioMode>,
+
     /// 运行这么多秒后把画面存成 PNG 并退出（自动化测试用）
     #[arg(long, requires = "screenshot")]
     exit_after: Option<u64>,
@@ -212,6 +217,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
     config.provision.serial_logcat = false;
     config.gpu_window = !args.copy_frames;
     config.host_boost = args.host_boost.as_deref().unwrap_or("auto").parse().map_err(anyhow::Error::msg)?;
+    config.audio = args.audio.clone().unwrap_or(peregrine_runtime::AudioMode::Speaker);
     config.gpu = match args.gpu.as_deref().unwrap_or("auto") {
         "gfxstream" => peregrine_runtime::GpuMode::Gfxstream { library: None },
         "software" => peregrine_runtime::GpuMode::Software,
@@ -338,6 +344,9 @@ fn apply_settings(
     args.refresh = args.refresh.or(settings.refresh_hz);
     args.gpu = args.gpu.take().or(Some(settings.gpu));
     args.host_boost = args.host_boost.take().or(Some(settings.host_boost));
+    if args.audio.is_none() && !settings.sound {
+        args.audio = Some(peregrine_runtime::AudioMode::Off);
+    }
     args.data_size = args.data_size.or(Some(settings.data_gib));
     Ok(true)
 }

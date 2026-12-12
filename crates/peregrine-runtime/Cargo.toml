@@ -19,3 +19,5 @@ peregrine-vmm.workspace = true
 peregrine-image = { path = "../peregrine-image" }
 anyhow.workspace = true
 getrandom = "0.3"
+# 虚拟声卡的主机那一头（audio.rs）：macOS 上是 CoreAudio，Windows 上是 WASAPI。
+cpal = "0.18"

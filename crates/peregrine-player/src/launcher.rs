@@ -159,13 +159,18 @@ impl Page {
             (None, _) if self.software() => 60,
             (None, display) => display.map_or(60, |hz| hz.clamp(30, 240)),
         };
-        vec![
+        let mut items = vec![
             format!("{}×{}", r.width, r.height),
             format!("{hz} Hz"),
             format!("{} GB 内存", s.memory_mb as f64 / 1024.0),
             format!("{} 核", s.cpus.unwrap_or_else(peregrine_runtime::default_cpus)),
             gpu.into(),
-        ]
+        ];
+        // 默认有声音，只在关掉时提一句。
+        if !s.sound {
+            items.push("静音".into());
+        }
+        items
     }
 
     fn memory_choices(&self) -> Vec<u64> {
@@ -296,6 +301,10 @@ impl Page {
                 ui.radio_value(&mut self.settings.portrait, false, "横屏（游戏）");
                 ui.radio_value(&mut self.settings.portrait, true, "竖屏（手机应用）");
             });
+            ui.end_row();
+
+            ui.label("声音");
+            ui.checkbox(&mut self.settings.sound, "从这台电脑放出安卓的声音");
             ui.end_row();
 
             ui.label("刷新率");
