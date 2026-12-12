@@ -13,13 +13,13 @@ pub const FILE: &str = "player.json";
 /// 安卓的界面布局固定按 1280×720、240 dpi（853×480 dp）算：清晰度只改像素多少，不改界面大小。
 const BASE_SHORT: u32 = 720;
 const BASE_DENSITY: u32 = 240;
-/// 窗口默认 1280×720 个点，但最多占屏幕的这么多（`window.rs` 开窗口时用同一个比例）。
+/// 窗口默认 1280×720 个点，但最多占屏幕的这么多（`window.rs` 开窗口时用）。
 pub const WINDOW_SHARE: f64 = 0.85;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Clarity {
-    /// 跟屏幕：窗口默认大小的实际像素，画面一比一显示、不缩放。Retina 和 Windows 的 150%、200% 缩放
-    /// 屏上比 720p 清楚得多。
+    /// 跟屏幕：主显示器全屏时放得下的最大 16:9 画面的实际像素，全屏一比一、窗口里缩小显示（缩小不糊，
+    /// 拉大才糊）。Retina 和 Windows 的 150%、200% 缩放屏上比 720p 清楚得多。
     #[default]
     #[serde(rename = "auto")]
     Auto,
@@ -58,13 +58,17 @@ impl Clarity {
     }
 }
 
-/// 自动清晰度的短边：窗口默认大小（1280×720 个点，不超过屏幕的 85%）乘屏幕缩放，取 72 的倍数
-/// （宽 = 高 × 16 / 9 正好是整数），在 720 到 2160 之间。
+/// 自动清晰度的短边：主显示器全屏（全屏时侧边栏收起）放得下的最大 16:9 画面有多少实际像素，取 72 的倍数
+/// （宽 = 高 × 16 / 9 正好是整数），在 720 到 1440 之间。
+///
+/// 以前按窗口默认大小（屏幕的 85%）算，窗口一放大、一全屏，画面就被拉大发糊：2560×1440 的屏上安卓是
+/// 2176×1224，全屏时放大 1.18 倍。现在按最大能显示多大算，窗口里是缩小显示，看着还是清楚。
+/// 上限 1440：再往上显卡负担大，手机游戏也看不出多少差别，要 4K 自己选。
 pub fn auto_short_side(screen: Option<&ScreenInfo>) -> u32 {
     let Some(s) = screen else { return BASE_SHORT };
-    let points = (BASE_SHORT as f64).min(s.width * WINDOW_SHARE * 9.0 / 16.0).min(s.height * WINDOW_SHARE);
+    let points = (s.width * 9.0 / 16.0).min(s.height);
     let pixels = (points * s.scale).floor() as u32;
-    (pixels / 72 * 72).clamp(720, 2160)
+    (pixels / 72 * 72).clamp(720, 1440)
 }
 
 /// 让界面大小不随分辨率变的屏幕密度。
@@ -188,19 +192,21 @@ mod tests {
 
     #[test]
     fn auto_clarity_follows_the_screen_scale() {
-        // 2560×1440 的屏按 2 倍显示（这台 Mac 外接的屏）：窗口占 85%，1088×612 个点，正好 2176×1224 像素。
+        // 2560×1440 的屏按 2 倍显示（这台 Mac 外接的屏）：全屏正好 2560×1440，一比一。
         let mac = Settings::default().resolve(Some(&screen(1280.0, 720.0, 2.0)));
-        assert_eq!(mac, Resolved { width: 2176, height: 1224, density: 408 });
-        // MacBook 的 16:10 屏：窗口 1280×720 个点放得下，2 倍就是 2560×1440。
+        assert_eq!(mac, Resolved { width: 2560, height: 1440, density: 480 });
+        // MacBook 的 16:10 屏（3024×1964）：放得下 3024×1701，到上限 1440。
         assert_eq!(Settings::default().resolve(Some(&screen(1512.0, 982.0, 2.0))).height, 1440);
-        // 4K 屏 150% 缩放：1920×1080。
-        assert_eq!(Settings::default().resolve(Some(&screen(2560.0, 1440.0, 1.5))).height, 1080);
-        // 不缩放的 1080p 屏和读不到屏幕时：720p，和以前一样。
-        assert_eq!(Settings::default().resolve(Some(&screen(1920.0, 1080.0, 1.0))).height, 720);
+        // 不缩放的 1080p 屏：1920×1080；1366×768 的老屏：720p。读不到屏幕时也是 720p。
+        assert_eq!(Settings::default().resolve(Some(&screen(1920.0, 1080.0, 1.0))).height, 1080);
+        assert_eq!(Settings::default().resolve(Some(&screen(1366.0, 768.0, 1.0))).height, 720);
         assert_eq!(Settings::default().resolve(None), Resolved { width: 1280, height: 720, density: 240 });
-        // 5K 屏 2 倍缩放：窗口还是 1280×720 个点，2560×1440；缩放再大也不超过 4K。
+        // 4K 屏 150% 缩放、5K 屏 2 倍缩放：都到上限 1440，4K 要自己选。
+        assert_eq!(Settings::default().resolve(Some(&screen(2560.0, 1440.0, 1.5))).height, 1440);
         assert_eq!(Settings::default().resolve(Some(&screen(2560.0, 1440.0, 2.0))).height, 1440);
-        assert_eq!(Settings::default().resolve(Some(&screen(1920.0, 1080.0, 4.0))).height, 2160);
+        assert_eq!(Settings::default().resolve(Some(&screen(1920.0, 1080.0, 4.0))).height, 1440);
+        // 1920×1200 的 16:10 屏：宽度先满，1920×1080。
+        assert_eq!(Settings::default().resolve(Some(&screen(1920.0, 1200.0, 1.0))).height, 1080);
     }
 
     #[test]

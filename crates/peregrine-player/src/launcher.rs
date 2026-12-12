@@ -289,7 +289,7 @@ impl Page {
                     }
                 });
                 ui.label(
-                    RichText::new("越清晰越吃显卡；游戏卡的话降一档。自动 = 窗口里一个像素对一个像素")
+                    RichText::new("越清晰越吃显卡；游戏卡的话降一档。自动 = 全屏时画面不缩放")
                         .size(12.0)
                         .color(MUTED),
                 );

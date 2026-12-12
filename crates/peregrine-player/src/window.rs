@@ -281,7 +281,7 @@ impl App {
             let share = crate::settings::WINDOW_SHARE;
             scale = scale.min((size.width * share - bar) / width).min(size.height * share / height);
         }
-        // 实际像素和安卓的分辨率差不多时干脆一比一：画面不缩放最清楚（自动清晰度就是按这个算的）。
+        // 实际像素和安卓的分辨率差不多时干脆一比一：画面不缩放最清楚。
         let physical_height = height * scale * monitor_scale;
         let size: winit::dpi::Size = if (physical_height - pixels_h as f64).abs() <= pixels_h as f64 * 0.08 {
             PhysicalSize::new(pixels_w + bar_pixels(monitor_scale), pixels_h).into()
