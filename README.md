@@ -1,147 +1,285 @@
-# Peregrine（游隼）
+<div align="center">
 
-用 Rust 从零写的安卓模拟器，目标是 macOS（Apple Silicon）和 Windows（x64 / ARM64）。
+<p align="right"><a href="#zh"><img src="docs/images/lang-zh.svg" alt="中文" height="30"></a></p>
 
-> **状态：早期开发中。** 在 Apple Silicon 的 Mac 上已经能把 AOSP 的安卓 17（Cuttlefish arm64 镜像）启动到桌面
-> （从启动命令到桌面可用约 4 秒，再过约 4 秒联网；空闲时每秒只陷出几十次），触摸、按键、截图、adb 都能用。
-> Windows 11 ARM64 真机上同一套代码也能把安卓启动到桌面并联网（再次开机到桌面约 5.3 秒，Mac 约 3.4 秒），还在优化。
-> GPU 加速（virtio-gpu 3D + gfxstream，用电脑自己的显卡）在 Mac 和 Windows ARM64 上都能用了：安卓里 GLES 比软件渲染
-> 快十几到几十倍，安装脚本加 `--with-gpu`（Windows 是 `-WithGpu`）就会装上（见 [AGENTS.md](AGENTS.md)）。
-> 有声音了：安卓的声音经虚拟声卡从电脑的扬声器 / 耳机放出来。
-> **Windows 方面暂停开发（2026-12-11 起），先专心 Mac**；已有的想法和要做的事记在 [docs/windows.md](docs/windows.md)。
-> 下面的「进度」一节如实列出了哪些已经能用、哪些还没做。
+# 🦅 Peregrine
 
-## 设计
+<b>An Android emulator for Apple silicon Macs, written from scratch in Rust. Android 17 on your Mac's own GPU, at the home screen in about four seconds.</b><br>
+<b>给 Apple 芯片 Mac 的安卓模拟器，用 Rust 从零写成。安卓 17 跑在 Mac 自己的显卡上，约 4 秒开到桌面。</b>
 
-- **自研 VMM，只做同架构虚拟化**：arm64 主机跑 arm64 安卓，x64 主机跑 x86_64 安卓，不做指令翻译。
-  - macOS：Hypervisor.framework + 内核态 GICv3（中断、定时器、WFI 都不陷出到用户态）。
-  - Windows：Windows Hypervisor Platform（WHPX）。
-- **性能优先的设备模型**：virtio 设备直接读写客户机内存（零拷贝）；支持间接描述符和 EVENT_IDX 以减少陷出和中断；virtio-pci 用 MSI-X，每个队列一个中断向量，客户机收中断不用再陷出来读状态寄存器；块设备多队列，一次向量化系统调用完成一个请求，并在连续 IO 时短暂轮询以省掉通知。
-- **性能保持**：Windows 的电源管理在整机负载低时降频、让核心深度休眠，虚拟机里一串互相等待的短活每一环都要等它醒来。
-  安卓在忙、电脑插着电时，主机上开一个最低优先级的空转线程顶住芯片的性能状态，闲下来就停（Windows ARM64 实测：
-  软件渲染帧率翻倍，触摸到新画面快四成，随机读盘、截图快将近一半，全新开机 7.8 秒而不是 13.5 秒）。macOS 上量不出差别，默认不开。
-- **屏幕刷新率跟显示器走**：用显卡渲染时，播放器里安卓的刷新率默认和主显示器一样（120 / 144 / 240 Hz），触摸到画面的
-  延迟跟着帧间隔降（Mac 上 1080×2400 从 60 Hz 的 18.8 毫秒降到 120 Hz 的 10 毫秒）。软件渲染时提高刷新率不更快，保持 60 Hz。
-- **打开就是启动器**：「快速启动」按上次的设置直接开；下面可以改清晰度（自动 / 720p / 1080p / 1440p / 4K）、
-  横竖屏、刷新率、内存、CPU、渲染方式，每台安卓各存一份。「自动」清晰度按全屏时的实际像素算（最高 1440p）：
-  2560×1440 的屏上就是 2560×1440，全屏一比一、窗口里缩小显示，放大窗口也不糊；分辨率变了，安卓的界面大小不变。
-  装好后 macOS「应用程序」和 Windows 开始菜单里都有带图标的 Peregrine。
-- **拖进窗口就能用**：APK 和分包（`.xapk` / `.apks` / `.apkm`）拖进播放器窗口直接安装（可以一次拖好几个），
-  游戏的 OBB 数据包（单独拖的、分包里带的）自动放到 `Android/obb/<包名>/`，
-  别的文件放进安卓的「下载」目录（相册、文件管理里马上能看到，同名不覆盖）。拖着还没松手时画面上就说明松开后会怎样；
-  松手后画面下方一张卡片显示进度（百分比、已传多少）和结果，装好或出错都看得见，几秒后自己消失，不挡点击。
-- **有声音**：虚拟声卡（virtio-snd）接到电脑的默认输出设备，插耳机、连蓝牙时自动跟过去；采样率不同时在主机这边转换。
-  安卓按声音实际放出去的进度写数据，不会越放越快或越积越多。放音本身几乎不占 CPU（量不出来）。不碰电脑的麦克风
-  （安卓里的麦克风是静音的模拟设备）。播放器默认出声、启动器里可以关；命令行默认不给声卡，`--audio` 打开。
-- **两个可以分别或一起安装的组件**，共用同一个内核：
-  - `peregrine`：给开发者和 agent 用的命令行（无头运行、截图 / 点击 / 装包 / 日志、MCP 服务）。
-  - `peregrine-player`：给普通用户的图形界面（安卓画面 + 游戏键位映射）。
-- **游戏键位映射**（`peregrine-keymap`）：点击、连点、摇杆、视角、技能轮盘、滑动、宏，方案用 JSON 描述。
-  播放器里点「键位」直接在游戏画面上摆按钮、按一下键就绑定，也可以套「动作 / 射击 / MOBA」模板再拖到位；
-  每个游戏存一份，切到哪个游戏自动换成它的键位。手柄（Xbox、PS4 / PS5、Switch Pro 等）即插即用：
-  左摇杆走路、右摇杆转镜头，按钮和键盘键一样能绑到任何位置。
-- **像手机一样操作**：窗口右侧一条极简侧边栏（键位、按键提示、返回、主页、多任务、所有应用、截图、全屏、退出），
-  Esc 就是安卓的「返回」，一路退到桌面。退出（菜单、Dock、侧边栏、关窗口、注销关机）都先让安卓把数据写回磁盘。
-- **直接用电脑上的输入法打中文**：安卓里自带一个「用电脑的输入法」，点一下输入框，电脑上装的输入法（拼音、五笔、
-  日文、韩文……）打的字就进去了，候选窗跟着光标走，中文标点、表情也行；不用在安卓里另装输入法。输入框有焦点时键盘只管打字，
-  不会触发游戏键位。
+<img src="docs/images/hero.png" alt="The Peregrine window showing Android 17's Android version page, with Peregrine's sidebar on the right / Peregrine 窗口里安卓 17 的「Android 版本」页面，右边是 Peregrine 的侧边栏" width="100%">
 
-## 目录
+<a href="#install">🚀 Install</a> · <a href="#features">✨ Features</a> · <a href="#agents">🤖 For agents</a> · <a href="#tested">🧪 Tested</a> · <a href="#privacy">🔒 Privacy</a> · <a href="#thanks">🙏 Thanks</a> · <a href="#zh">📖 中文</a>
+
+</div>
+
+> **Early and rough.** Apple silicon Macs only (macOS 15 or later); tested on one Mac (M2 Max, macOS 27). No Google Play. The interface is in Chinese for now; English is next. Windows work is paused ([docs/windows.md](docs/windows.md)).
+>
+> **早期版本。** 只支持 Apple 芯片的 Mac（macOS 15 或更新），只在一台 Mac（M2 Max、macOS 27）上测过。没有 Google Play。界面暂时只有中文，下一步做英文。Windows 暂停开发（[docs/windows.md](docs/windows.md)）。
+
+<a id="en"></a>
+
+## 🌍 English
+
+Peregrine runs Android 17 (the AOSP build Google makes for virtual devices) on an Apple silicon Mac. It has its own virtual machine monitor on Apple's Hypervisor.framework: ARM Android on an ARM Mac, with no instruction translation. Graphics run on your Mac's GPU through gfxstream and MoltenVK. It is free and open source (Apache-2.0).
+
+It comes in two parts, installed together or separately:
+
+- **Peregrine**, the window app: play games and use apps, with keymapping, gamepads and drag-to-install.
+- **`peregrine`**, the command line and MCP server: developers and AI agents boot Android without a window, take screenshots, tap, type and install.
+
+<table>
+<tr>
+<td width="58%" valign="top"><img src="docs/images/chinese-input.png" alt="Android's settings search with a Chinese sentence and an emoji typed into it" width="100%"><br><sub><b>⌨️ Type with your Mac's input method</b><br>Click a text field and type with whatever input method your Mac uses: Chinese, Japanese, Korean, emoji. No Android keyboard to install, and game keys stay out of the way while you type.</sub></td>
+<td width="42%" valign="top"><img src="docs/images/launcher.png" alt="Peregrine's launcher: a Quick start button and settings for clarity, orientation, sound, refresh rate, memory, CPU and rendering" width="100%"><br><sub><b>🚀 Opens to a launcher</b><br>Quick start with your last settings, or change clarity, orientation, sound, refresh rate, memory, CPU and rendering. Each Android keeps its own.</sub></td>
+</tr>
+</table>
+
+<a id="features"></a>
+
+### ✨ Features
+
+- ⚡ **Quick to start, safe to stop.** From the start command to the Android home screen in about 4 seconds, online about 4 seconds later. Quitting (menu, Dock, sidebar, closing the window, logging out) lets Android write its data to disk first.
+- 🎮 **Your Mac's GPU.** Android's GLES and Vulkan run on the Mac's GPU (gfxstream + MoltenVK). At 1080p a fill-rate test runs at 3,460 fps, against 131 with software rendering. Games' ASTC textures go straight to the GPU: creating them is 17–30× faster and takes about 90% less video memory. Apps get GLES 3.1.
+- 🖥️ **Sharp and smooth.** "Auto" clarity renders at the pixels your screen shows in full screen (up to 1440p), so the picture is never stretched. The refresh rate follows your display: touch to picture drops from 18.8 ms at 60 Hz to 10 ms at 120 Hz.
+- 🕹️ **Keymapping and gamepads.** Place buttons right on the game: tap, rapid tap, joystick, camera look, skill wheel, swipe, macros. Start from an action, shooter or MOBA template. Each game keeps its own layout, and Peregrine switches to it when the game comes to the front. Xbox, PlayStation and Switch Pro controllers work when plugged in.
+- 📦 **Drag in to install.** Drop APKs and split packages (`.xapk`, `.apks`, `.apkm`) onto the window, several at once. OBB data goes to the game's folder; any other file lands in Android's Downloads. A card shows the progress and the result.
+- 🔊 **Sound.** Android plays through your Mac's default output and follows you to headphones and Bluetooth. Games' low-latency audio works too. Change the volume in Android's Settings → Sound.
+- 📱 **Feels like a phone.** A slim sidebar with keymap, key hints, back, home, recents, all apps, screenshot, full screen and quit. Esc is Android's Back.
+- 🌐 **Networking without admin rights.** Android sees a Wi-Fi network; on the Mac it is a user-space NAT (TCP, UDP, DNS, ping).
+
+<a id="install"></a>
+
+### 🚀 Install
+
+**Tell your AI agent** (Claude Code, Codex, Cursor…):
+
+> Install Peregrine on this Mac by following AGENTS.md in https://github.com/LexZeon/peregrine: the player and the command line, with the Android system image and GPU rendering.
+
+**Or run it yourself** in Terminal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all --with-image --with-gpu
+```
+
+- It builds from source, so it needs [Rust](https://rustup.rs) and the Xcode Command Line Tools (`xcode-select --install`). GPU rendering also needs `brew install meson ninja molten-vk`; without them Android uses software rendering. When something is missing the script stops and says what to install. It never installs anything by itself.
+- Everything goes in `~/.peregrine`, with no administrator rights, plus `Peregrine.app` in Applications. Your PATH is left alone.
+- `--with-image` downloads the Android system image (about 1.3 GB) from Google's Android build server, ci.android.com. Peregrine does not redistribute it.
+
+Then open **Peregrine** from Applications and press **快速启动** (Quick start). To install a game, drag its APK onto the window; to set up keys, press **键位** (Keymap) on the sidebar.
+
+<a id="agents"></a>
+
+### 🤖 For developers and AI agents
+
+The command line is `~/.peregrine/bin/peregrine`. Everything an agent needs is in [AGENTS.md](AGENTS.md).
+
+```bash
+peregrine boot --quiet                 # Android with no window
+peregrine wait-boot                    # until the home screen is up and online
+peregrine screenshot shot.png          # reads the framebuffer directly, about 20 ms
+peregrine tap 640 360
+peregrine type "hello 你好"             # any language, through the built-in input method
+peregrine install game.apkm            # APKs and split packages, OBB data included
+peregrine shell getprop ro.build.version.release
+peregrine stop                         # Android writes its data to disk, then power off
+```
+
+`peregrine mcp` runs it as an MCP server, so an agent can boot Android, look at the screen, tap, type, run commands and install apps by itself. `boot --audio wav:<file>` records what Android plays, to check an app's sound in tests.
+
+<details>
+<summary><b>⚙️ How it works</b></summary>
+
+- **Its own VMM, same architecture only.** ARM Android on an ARM Mac. Hypervisor.framework with the in-kernel GICv3: interrupts, timers and WFI do not exit to user space.
+- **Devices built for speed.** virtio devices read and write guest memory directly (zero copy), with indirect descriptors and EVENT_IDX to cut exits and interrupts. virtio-pci uses MSI-X with one vector per queue. The block device has several queues and finishes a request with one vectored system call.
+- **Devices:** block, network, console, entropy, GPU (3D, gfxstream), input (multi-touch, keyboard), vsock, sound, and the Mac side of the sensors (accelerometer, gyroscope, magnetometer, light, pressure).
+- **Disks:** Android sparse images, copy-on-write and GPT composite disks. The downloaded image stays read-only; changes go in the instance folder. The data disk is a 64 GiB sparse file that only takes the space it uses.
+
+| crate | what it does |
+|---|---|
+| `peregrine-hv` | hypervisor backends: HVF (macOS), WHPX (Windows) |
+| `peregrine-vmm` | the machine: memory, buses, PCI, virtio devices, disks, arm64 boot |
+| `peregrine-image` | reads Cuttlefish images: initrd, bootconfig, kernel command line, system disk |
+| `peregrine-runtime` | puts them together into an Android VM; shared by the command line and the player |
+| `peregrine-adb` | built-in adb client |
+| `peregrine-keymap` | keyboard, mouse and gamepad → multi-touch |
+| `peregrine` | command line and MCP server |
+| `peregrine-player` | the window app |
+
+What works, what doesn't, and the measurements behind the numbers above: [docs/STATUS.md](docs/STATUS.md) (Chinese). Design notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/research/](docs/research/).
+
+</details>
+
+<a id="tested"></a>
+
+### 🧪 Tested
+
+On one Mac: M2 Max, 32 GB, macOS 27. Zenless Zone Zero installs and runs on the GPU; its title screen runs at about 60 fps at 2560×1440 (inside the game world is not measured yet).
+
+Known issues:
+
+- Only apps with a 64-bit ARM (arm64-v8a) build. The system image is 64-bit only, and Apple silicon cannot run 32-bit ARM code.
+- No Google Play or Google services (the image is plain AOSP). Apps that require them may not work.
+- In Zenless Zone Zero, character models sometimes flash black. Being investigated.
+- Sound lags about 0.18 s behind the picture: Android's audio HAL in the image mixes in fixed 85 ms periods.
+- On the Mac, GLES flat varyings take the first vertex of a primitive (GLES says the last). When every vertex has the same value, the usual case, nothing changes.
+- Not there yet: camera, microphone, Bluetooth, location and phone. Android's microphone is a silent virtual device.
+- The interface is in Chinese only.
+
+<a id="privacy"></a>
+
+### 🔒 Privacy
+
+- No account, no telemetry. Peregrine downloads only what you ask for: its source and gfxstream from GitHub when installing, and the Android image from ci.android.com.
+- It never opens your Mac's microphone or camera.
+- Android cannot reach services on your Mac's localhost unless you turn that on.
+
+<a id="thanks"></a>
+
+### 🙏 Thanks
+
+- [Android Open Source Project](https://source.android.com/) and [Cuttlefish](https://source.android.com/docs/devices/cuttlefish) (Google): the Android system and its virtual-device build.
+- [gfxstream](https://github.com/google/gfxstream) (Google, Apache-2.0): GPU streaming. Peregrine applies five small patches ([scripts/gfxstream-patches](scripts/gfxstream-patches)).
+- [MoltenVK](https://github.com/KhronosGroup/MoltenVK) (Khronos Group, Apache-2.0): Vulkan on Metal.
+- Rust crates including [egui](https://github.com/emilk/egui), [winit](https://github.com/rust-windowing/winit), [cpal](https://github.com/RustAudio/cpal), [gilrs](https://gitlab.com/gilrs-project/gilrs), [smoltcp](https://github.com/smoltcp-rs/smoltcp) and [vm-fdt](https://github.com/rust-vmm/vm-fdt). The full list is in `Cargo.lock`.
+- Written with [Claude Code](https://claude.com/claude-code).
+
+### 📄 License
+
+[Apache-2.0](LICENSE). Android is a trademark of Google LLC. Peregrine is an independent project and is not affiliated with or endorsed by Google, Apple or any game publisher.
+
+---
+
+<a id="zh"></a>
+<p align="right"><a href="#top"><img src="docs/images/lang-en.svg" alt="English" height="30"></a></p>
+
+## 🀄 中文
+
+<p align="center"><a href="#zh-install">🚀 安装</a> · <a href="#zh-features">✨ 功能</a> · <a href="#zh-agents">🤖 给 agent</a> · <a href="#zh-tested">🧪 测试情况</a> · <a href="#zh-privacy">🔒 隐私</a> · <a href="#zh-thanks">🙏 致谢</a></p>
+
+Peregrine 在 Apple 芯片的 Mac 上跑安卓 17（谷歌给虚拟设备出的 AOSP 版本）。它有自己的虚拟机监视器，建在苹果的 Hypervisor.framework 上：ARM 的 Mac 跑 ARM 的安卓，不做指令翻译。画面用 gfxstream 和 MoltenVK 交给 Mac 自己的显卡渲染。免费、开源（Apache-2.0）。
+
+分两个部分，可以一起装，也可以只装一个：
+
+- **Peregrine** 窗口程序：玩游戏、用应用，带键位映射、手柄、拖进来安装。
+- **`peregrine`** 命令行和 MCP 服务：开发者和 AI agent 不开窗口就能启动安卓、截图、点击、打字、装应用。
+
+<table>
+<tr>
+<td width="58%" valign="top"><img src="docs/images/chinese-input.png" alt="安卓设置的搜索框里打进了一句中文和一个表情" width="100%"><br><sub><b>⌨️ 用 Mac 上的输入法打字</b><br>点一下输入框，用 Mac 上装的输入法直接打：中文、日文、韩文、表情都行。不用在安卓里另装输入法；打字的时候游戏键位不会误触发。</sub></td>
+<td width="42%" valign="top"><img src="docs/images/launcher.png" alt="Peregrine 的启动器：快速启动按钮，以及清晰度、方向、声音、刷新率、内存、CPU、渲染的设置" width="100%"><br><sub><b>🚀 打开就是启动器</b><br>「快速启动」按上次的设置直接开，也可以改清晰度、方向、声音、刷新率、内存、CPU、渲染方式。每台安卓各存一份。</sub></td>
+</tr>
+</table>
+
+<a id="zh-features"></a>
+
+### ✨ 功能
+
+- ⚡ **开得快，关得稳。** 从启动命令到安卓桌面约 4 秒，再过约 4 秒联网。退出（菜单、Dock、侧边栏、关窗口、注销关机）都先让安卓把数据写回磁盘。
+- 🎮 **用 Mac 自己的显卡。** 安卓里的 GLES 和 Vulkan 都跑在 Mac 的显卡上（gfxstream + MoltenVK）。1080p 下填充测试 3460 帧/秒，软件渲染只有 131。游戏的 ASTC 压缩纹理直接交给显卡：新建纹理快 17–30 倍，显存省九成左右。应用拿到的是 GLES 3.1。
+- 🖥️ **清楚、跟手。** 「自动」清晰度按全屏时屏幕的实际像素渲染（最高 1440p），画面不会被拉伸放大。刷新率跟着显示器走：触摸到画面的延迟从 60 Hz 时的 18.8 毫秒降到 120 Hz 时的 10 毫秒。
+- 🕹️ **键位映射和手柄。** 直接在游戏画面上摆按钮：点击、连点、摇杆、视角、技能轮盘、滑动、宏；可以从「动作 / 射击 / MOBA」模板开始改。每个游戏存一份，切到哪个游戏就换成它的键位。Xbox、PlayStation、Switch Pro 手柄插上就能用。
+- 📦 **拖进来就装。** APK 和分包（`.xapk`、`.apks`、`.apkm`）拖进窗口直接安装，一次可以拖好几个。OBB 数据包自动放进游戏的目录，别的文件放进安卓的「下载」。画面下方一张卡片显示进度和结果。
+- 🔊 **有声音。** 安卓的声音从 Mac 的默认输出设备放出来，插耳机、连蓝牙时自动跟过去。游戏的低延迟音频也有声。音量在安卓的「设置 → 声音」里调。
+- 📱 **像手机一样操作。** 窗口右侧一条细侧边栏：键位、按键提示、返回、主页、多任务、所有应用、截图、全屏、退出。Esc 就是安卓的「返回」。
+- 🌐 **联网不用管理员权限。** 安卓里看到的是一个 Wi-Fi；Mac 这边是用户态的 NAT（TCP、UDP、DNS、ping）。
+
+<a id="zh-install"></a>
+
+### 🚀 安装
+
+**交给你的 AI agent**（Claude Code、Codex、Cursor……），发这句话：
+
+> 按 https://github.com/LexZeon/peregrine 里的 AGENTS.md，把 Peregrine 装到这台 Mac 上：播放器和命令行都装，带上安卓系统镜像和显卡渲染。
+
+**或者自己在「终端」里运行：**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all --with-image --with-gpu
+```
+
+- 从源码构建，所以需要 [Rust](https://rustup.rs) 和 Xcode 命令行工具（`xcode-select --install`）。显卡渲染还要 `brew install meson ninja molten-vk`，没有的话安卓用软件渲染。缺了什么脚本会停下来告诉你装什么，不会自己去装。
+- 所有东西都放在 `~/.peregrine`，不需要管理员权限；另外在「应用程序」里放一个 `Peregrine.app`。不改 PATH。
+- `--with-image` 从谷歌的安卓构建服务器 ci.android.com 下载安卓系统镜像（约 1.3 GB）。Peregrine 不转发、不打包这个镜像。
+
+装好后在「应用程序」里打开 **Peregrine**，点「快速启动」。装游戏：把 APK 拖进窗口；设键位：点侧边栏的「键位」。
+
+<a id="zh-agents"></a>
+
+### 🤖 给开发者和 AI agent
+
+命令行在 `~/.peregrine/bin/peregrine`。agent 需要知道的都在 [AGENTS.md](AGENTS.md)。
+
+```bash
+peregrine boot --quiet                 # 不开窗口启动安卓
+peregrine wait-boot                    # 等到桌面可用、网络通了
+peregrine screenshot shot.png          # 直接读显存，约 20 毫秒
+peregrine tap 640 360
+peregrine type "hello 你好"             # 任何语言，走安卓里自带的输入法
+peregrine install game.apkm            # APK 和分包，OBB 数据包一起放好
+peregrine shell getprop ro.build.version.release
+peregrine stop                         # 先让安卓把数据写回磁盘，再断电
+```
+
+`peregrine mcp` 以 MCP 服务的形式运行，agent 可以自己启动安卓、看画面、点击、打字、执行命令、装应用。`boot --audio wav:<文件>` 把安卓放出的声音录下来，测试里用来检查应用有没有出声。
+
+<details>
+<summary><b>⚙️ 怎么做的</b></summary>
+
+- **自研 VMM，只做同架构虚拟化。** ARM 的 Mac 跑 ARM 的安卓。Hypervisor.framework 加内核态 GICv3：中断、定时器、WFI 都不陷出到用户态。
+- **为速度设计的设备模型。** virtio 设备直接读写客户机内存（零拷贝），支持间接描述符和 EVENT_IDX，减少陷出和中断。virtio-pci 用 MSI-X，每个队列一个中断向量。块设备多队列，一次向量化系统调用完成一个请求。
+- **设备：** 磁盘、网络、控制台、随机数、显卡（3D，gfxstream）、输入（多点触摸、键盘）、vsock、声卡，以及传感器的主机侧（加速度、陀螺仪、地磁、光线、气压）。
+- **磁盘：** 安卓稀疏镜像、写时复制、GPT 组合盘。下载的镜像只读，改动都落在实例目录里。用户数据盘是 64 GiB 的稀疏文件，用多少占多少。
 
 | crate | 内容 |
 |---|---|
-| `peregrine-hv` | 虚拟化后端抽象：HVF（macOS）、WHPX（Windows ARM64 / x64） |
-| `peregrine-vmm` | 机器模型：客户机内存、总线、PL011 / PL031、PCI 主桥、virtio（mmio 与 pci 两种传输；blk、console、rng、gpu、input、vsock、snd）、磁盘后端（稀疏镜像、写时复制、GPT 组合盘）、arm64 启动（设备树、内核加载、PSCI） |
-| `peregrine-image` | 认识 Cuttlefish 镜像：拼 initrd、bootconfig、内核命令行和系统盘 |
-| `peregrine-runtime` | 把上面这些拼成一台安卓虚拟机（设备插在哪、各路控制台、传感器），命令行和播放器共用 |
-| `peregrine-adb` | 内置的 adb 客户端（shell、装包、推拉文件） |
-| `peregrine-keymap` | 键鼠 → 多点触控的映射引擎 |
-| `peregrine` | 命令行 |
-| `peregrine-player` | 图形界面 |
+| `peregrine-hv` | 虚拟化后端：HVF（macOS）、WHPX（Windows） |
+| `peregrine-vmm` | 机器模型：内存、总线、PCI、virtio 设备、磁盘、arm64 启动 |
+| `peregrine-image` | 认识 Cuttlefish 镜像：initrd、bootconfig、内核命令行、系统盘 |
+| `peregrine-runtime` | 拼成一台安卓虚拟机，命令行和播放器共用 |
+| `peregrine-adb` | 内置的 adb 客户端 |
+| `peregrine-keymap` | 键盘、鼠标、手柄 → 多点触控 |
+| `peregrine` | 命令行和 MCP 服务 |
+| `peregrine-player` | 窗口程序 |
 
-## 进度
+哪些能用、哪些不能用，以及上面那些数字是怎么量的：[docs/STATUS.md](docs/STATUS.md)。设计笔记：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/research/](docs/research/)。
 
-在 macOS（Apple Silicon）上实际跑通的：
+</details>
 
-- [x] HVF 后端、arm64 机器模型，启动 Linux 到串口 shell（多核、正常关机）
-- [x] PCI 主桥 + virtio-pci：MSI-X（每个队列一个向量，经 GICv2m 帧落到 SPI 上），不支持 MSI 时每个槽位独占一条 INTx 线
-- [x] virtio-blk / console / rng / gpu / input（多点触摸、键盘）/ vsock / snd
-- [x] 声音：virtio-snd 声卡 + 主机放音（cpal，macOS 上是 CoreAudio）。实测从应用经安卓音频服务到电脑扬声器整条链路、
-      数据逐样本原样到达；也能录成 WAV（`--audio wav:<文件>`，给自动化检查用）。游戏常用的 AAudio 低延迟流也有声音
-      （镜像自带的音频服务对 MMAP 流是空壳，开机时去掉这个端口），第一次开机媒体音量开到最大（原来 5 / 15 档几乎听不见）
-- [x] GPU 加速：virtio-gpu 3D + gfxstream，安卓的 SurfaceFlinger、系统界面、应用的 GLES / Vulkan 都跑在电脑的显卡上。
-      macOS 上走 MoltenVK：1080p 下 GLES 填充 3460 帧/秒、复杂着色器 2843 帧/秒，软件渲染分别是 131 和 65
-      （`tools/guest-glbench`）。Windows 上走显卡驱动的 Vulkan（ARM64 真机，NVIDIA 显卡）：填充 3221、着色器 4696 帧/秒，
-      软件渲染 188 和 119，触摸到画面 7.1 毫秒（软件渲染 13.4）。有 gfxstream 的库就自动用，没有就退回软件渲染
-      （`--gpu`，见 [AGENTS.md](AGENTS.md)）。Mac 上游戏的 ASTC 压缩纹理直接交给显卡（gfxstream 原来先解压成普通纹理）：
-      新建纹理快 17–30 倍、显存省九成（[docs/research/gpu.md](docs/research/gpu.md)）。安卓里的 GLES 是 3.1
-      （ANGLE 要的 `VK_EXT_provoking_vertex` MoltenVK 没有，由 gfxstream 替它报上，代价见下面已知问题）
-- [x] 磁盘后端：安卓稀疏镜像、写时复制、GPT 组合盘（原始镜像只读，改动落在实例目录）
-- [x] 启动安卓 17（AOSP Cuttlefish arm64）到桌面：`peregrine boot --image <镜像目录> --instance <实例目录>`
-- [x] 传感器（加速度、陀螺仪、地磁、光线、气压等）的主机侧
-- [x] 控制通道：截图直接读显存（约 20 毫秒）、触摸和按键直接进虚拟设备，不绕 adb
-- [x] 内置 adb 客户端接入命令行：`shell` / `install` / `push` / `pull` / `wait-boot`（用法见 [AGENTS.md](AGENTS.md)）
-- [x] 播放器（`peregrine-player`）用同一套运行时启动安卓：窗口显示、鼠标点击、键位方案
-- [x] 播放器里拖入文件：APK 和分包（.xapk / .apks / .apkm）安装，OBB 数据包放到对应的游戏目录，其他文件放进「下载」
-- [x] 播放器的启动器页面（快速启动 + 设置），按屏幕缩放自动定清晰度；安装脚本在 macOS「应用程序」里放 Peregrine.app、
-      在 Windows 开始菜单里加快捷方式（图标由 `tools/make-icon` 生成）
-- [x] 网络：virtio-net + 用户态 NAT（DHCP、DNS、TCP、UDP、ping；不需要管理员权限）。安卓里显示为连着
-      名叫 VirtWifi 的 Wi-Fi，开机后自动连上
-- [x] `peregrine image fetch` 一条命令下载系统镜像
-- [x] MCP 服务（`peregrine mcp`）：AI agent 直接启动安卓、截图、点击、打字、执行命令、装应用
-- [x] 停机先让安卓把数据落盘再断电（`stop`、关窗口、Ctrl-C 都是；`stop --force` 才是拔电源）
-- [x] `peregrine bench`：量模拟器自己这一层的开销（陷出往返、空闲陷出、截图、触摸到画面、CPU、内存、磁盘、adb）
-- [x] WHPX 后端在 Windows 11 ARM64 真机上通过全部测试并把安卓启动到桌面（性能还不行，见下）
-- [x] vCPU 采样（`PEREGRINE_PC_SAMPLE_US` + `peregrine pc-report`）：不需要客户机配合，按开机阶段列出客户机内核时间花在哪些函数上
-- [x] 键位映射引擎（有单元测试）
-- [x] 播放器里的键位编辑界面、按前台应用自动切换键位方案、手柄（摇杆、按钮）、按键提示叠加层
-- [x] 播放器侧边栏和 macOS 菜单栏（返回、主页、多任务、所有应用、截图、全屏、退出）；Esc 是安卓的「返回」
-- [x] 中文等任意文字输入：安卓里自带的「用电脑的输入法」（`tools/peregrine-ime`），播放器、命令行 `type`、MCP `type_text` 都走它
-- [x] 一句话安装脚本（macOS 和 Windows 11 ARM64 真机实测过，Windows 上 `-WithGpu` 在本机编译 gfxstream）
+<a id="zh-tested"></a>
 
-已知的问题：
+### 🧪 测试情况
 
-- [ ] Windows ARM64 上开机仍比 Mac 慢：同一个实例再次开机到桌面约 5.3 秒（Mac 3.4 秒），全新实例第一次开机
-      约 9 秒（Mac 约 5.3 秒）。最初是 46 秒，找到并改掉的原因依次是：没有窗口的进程被 Windows 当成后台任务降速；
-      客户机第一次碰到每页内存都要 hypervisor 补映射（现在启动时后台多线程提前备好并钉住，内核所在的低端最先备）；
-      磁盘请求排队（现在 4 个队列，每个镜像多开几个句柄并发读）；每次中断都要陷出来读状态寄存器（现在用 MSI-X）；
-      MMIO 写陷出先读写入值（WHPX 上读一次寄存器 4.5 微秒，现在等设备要用时才读）；内核分配并清零用不上的
-      64 MiB swiotlb、早期串口按默认级别补打日志（都已去掉）。
-      用 vCPU 采样（`PEREGRINE_PC_SAMPLE_US` + `peregrine pc-report`）看，剩下的差距主要在硬件：这台机器
-      （Cortex-X925）上一次广播刷 TLB 约 4.5 微秒（Mac 0.3），清一页指令缓存 5.4 微秒（Mac 0.7），而且 X925 有勘误
-      4118414，内核每次刷 TLB 要做两轮广播同步。安卓开机时 fork 后的写时复制、mprotect、munmap 都要刷，开机前 4 秒
-      合计约 2.7 个 vCPU 秒，还拉长了持锁时间（自旋锁等待约 2 个 vCPU 秒）。让主机闲着的核保持忙碌只快 10%。
-      另外每次陷出 12.8 微秒（Mac 1.9），其中 VMM 这边约 5 微秒，大半是 hypervisor 的寄存器读写调用。
-      客户机里计算、访存、系统调用、缺页、读计数器、定时器精度都和主机原生一样快（同一段计算客户机里 238 毫秒，
-      这台 Mac 上 539 毫秒）。
-- [ ] Windows 上客户机里 `ping` 不通：Windows 没有不需要管理员权限的 ICMP 套接字。TCP、UDP、DNS 正常
-      （安卓自己的联网验证通过）
-- [ ] Windows x64：只有虚拟化层，机器模型没写，也没在真机上跑过（Windows 暂停开发，见 [docs/windows.md](docs/windows.md)）
-- [ ] 声音的延迟约 0.18 秒：安卓的音频驱动层（镜像里自带的 AIDL 默认实现）把混音周期写死成 85 毫秒（4096 帧），
-      声卡缓冲又是 85 毫秒。要降得换掉安卓里的音频驱动层（或者做 AAudio 的 MMAP 低延迟通路：现在 MMAP 端口是去掉的，
-      低延迟流退回普通混音）
-- [ ] Mac 上 GLES 的 flat 变量取图元的第一个顶点（GLES 规定取最后一个）。Metal 只支持第一个；为了让 ANGLE 开放
-      GLES 3.x，gfxstream 替 MoltenVK 报了 `VK_EXT_provoking_vertex`（补丁 0005）。一个图元里各顶点的 flat 值相同时
-      （最常见的用法，比如实例号、材质号）没区别，不同时会取到另一个顶点的值。要彻底解决得在 gfxstream 里重排索引
-- [ ] 只能装有 64 位 ARM（arm64-v8a）版本的应用。系统镜像是纯 64 位的，Apple Silicon 和新的 ARM 大核本身也不能执行
-      32 位 ARM 代码；只有 32 位版本的老应用（谷歌商店 2019 年起要求 64 位）安装时会提示装不了，要支持得做 32→64 位的指令翻译
+只在一台 Mac 上测过：M2 Max、32 GB、macOS 27。绝区零能装、能用显卡跑；标题画面在 2560×1440 下约 60 帧（进游戏世界后还没量）。
 
-还没做的：
+已知问题：
 
-- [ ] Windows x64 上的 GPU 加速实测（库照样能构建，但 x64 上安卓还起不来）
-- [ ] 蓝牙、电话、定位、摄像头、麦克风的主机侧
-- [ ] 与现有模拟器的性能对比
+- 只能装有 64 位 ARM（arm64-v8a）版本的应用。系统镜像是纯 64 位的，Apple 芯片本身也不能执行 32 位 ARM 代码。
+- 没有 Google Play 和谷歌服务（镜像是纯 AOSP）。离不开它们的应用可能用不了。
+- 绝区零里角色建模有时会闪黑，正在查。
+- 声音比画面晚约 0.18 秒：镜像里安卓的音频驱动层固定按 85 毫秒一段混音。
+- Mac 上 GLES 的 flat 变量取图元的第一个顶点（GLES 规定取最后一个）。各顶点的值相同时（最常见的用法）没有区别。
+- 还没有：摄像头、麦克风、蓝牙、定位、电话。安卓里的麦克风是一个静音的虚拟设备。
+- 界面目前只有中文。
 
-## 构建
+<a id="zh-privacy"></a>
 
-需要 Rust 1.91+。
+### 🔒 隐私
 
-```bash
-cargo test --workspace
-```
+- 不用注册账号，不收集任何数据。只下载你要的东西：安装时从 GitHub 拉源码和 gfxstream，从 ci.android.com 下载安卓镜像。
+- 从不打开 Mac 的麦克风和摄像头。
+- 安卓默认连不到 Mac 本机（localhost）上的服务，除非你自己打开。
 
-macOS 上运行虚拟机的二进制必须带 `com.apple.security.hypervisor` 授权（entitlement），签名脚本随命令行一起提供。
+<a id="zh-thanks"></a>
 
-## 许可
+### 🙏 致谢
 
-Apache-2.0
+- [Android 开源项目（AOSP）](https://source.android.com/)和 [Cuttlefish](https://source.android.com/docs/devices/cuttlefish)（谷歌）：安卓系统和它的虚拟设备版本。
+- [gfxstream](https://github.com/google/gfxstream)（谷歌，Apache-2.0）：把显卡调用转到主机。Peregrine 打了五个小补丁（[scripts/gfxstream-patches](scripts/gfxstream-patches)）。
+- [MoltenVK](https://github.com/KhronosGroup/MoltenVK)（Khronos Group，Apache-2.0）：在 Metal 上跑 Vulkan。
+- Rust 库，包括 [egui](https://github.com/emilk/egui)、[winit](https://github.com/rust-windowing/winit)、[cpal](https://github.com/RustAudio/cpal)、[gilrs](https://gitlab.com/gilrs-project/gilrs)、[smoltcp](https://github.com/smoltcp-rs/smoltcp)、[vm-fdt](https://github.com/rust-vmm/vm-fdt)，完整列表见 `Cargo.lock`。
+- 用 [Claude Code](https://claude.com/claude-code) 写成。
+
+### 📄 许可
+
+[Apache-2.0](LICENSE)。Android 是 Google LLC 的商标。Peregrine 是独立项目，和谷歌、苹果以及任何游戏厂商都没有关联，也没有得到它们的认可。

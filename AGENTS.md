@@ -1,7 +1,8 @@
 # 给 agent 的说明
 
 Peregrine 是一个用 Rust 从零写的安卓模拟器（自研 VMM），支持 macOS（Apple Silicon）和 Windows 11（x64、ARM64）。
-项目现状、哪些能用哪些不能用，见 [README.md](README.md) 的「进度」一节——以那里为准，不要假设没列出的功能存在。
+项目现状、哪些能用哪些不能用，见 [docs/STATUS.md](docs/STATUS.md) 的「进度」一节——以那里为准，不要假设没列出的功能存在。
+给用户看的介绍是 [README.md](README.md)（英文在前、中文在后，两边内容要一致）。
 
 ## 一句话部署
 
@@ -28,7 +29,7 @@ Windows 上要 git 和 Python 3，编译器（llvm-mingw，官方发布包、核
 
 （只要默认选项时可以简写成 `irm https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.ps1 | iex`。）
 
-仓库还是私有的时候上面两个地址需要登录才能访问，这时改用已登录的 git 克隆后在仓库里运行同一个脚本：
+也可以先克隆仓库，再在仓库里运行同一个脚本（想先看看脚本做什么时）：
 
 ```bash
 git clone https://github.com/LexZeon/peregrine.git && sh peregrine/scripts/install.sh --edition all --with-image --with-gpu
@@ -299,6 +300,6 @@ cargo run -p peregrine -- doctor
 ```
 
 - macOS 上 `cargo run` / `cargo test` 会经由 `scripts/macos-runner.sh` 自动给刚编译的二进制签名，不需要手动处理。
-- 目录结构见 README；前期调研在 `docs/research/`。
+- 目录结构见 [docs/STATUS.md](docs/STATUS.md)；前期调研在 `docs/research/`。
 - 代码注释和面向用户的文字用中文，标识符用英文；注释写「为什么」，不要复述代码。
 - 性能是这个项目的核心目标：改动数据路径（virtio 队列、块设备、显卡、输入）时避免多余的拷贝、陷出和每请求的堆分配，并用 `peregrine run --stats` 的陷出统计或实际读写速度说明效果。

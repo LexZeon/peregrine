@@ -46,7 +46,7 @@ NVIDIA 显卡不支持 ASTC，照旧模拟）、补丁 0005（主机驱动没有
 
 - cpal 在 Windows 上走 WASAPI 共享模式，一般是 48000 Hz 浮点。系统换了默认输出设备时 cpal 报 `StreamInvalidated`，
   `audio.rs` 会重新打开（代码已写，未实测）。蓝牙耳机切到通话模式时采样率可能变成 16000，靠插值转换。
-- 低延迟：WASAPI 独占模式或 `IAudioClient3` 的小周期能把主机这段降到几毫秒，但安卓那边的 85 毫秒才是大头（见 README）。
+- 低延迟：WASAPI 独占模式或 `IAudioClient3` 的小周期能把主机这段降到几毫秒，但安卓那边的 85 毫秒才是大头（见 [STATUS.md](STATUS.md)）。
 
 ### 其他
 

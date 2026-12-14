@@ -82,4 +82,4 @@ x64 主机跑 x86_64 安卓，客户机代码直接在主机 CPU 上执行，VMM
 
 ## 尚未实现
 
-见 README 的「进度」。主要缺口：Windows 后端、virtio-pci、启动安卓镜像、主机 GPU 加速（目前只有客户机软件渲染的 2D 显示路径）。
+见 [STATUS.md](STATUS.md) 的「进度」。主要缺口：Windows 后端、virtio-pci、启动安卓镜像、主机 GPU 加速（目前只有客户机软件渲染的 2D 显示路径）。
