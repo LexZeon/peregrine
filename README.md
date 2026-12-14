@@ -67,7 +67,8 @@
 - [x] PCI 主桥 + virtio-pci：MSI-X（每个队列一个向量，经 GICv2m 帧落到 SPI 上），不支持 MSI 时每个槽位独占一条 INTx 线
 - [x] virtio-blk / console / rng / gpu / input（多点触摸、键盘）/ vsock / snd
 - [x] 声音：virtio-snd 声卡 + 主机放音（cpal，macOS 上是 CoreAudio）。实测从应用经安卓音频服务到电脑扬声器整条链路、
-      数据逐样本原样到达；也能录成 WAV（`--audio wav:<文件>`，给自动化检查用）
+      数据逐样本原样到达；也能录成 WAV（`--audio wav:<文件>`，给自动化检查用）。游戏常用的 AAudio 低延迟流也有声音
+      （镜像自带的音频服务对 MMAP 流是空壳，开机时去掉这个端口），第一次开机媒体音量开到最大（原来 5 / 15 档几乎听不见）
 - [x] GPU 加速：virtio-gpu 3D + gfxstream，安卓的 SurfaceFlinger、系统界面、应用的 GLES / Vulkan 都跑在电脑的显卡上。
       macOS 上走 MoltenVK：1080p 下 GLES 填充 3460 帧/秒、复杂着色器 2843 帧/秒，软件渲染分别是 131 和 65
       （`tools/guest-glbench`）。Windows 上走显卡驱动的 Vulkan（ARM64 真机，NVIDIA 显卡）：填充 3221、着色器 4696 帧/秒，
@@ -117,7 +118,8 @@
       （安卓自己的联网验证通过）
 - [ ] Windows x64：只有虚拟化层，机器模型没写，也没在真机上跑过（Windows 暂停开发，见 [docs/windows.md](docs/windows.md)）
 - [ ] 声音的延迟约 0.18 秒：安卓的音频驱动层（镜像里自带的 AIDL 默认实现）把混音周期写死成 85 毫秒（4096 帧），
-      声卡缓冲又是 85 毫秒。要降得换掉安卓里的音频驱动层（或者做 AAudio 的 MMAP 低延迟通路）
+      声卡缓冲又是 85 毫秒。要降得换掉安卓里的音频驱动层（或者做 AAudio 的 MMAP 低延迟通路：现在 MMAP 端口是去掉的，
+      低延迟流退回普通混音）
 - [ ] Mac 上 GLES 的 flat 变量取图元的第一个顶点（GLES 规定取最后一个）。Metal 只支持第一个；为了让 ANGLE 开放
       GLES 3.x，gfxstream 替 MoltenVK 报了 `VK_EXT_provoking_vertex`（补丁 0005）。一个图元里各顶点的 flat 值相同时
       （最常见的用法，比如实例号、材质号）没区别，不同时会取到另一个顶点的值。要彻底解决得在 gfxstream 里重排索引

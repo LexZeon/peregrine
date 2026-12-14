@@ -2,7 +2,7 @@
 # 在 macOS 上构建 guest-glbench（安卓 arm64 的动态链接程序），不需要 NDK：
 # Apple clang 出目标文件，Rust 工具链自带的 rust-lld 链接，链接用的共享库从正在运行的安卓里拉：
 #
-#   peregrine pull /system/lib64/libEGL.so libs/libEGL.so      （libGLESv2.so、libc.so、libvulkan.so 同理）
+#   peregrine pull /system/lib64/libEGL.so libs/libEGL.so      （libGLESv2.so、libc.so、libvulkan.so、libaaudio.so、libm.so 同理）
 #   sh build.sh libs
 #
 # 用法：peregrine push glbench /data/local/tmp/glbench && peregrine shell /data/local/tmp/glbench [宽 高 秒数]
@@ -25,5 +25,12 @@ if [ -f "$LIBS/libvulkan.so" ] && [ -f "$VK_INCLUDE/vulkan/vulkan_core.h" ]; the
     "$LLD" -flavor gnu -pie --dynamic-linker=/system/bin/linker64 -z now -z relro --hash-style=gnu \
         --build-id=none -z noexecstack -e _start -o vkastc "$OBJ" "$LIBS/libvulkan.so" "$LIBS/libc.so"
     ls -l vkastc
+fi
+# tone（AAudio 放正弦波，测声音的整条路）要 libaaudio.so 和 libm.so，有才编。
+if [ -f "$LIBS/libaaudio.so" ] && [ -f "$LIBS/libm.so" ]; then
+    clang -target aarch64-linux-android34 -O2 -fPIE -ffreestanding -nostdlib -fno-stack-protector -c tone.c -o "$OBJ"
+    "$LLD" -flavor gnu -pie --dynamic-linker=/system/bin/linker64 -z now -z relro --hash-style=gnu \
+        --build-id=none -z noexecstack -e _start -o tone "$OBJ" "$LIBS/libaaudio.so" "$LIBS/libm.so" "$LIBS/libc.so"
+    ls -l tone
 fi
 rm -f "$OBJ"

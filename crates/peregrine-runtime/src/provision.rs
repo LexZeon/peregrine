@@ -7,6 +7,7 @@
 //! - 装上并启用「用电脑的输入法」（见 [`crate::ime`]）：电脑上的中文等输入法直接能在安卓里打字。
 //! - （可选）停掉把 logcat 写到串口的服务。它每 16 字节就让虚拟机陷出一次，
 //!   是空闲时陷出的最大来源；日志仍然可以随时用 `logcat` 命令通过 adb 取。
+//! - （有声卡时）让所有声音都真的放出来，见 [`AUDIO_PORTS`] 和 [`MEDIA_VOLUME`]。
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -30,7 +31,35 @@ pub struct Provision {
     pub serial_logcat: bool,
     /// 装上并启用「用电脑的输入法」。
     pub input_method: bool,
+    /// 有声卡：去掉音频服务里不出声的输出端口（[`AUDIO_PORTS`]），第一次开机把媒体音量开到最大（[`MEDIA_VOLUME`]）。
+    pub sound: bool,
 }
+
+/// 镜像里的音频服务（AIDL 的参考实现）声明了 MMAP（`mmap_no_irq_out`）和压缩直通（`compressed_offload`）两个输出端口，
+/// 但这两种流在它那里是空壳：数据交给它就没了，不写声卡。游戏的声音引擎常用 AAudio 的低延迟模式，
+/// 安卓一看有 MMAP 端口就走 MMAP，结果游戏没声音（绝区零就是）。
+///
+/// 开机早期把配置文件换成去掉这两个端口的版本（绑定挂载一份改好的到原位置，只在这次开机有效），再重启音频服务：
+/// MMAP 策略变成「不用」，AAudio 自动退回普通混音，压缩音频改由安卓自己解码。改出来的文件先自检（输出端口正好
+/// 少了两个、主输出还在），不对就不动。镜像里没有这个文件或者已经改过时什么也不做。sed 的写法避开了单引号，
+/// 整段放在 `su 0 sh -c '…'` 里。
+const AUDIO_PORTS: &str = "\
+f=/vendor/etc/primary_audio_policy_configuration.xml; t=/dev/peregrine-primary-audio.xml; \
+grep -q mmap_no_irq_out $f 2>/dev/null || exit 0; \
+sed -e \"/<mixPort name=.mmap_no_irq_out./,/<\\/mixPort>/d\" -e \"/<mixPort name=.compressed_offload./,/<\\/mixPort>/d\" \
+    -e \"s/,compressed_offload//; s/,mmap_no_irq_out//\" $f > $t || exit 1; \
+[ $(grep -c \"<mixPort \" $f) -eq $(($(grep -c \"<mixPort \" $t) + 2)) ] && grep -q \"primary output\" $t \
+    && ! grep -q -e mmap_no_irq_out -e compressed_offload $t || { echo 改出来的音频配置不对，不换; exit 1; }; \
+chcon u:object_r:vendor_configs_file:s0 $t; mount --bind $t $f || exit 1; \
+for s in $(getprop | sed -n \"s/^\\[init\\.svc\\.\\(.*audio-hal[^]]*\\)\\]: \\[running\\]$/\\1/p\"); do stop $s; start $s; done";
+
+/// 安卓的媒体音量默认是 5 / 15 档，按手机扬声器的音量曲线是 -33 dB：电脑上开到最大也几乎听不见。
+/// 第一次开机开到最大，响度交给电脑的音量；做过一次就在安卓的设置里记一笔，之后用户在安卓里调的音量都保留。
+/// shell 用户调音量会被安卓的「音频加固」挡掉（只记一条警告、音量不变），所以用 root。
+const MEDIA_VOLUME: &str = "\
+[ \"$(settings get global peregrine_media_volume)\" = 1 ] || { \
+m=$(cmd media_session volume --stream 3 --get | sed -n \"s/.*\\.\\.\\([0-9]*\\)\\].*/\\1/p\"); \
+[ -n \"$m\" ] && su 0 cmd media_session volume --stream 3 --set $m > /dev/null && settings put global peregrine_media_volume 1; }";
 
 impl Default for Provision {
     fn default() -> Self {
@@ -40,6 +69,7 @@ impl Default for Provision {
             connect_wifi: true,
             serial_logcat: true,
             input_method: true,
+            sound: false,
         }
     }
 }
@@ -60,6 +90,9 @@ impl Provision {
             // 已经存过就不再连一次，免得把开机时自动连上的连接又断开重连。
             steps.push("cmd wifi list-networks | grep -q VirtWifi || cmd wifi connect-network VirtWifi open");
         }
+        if self.sound {
+            steps.push(MEDIA_VOLUME);
+        }
         (!steps.is_empty()).then(|| steps.join("; "))
     }
 
@@ -68,8 +101,29 @@ impl Provision {
     /// 「logcat 写串口」在开机最忙的那几秒里写得最多（Mac 上开机阶段七成的陷出来自它），
     /// 而 adb 在开机第一秒就能连上了。`stop` 对还没启动的服务也有效：init 会把它标成禁用，
     /// 等到按类别启动服务时跳过它。停服务要 root；userdebug 镜像里有 su。
-    fn early_script(&self) -> Option<&'static str> {
-        (!self.serial_logcat).then_some("su 0 stop seriallogging")
+    ///
+    /// 音频端口也越早换越好：赶在音频服务启动前换好就不用重启它，最晚也在应用开始放声音之前。
+    fn early_script(&self) -> Option<String> {
+        let mut steps = Vec::new();
+        if !self.serial_logcat {
+            steps.push("su 0 stop seriallogging".to_string());
+        }
+        if self.sound {
+            steps.push(format!("su 0 sh -c '{AUDIO_PORTS}'"));
+        }
+        (!steps.is_empty()).then(|| steps.join(" && "))
+    }
+
+    /// 早期命令做的是什么，写日志用。
+    fn early_description(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.serial_logcat {
+            parts.push("停掉串口 logcat");
+        }
+        if self.sound {
+            parts.push("换好音频端口");
+        }
+        parts.join("、")
     }
 }
 
@@ -96,19 +150,23 @@ pub(crate) fn spawn(
 ) -> std::io::Result<()> {
     let script = provision.script();
     let mut early = provision.early_script();
+    let early_what = provision.early_description();
     std::thread::Builder::new().name("provision".into()).spawn(move || {
         let started = Instant::now();
         while machine.strong_count() > 0 && started.elapsed() < BOOT_TIMEOUT {
-            if let Some(command) = early {
+            if let Some(command) = &early {
                 let done = Adb::connect_tcp(adb, Duration::from_secs(2))
                     .and_then(|adb| adb.shell(command))
                     .is_ok_and(|output| output.exit_code == Some(0));
                 if done {
-                    log::info!("开机后 {:.1} 秒：{command}", started.elapsed().as_secs_f64());
+                    log::info!("开机后 {:.1} 秒：{early_what}", started.elapsed().as_secs_f64());
                     early = None;
                 }
             }
             if let Some(adb) = try_once(adb, script.as_deref()) {
+                if early.is_some() {
+                    log::warn!("开机早期的整备（{early_what}）一直没做成；有声卡时游戏可能没声音");
+                }
                 log::info!("安卓桌面可用（开机后 {:.1} 秒）", started.elapsed().as_secs_f64());
                 stage.store(STAGE_BOOTED, Ordering::Release);
                 if provision.input_method {
@@ -186,6 +244,7 @@ mod tests {
             connect_wifi: true,
             serial_logcat: false,
             input_method: true,
+            sound: false,
         };
         assert_eq!(
             all.script().unwrap(),
@@ -193,15 +252,24 @@ mod tests {
              cmd wifi set-wifi-enabled enabled; \
              cmd wifi list-networks | grep -q VirtWifi || cmd wifi connect-network VirtWifi open"
         );
-        assert_eq!(all.early_script(), Some("su 0 stop seriallogging"));
+        assert_eq!(all.early_script().as_deref(), Some("su 0 stop seriallogging"));
         assert_eq!(Provision::default().early_script(), None, "默认保留串口 logcat");
+        let sound = Provision { sound: true, ..all };
+        assert!(sound.script().unwrap().ends_with(MEDIA_VOLUME));
+        let early = sound.early_script().unwrap();
+        assert!(early.starts_with("su 0 stop seriallogging && su 0 sh -c '"));
+        // 整段放在单引号里，里面不能再有单引号。
+        assert!(!AUDIO_PORTS.contains('\''));
+        assert_eq!(sound.early_description(), "停掉串口 logcat、换好音频端口");
         let none = Provision {
             skip_lock_screen: false,
             stay_awake: false,
             connect_wifi: false,
             serial_logcat: true,
             input_method: false,
+            sound: false,
         };
         assert_eq!(none.script(), None);
+        assert_eq!(none.early_script(), None);
     }
 }

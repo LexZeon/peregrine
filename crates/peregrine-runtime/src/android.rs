@@ -373,7 +373,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         }
     };
     let audio = config.audio.clone().with_env_override();
-    if audio != crate::AudioMode::Off {
+    let has_sound = audio != crate::AudioMode::Off;
+    if has_sound {
         // 默认（没有声卡时）音频服务把声音直接丢掉；有了声卡就让它写到 0 号声卡。
         // 麦克风仍然用模拟的（静音），不碰主机的麦克风。
         params.set_bootconfig("androidboot.audio.tinyalsa.ignore_output", "false");
@@ -500,6 +501,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     if let Some(adb) = adb {
         let mut provision = config.provision;
         provision.connect_wifi &= config.network;
+        provision.sound = has_sound;
         provision::spawn(provision, Arc::downgrade(&machine), adb, stage).context("启动开机整备线程")?;
     }
 
