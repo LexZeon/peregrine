@@ -286,9 +286,10 @@ scripts\win-ci.cmd android
 `%LOCALAPPDATA%\Peregrine`，顺带构建 gfxstream，之后的安卓都用显卡渲染）、下载系统镜像、用一台全新的实例
 （`instances\ci`）启动安卓、截一张图、记下开机时间线、跑 `peregrine bench`，最后开一次装好的播放器（窗口会在这台
 电脑的屏幕上出现约两分钟），截下窗口画面（`player-*.png`）、在播放器里跑一遍 `bench`。
-每做完一段，日志会推到本仓库的 `ci-logs/<电脑名>` 分支（`ci.log`，以及安卓的截图 `screen.png`），
-别的电脑 `git fetch origin 'refs/heads/ci-logs/*:refs/remotes/origin/ci-logs/*'` 就能看到。
-这些分支里有电脑名和路径，仓库公开前要删掉。
+每做完一段，日志存在那台电脑的 `%TEMP%\peregrine-ci-logs`（`ci.log`，以及安卓的截图 `screen.png`）。
+设了环境变量 `PEREGRINE_CI_LOG_REMOTE`（一个**私有**仓库的地址）时还会推到那里的 `ci-logs/<电脑名>` 分支，别的电脑
+`git fetch <那个仓库> 'refs/heads/ci-logs/*:refs/remotes/ci/*'` 就能看到。日志里有电脑名和用户目录，本仓库是公开的，
+不要推到本仓库（2026-12-13 公开时删掉了原来的 ci-logs 分支）。
 
 ## 在仓库里开发
 

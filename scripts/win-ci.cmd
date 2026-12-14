@@ -1,15 +1,15 @@
 @echo off
 rem Windows self-check: build, run the tests, run "peregrine doctor", optionally boot Android once.
-rem After each stage the log is pushed to the ci-logs/<COMPUTERNAME> branch of this repository,
-rem so another machine can read the result with "git fetch".
+rem After each stage the log is saved in %TEMP%\peregrine-ci-logs. If PEREGRINE_CI_LOG_REMOTE names a git remote
+rem (a PRIVATE repository: the logs contain this computer's name and paths), it is also pushed there to the
+rem ci-logs/<COMPUTERNAME> branch, so another machine can read the result with "git fetch". This repository is
+rem public: the logs are never pushed to it.
 rem
 rem Usage (from any directory):
 rem   scripts\win-ci.cmd            build + doctor + tests
 rem   scripts\win-ci.cmd android    then fetch the system image, boot Android (a fresh instance
 rem                                 named "ci"), take a screenshot and run "peregrine bench"
 rem
-rem The log branches are a development aid. They contain this computer's name and paths:
-rem delete them before the repository is made public.
 rem (Comments are ASCII on purpose: cmd.exe reads batch files in the OEM code page.)
 setlocal
 cd /d "%~dp0.."
@@ -222,12 +222,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$all = Get-CimInstance W
 exit /b 0
 
 :publish
-for /f "delims=" %%u in ('git config --get remote.origin.url') do set "REMOTE=%%u"
 if not exist "%OUT%\.git" git init -q "%OUT%"
 copy /y "%LOG%" "%OUT%\ci.log" >nul
 git -C "%OUT%" add -A
 git -C "%OUT%" -c user.name=peregrine-ci -c user.email=peregrine-ci@users.noreply.github.com commit -q -m "%COMPUTERNAME% %DATE% %TIME%" >nul 2>&1
-git -C "%OUT%" push -q --force "%REMOTE%" HEAD:refs/heads/ci-logs/%COMPUTERNAME% >nul 2>&1
+if defined PEREGRINE_CI_LOG_REMOTE git -C "%OUT%" push -q --force "%PEREGRINE_CI_LOG_REMOTE%" HEAD:refs/heads/ci-logs/%COMPUTERNAME% >nul 2>&1
 exit /b 0
 
 rem call :cmpboot NAME VARIABLE VALUE [BOOT ARGS, e.g. --no-serial-logcat]  -- boot a fresh instance with VARIABLE=VALUE,

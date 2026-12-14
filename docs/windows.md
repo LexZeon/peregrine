@@ -54,5 +54,6 @@ NVIDIA 显卡不支持 ASTC，照旧模拟）、补丁 0005（主机驱动没有
 - 安装：`install.ps1` 要先有 Rust 和 MSVC 生成工具，第一次现场编译好几分钟。要做真正的一句话安装，得用 CI 编好
   三个平台的安装包放到 GitHub Releases；没签名的 exe 从浏览器下载会被 SmartScreen 拦（`irm | iex` 不会）。
 - 「Windows 虚拟机监控程序平台」没开时要管理员权限加重启，只能让用户自己做，`peregrine doctor` 给出命令。
-- 真机 CI：`scripts\win-ci.cmd`，日志推到 `ci-logs/<电脑名>` 分支。**这些分支里有电脑名和路径，仓库公开前要删掉**
-  （现在有 `ci-logs/LEXZEON`）。
+- 真机 CI：`scripts\win-ci.cmd`，日志存在本机；设了 `PEREGRINE_CI_LOG_REMOTE`（私有仓库）才推到那里的
+  `ci-logs/<电脑名>` 分支。日志里有电脑名和用户目录，本仓库公开了，不能再推到这里（原来的 ci-logs 分支
+  已在公开时删掉，本地留了备份）。
