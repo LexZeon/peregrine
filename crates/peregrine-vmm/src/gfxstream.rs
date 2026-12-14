@@ -397,6 +397,10 @@ fn prepare_vulkan_env() {
         }
         // MoltenVK 默认用 Metal 参数缓冲区，gfxstream 的合成着色器在它上面转换失败（上游 CI 也这么关）。
         set_default("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", std::ffi::OsStr::new("0"));
+        // MoltenVK 默认用「快速数学」编译着色器（允许近似计算、假设没有 NaN / 无穷大）。绝区零角色的脸因此每帧
+        // 满是黑色和亮黄的噪点；关掉后同一个场景干干净净（2026-12-13，见 docs/research/gpu.md「绝区零建模闪黑」）。
+        // 手机的显卡都按 IEEE 规则算，游戏也是照那个调的。
+        set_default("MVK_CONFIG_FAST_MATH_ENABLED", std::ffi::OsStr::new("0"));
     }
 }
 

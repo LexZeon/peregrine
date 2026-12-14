@@ -189,6 +189,7 @@ gfxstream 的日志里每个应用建 VkDevice 时有一行 `ASTC emulation:off/
 | `PEREGRINE_HOST_BOOST` | auto | 同 `--host-boost`，优先于命令行参数 |
 | `PEREGRINE_AUDIO_OUT` | — | 同 `--audio`（`off` / `speaker` / `silent` / `wav:<文件>`），优先于命令行参数和播放器的设置 |
 | `PEREGRINE_GFXSTREAM_FEATURES` | — | 原样交给 gfxstream 的特性开关，形如 `VulkanAllocateHostMemory:enabled,名字:disabled` |
+| `MVK_CONFIG_FAST_MATH_ENABLED` | 0 | MoltenVK 自己的开关，Peregrine 默认设成 0（关掉快速数学）。开着时绝区零角色的脸满是噪点，关掉只慢 2% 到 3%（见 [docs/research/gpu.md](docs/research/gpu.md)「绝区零建模闪黑」） |
 
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
@@ -217,7 +218,9 @@ peregrine-player --image <镜像目录> --instance <实例目录> [--size 1920x1
 
 不带参数打开时先显示启动器页面：「快速启动」按这台安卓上次的设置直接启动；下面是设置（界面语言、清晰度、横竖屏、刷新率、内存、
 CPU、渲染、性能保持，新实例还有数据盘大小），「保存并启动」存进实例目录的 `player.json`。勾上「下次直接快速启动」后
-打开就不再显示这一页（按住 Shift 打开时照样显示）。`--quick` 跳过这一页，`--launcher` 一定显示；命令行上给了
+打开就不再显示这一页（按住 Shift 打开时照样显示）。选了反而更慢的选项在下拉框里标「反而更卡」（清晰度和内存选中时下面再有一行黄字说明）：
+清晰度比全屏时屏幕上的像素还大、刷新率超过显示器（软件渲染时超过 60）、内存超过电脑的一半；内存 8 GB 以上标「不会更快」，
+渲染选软件标「游戏会很卡」，Mac 上性能保持选「开」标「测过没用」。CPU 核数还没有实测依据，没标。`--quick` 跳过这一页，`--launcher` 一定显示；命令行上给了
 `--size`、`--mem` 这类参数、或者 `--screenshot` / `--exit-after` / `--drop` 这类自动化参数时也不显示，命令行参数优先于
 `player.json`。自动化测试想走一遍「启动器 → 播放器窗口」时设环境变量 `PEREGRINE_LAUNCHER_AUTOSTART=1`
 （画完两帧自己点「快速启动」）；隐藏参数 `--launcher-png <文件>` 不开窗口、把启动器页面画成 PNG。

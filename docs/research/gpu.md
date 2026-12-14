@@ -165,6 +165,20 @@ ANGLE 在分块渲染的显卡（Apple 的就是）上模拟 `GL_EXT_multisample
 `CONFIG_VIRTIO_BALLOON=m`，空闲页还给主机后，虚拟机占的内存就跟着安卓实际用的走，而不是停在最高点。要先确认镜像里的
 `virtio_balloon.ko` 开机时会加载。
 
+**后来找到的真正原因：MoltenVK 的「快速数学」。** 上面的改动之后，用户按 8 GB 开机，Mac 可用内存 72% 到 85%、没有换页，
+绝区零里角色的脸照样满是黑色和亮黄的噪点（用户截图：头发、衣服正常，只有脸部皮肤），连拍几张噪点位置每帧都不一样。
+内存那条线索对这一次不成立。游戏走的是 Vulkan（gfxstream 日志里 `application:'Unity'` 的 VkDevice 一直开着），
+着色器经 SPIRV-Cross 转成 MSL，MoltenVK 默认带 Metal 的 fast math 编译（`MVK_CONFIG_FAST_MATH_ENABLED`，1.4.2 默认开）：
+编译器可以近似计算、假设没有 NaN / 无穷大，卡通渲染里脸部的光照算式在这种假设下出 NaN 或者被改写，就是黑点。
+
+在用户正在玩的那台安卓上对照（同一个角色、同一个地方）：设 `MVK_CONFIG_FAST_MATH_ENABLED=0` 重开，脸干干净净；默认
+（开着）满脸噪点。代价：`glbench` 各跑两遍，填充 3527 → 3437 帧/秒、着色器 2874 → 2816 帧/秒，慢 2% 到 3%。
+`gfxstream.rs` 现在默认设成 0（用户自己设了的照旧）。改了编译选项后 Metal 的着色器缓存全部失效：第一次进游戏要重新编译，
+绝区零从启动到标题画面黑屏约 4 分半，之后正常。
+
+之前说的「整个模型闪一下黑」多半也是同一个原因（某一帧光照出 NaN），还要用户再玩一阵确认；内存给太大照样会让 Mac
+换页、拖慢渲染，启动器里的限制和日志里的内存记录留着。
+
 ## 画面上屏和刷新率
 
 画面怎么上屏（1080×2400，开机后连续 10 秒开关应用列表，两轮）：
@@ -235,7 +249,8 @@ WHPX 给的客户机物理地址是 39 位（512 GiB），放得下 `0x8_0000_00
 
 环境变量都会自动设好，一般不用管：`ANDROID_EMU_VK_LOADER_PATH` 指向找到的 `libMoltenVK.dylib`（依次找 peregrine
 旁边、`/opt/homebrew/lib`、`/usr/local/lib`）；`MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`，不设的话 gfxstream 合成器的
-SPIR-V 转 Metal 着色器时失败（"Argument buffer resource base type could not be determined"）。用户自己设了的不覆盖。
+SPIR-V 转 Metal 着色器时失败（"Argument buffer resource base type could not be determined"）；
+`MVK_CONFIG_FAST_MATH_ENABLED=0`，不设的话绝区零角色的脸满是噪点（见上面「绝区零建模闪黑」，慢 2% 到 3%）。用户自己设了的不覆盖。
 
 播放器默认让 gfxstream 直接把画面画到窗口上。显示有问题时加 `--copy-frames` 换回 CPU 拷贝（慢一些，但只依赖读回）。
 安装脚本构建的 gfxstream 打了 `scripts/gfxstream-patches/` 里的两个小补丁（按屏幕缩放比例出像素、不抢窗口焦点）；

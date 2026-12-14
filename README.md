@@ -121,7 +121,7 @@ Known issues:
 
 - Only apps with a 64-bit ARM (arm64-v8a) build. The system image is 64-bit only, and Apple silicon cannot run 32-bit ARM code.
 - No Google Play or Google services (the image is plain AOSP). Apps that require them may not work.
-- In Zenless Zone Zero, character models sometimes flash black. The likely cause is the Mac running out of memory: memory Android has used is not given back, so give Android 8 GB, at most half of your Mac's memory. The launcher now warns about this.
+- Memory Android has used is not given back to the Mac, so give Android 8 GB (at most half of your Mac's memory). More is no faster and can make games stutter. The launcher marks the settings that make things slower.
 - Sound lags about 0.18 s behind the picture: Android's audio HAL in the image mixes in fixed 85 ms periods.
 - On the Mac, GLES flat varyings take the first vertex of a primitive (GLES says the last). When every vertex has the same value, the usual case, nothing changes.
 - Not there yet: camera, microphone, Bluetooth, location and phone. Android's microphone is a silent virtual device.
@@ -257,7 +257,7 @@ peregrine stop                         # 先让安卓把数据写回磁盘，再
 
 - 只能装有 64 位 ARM（arm64-v8a）版本的应用。系统镜像是纯 64 位的，Apple 芯片本身也不能执行 32 位 ARM 代码。
 - 没有 Google Play 和谷歌服务（镜像是纯 AOSP）。离不开它们的应用可能用不了。
-- 绝区零里角色建模有时会闪黑。最可能的原因是 Mac 内存不够：安卓用过的内存不会还给 Mac，所以安卓给 8 GB 就好，最多给到 Mac 内存的一半。启动器里现在会提示。
+- 安卓用过的内存不会还给 Mac，所以安卓给 8 GB 就好（最多给到 Mac 内存的一半），给多了不会更快，还可能让游戏卡顿。启动器里会标出反而更慢的设置。
 - 声音比画面晚约 0.18 秒：镜像里安卓的音频驱动层固定按 85 毫秒一段混音。
 - Mac 上 GLES 的 flat 变量取图元的第一个顶点（GLES 规定取最后一个）。各顶点的值相同时（最常见的用法）没有区别。
 - 还没有：摄像头、麦克风、蓝牙、定位、电话。安卓里的麦克风是一个静音的虚拟设备。
