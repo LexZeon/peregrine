@@ -4,6 +4,10 @@
 Windows 构建）保留，跨平台的库照常用，但新功能只在 Mac 上做和验证，不再在 Windows 真机上跑 CI。
 恢复时从这份文档开始。
 
+2026-12-14 两台 Windows 测试机上的 Peregrine 都删掉了（源码、安装、系统镜像、安卓实例、自检日志），
+恢复时要重新克隆、按 `scripts\install.ps1` 装一遍，Rust 和 VS 生成工具还在。那边留下的自检日志和当时编的
+Windows 版 gfxstream 存在私有仓库 `LexZeon/peregrine-windows-archive`。
+
 ## 现在的状态
 
 | | 状态 |
