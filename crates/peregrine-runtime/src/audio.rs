@@ -1,7 +1,7 @@
 //! 把安卓的声音放到电脑上：虚拟声卡（`peregrine_vmm::virtio::snd`）的主机那一头。
 //!
-//! 出声经 cpal：macOS 上是 CoreAudio 的默认输出（系统里换了输出设备——插耳机、连蓝牙——会自动跟过去），
-//! Windows 上是 WASAPI 共享模式（换了默认设备时 cpal 报流失效，我们重新打开）。
+//! 出声经 cpal：macOS 上是 CoreAudio 的默认输出，Windows 上是 WASAPI 共享模式。系统里换了输出设备（插耳机、
+//! 连蓝牙、在控制中心里切）时关掉重新打开，按新设备的格式开（见 [`Player::broken`]）。
 //! 电脑设备的采样率和安卓的不一样时（比如 44100 对 48000）在放音回调里线性插值换过去。
 //!
 //! 放音回调跑在系统的实时音频线程上，里面不加锁等待、不分配内存：数据从无锁的环里取，
@@ -129,6 +129,8 @@ const CLOCK_TICK: Duration = Duration::from_millis(10);
 const IDLE_CLOSE: Duration = Duration::from_secs(15);
 /// 打不开输出设备时多久再试一次。
 const RETRY: Duration = Duration::from_secs(2);
+/// 换了输出设备后等多久再打开：蓝牙耳机刚变成默认设备时还没准备好，马上开可能开不了或者没声音。
+const SWITCH_SETTLE: Duration = Duration::from_millis(500);
 
 /// `peregrine-audio` 线程的状态。
 struct Player {
@@ -224,8 +226,14 @@ impl Player {
 
     fn broken(&mut self, error: cpal::Error) {
         match error.kind() {
-            // macOS 上换了默认输出设备，系统已经把流接过去了，不用管。
-            cpal::ErrorKind::DeviceChanged => log::info!("声音输出换到了系统新的默认设备"),
+            // macOS 上换了默认输出设备。cpal 让 CoreAudio 的默认输出单元自己跟过去，但实测不可靠：AirPods →
+            // Mac 扬声器 → AirPods 切一圈之后就没声音了，日志里也看不出来（2026-12-13）。像设备失效一样关掉重开。
+            cpal::ErrorKind::DeviceChanged => {
+                log::info!("声音输出换了设备，重新打开");
+                self.stream = None;
+                self.retry_at = Instant::now() + SWITCH_SETTLE;
+                self.complained = false;
+            }
             cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable => {
                 log::info!("声音输出设备变了（{error}），重新打开");
                 self.stream = None;
