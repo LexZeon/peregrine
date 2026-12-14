@@ -57,5 +57,8 @@ NVIDIA 显卡不支持 ASTC，照旧模拟）、补丁 0005（主机驱动没有
   `GetUserPreferredUILanguages` 取系统的语言列表，有中文就用中文，和 macOS 一样。启动器里照样能手动切换。
 - 「Windows 虚拟机监控程序平台」没开时要管理员权限加重启，只能让用户自己做，`peregrine doctor` 给出命令。
 - 真机 CI：`scripts\win-ci.cmd`，日志存在本机；设了 `PEREGRINE_CI_LOG_REMOTE`（私有仓库）才推到那里的
-  `ci-logs/<电脑名>` 分支。日志里有电脑名和用户目录，本仓库公开了，不能再推到这里（原来的 ci-logs 分支
-  已在公开时删掉，本地留了备份）。
+  `ci-logs/<电脑名>` 分支。日志里有电脑名和用户目录，本仓库公开了，不能再推到这里。原来的 ci-logs 分支
+  在公开时删掉了，现在和当时编的 Windows 版 gfxstream 一起存在私有仓库 `LexZeon/peregrine-windows-archive`，
+  恢复时可以直接把它设成 `PEREGRINE_CI_LOG_REMOTE`。
+- Codex 2026-12-11 的代码评审（不限于 Windows）收在 [research/codex-review-2026-12-11.md](research/codex-review-2026-12-11.md)，
+  6 条里 5 条还没做。

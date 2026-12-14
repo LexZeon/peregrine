@@ -302,7 +302,7 @@ scripts\win-ci.cmd android
 每做完一段，日志存在那台电脑的 `%TEMP%\peregrine-ci-logs`（`ci.log`，以及安卓的截图 `screen.png`）。
 设了环境变量 `PEREGRINE_CI_LOG_REMOTE`（一个**私有**仓库的地址）时还会推到那里的 `ci-logs/<电脑名>` 分支，别的电脑
 `git fetch <那个仓库> 'refs/heads/ci-logs/*:refs/remotes/ci/*'` 就能看到。日志里有电脑名和用户目录，本仓库是公开的，
-不要推到本仓库（2026-12-13 公开时删掉了原来的 ci-logs 分支）。
+不要推到本仓库（2026-12-13 公开时删掉了原来的 ci-logs 分支，存档在私有仓库 `LexZeon/peregrine-windows-archive`）。
 
 ## 在仓库里开发
 
