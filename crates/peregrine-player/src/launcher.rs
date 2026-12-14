@@ -105,7 +105,34 @@ impl Page {
 
     fn clarity_text(&self, clarity: Clarity) -> String {
         let r = Settings { clarity, ..self.settings.clone() }.resolve(self.screen.as_ref());
-        format!("{}　{}×{}", clarity.name(), r.width, r.height)
+        let mut text = format!("{}　{}×{}", clarity.name(), r.width, r.height);
+        if self.clarity_too_big(clarity) {
+            text.push_str(t!("（反而更卡）", " (slower)"));
+        }
+        text
+    }
+
+    /// 比全屏时屏幕上的像素还多：缩小显示看不出更清楚，显卡却要多画好几倍。
+    fn clarity_too_big(&self, clarity: Clarity) -> bool {
+        let short = |clarity: Clarity| {
+            let r = Settings { clarity, ..self.settings.clone() }.resolve(self.screen.as_ref());
+            r.width.min(r.height)
+        };
+        self.screen.is_some() && short(clarity) > short(Clarity::Auto)
+    }
+
+    /// 这个刷新率不会更流畅、只会多耗电脑的时候，说一下为什么（没问题是 `None`）。
+    fn refresh_slower(&self, hz: Option<u32>) -> Option<&'static str> {
+        let hz = hz?;
+        if self.software() && hz > 60 {
+            return Some(t!("（软件渲染时反而更卡）", " (slower with software rendering)"));
+        }
+        match self.display_hz {
+            Some(display) if hz > display => {
+                Some(t!("（超过显示器，反而更卡）", " (above the display: slower)"))
+            }
+            _ => None,
+        }
     }
 
     /// 安卓会不会用软件渲染（选了软件，或者自动但没有显卡渲染库）。
@@ -115,7 +142,7 @@ impl Page {
 
     fn refresh_text(&self, hz: Option<u32>) -> String {
         match (hz, self.display_hz) {
-            (Some(hz), _) => format!("{hz} Hz"),
+            (Some(n), _) => format!("{n} Hz{}", self.refresh_slower(hz).unwrap_or("")),
             // 软件渲染时提高刷新率不更快、只更费 CPU，所以跟显示器时也是 60（见 app.rs）。
             (None, _) if self.software() => t!("自动（软件渲染时 60 Hz）", "Auto (60 Hz with software rendering)").into(),
             (None, Some(display)) => {
@@ -139,13 +166,15 @@ impl Page {
     fn gpu_text(gpu: &str) -> &'static str {
         match gpu {
             "gfxstream" => t!("显卡", "GPU"),
-            "software" => t!("软件（CPU 画）", "Software (CPU)"),
+            "software" => t!("软件（CPU 画，游戏会很卡）", "Software (CPU; games will be slow)"),
             _ => t!("自动（有显卡渲染库就用显卡）", "Auto (GPU if available)"),
         }
     }
 
     fn boost_text(boost: &str) -> &'static str {
         match boost {
+            // Mac 上实测开不开没有区别（见 AGENTS.md「性能保持」），白占一两个核。
+            "on" if cfg!(target_os = "macos") => t!("开（Mac 上测过没用）", "On (no gain measured on Mac)"),
             "on" => t!("开", "On"),
             "off" => t!("关", "Off"),
             _ => t!("自动（Windows 插着电时开）", "Auto (Windows, plugged in)"),
@@ -323,14 +352,26 @@ impl Page {
                         ui.selectable_value(&mut self.settings.clarity, clarity, text);
                     }
                 });
-                ui.label(
-                    RichText::new(t!(
-                        "越清晰越吃显卡；游戏卡的话降一档。自动 = 全屏时画面不缩放",
-                        "Higher is heavier on the GPU; go down one step if games stutter. Auto = no scaling in full screen"
-                    ))
+                if self.clarity_too_big(self.settings.clarity) {
+                    ui.label(
+                        RichText::new(t!(
+                            "比全屏时屏幕上的像素还多：缩小显示看不出更清楚，显卡却要多画好几倍，游戏会更卡。选「自动」刚好",
+                            "More pixels than the screen shows in full screen: it won't look sharper, but the GPU draws \
+                             several times more and games get slower. Auto is just right"
+                        ))
+                        .size(12.0)
+                        .color(WARNING),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(t!(
+                            "越清晰越吃显卡；游戏卡的话降一档。自动 = 全屏时画面不缩放",
+                            "Higher is heavier on the GPU; go down one step if games stutter. Auto = no scaling in full screen"
+                        ))
                         .size(12.0)
                         .color(MUTED),
-                );
+                    );
+                }
             });
             ui.end_row();
 
@@ -369,8 +410,9 @@ impl Page {
                     .show_ui(ui, |ui| {
                         for mb in memory {
                             let hint = match mb {
+                                _ if mb > limit => t!("（太大，反而更卡）", " (too much: slower)"),
                                 8192 => t!("（大型游戏推荐）", " (recommended for big games)"),
-                                _ if mb > limit => t!("（太大）", " (too much)"),
+                                _ if mb > 8192 => t!("（不会更快）", " (no faster)"),
                                 _ => "",
                             };
                             ui.selectable_value(
@@ -384,19 +426,29 @@ impl Page {
                     ui.label(
                         RichText::new(t!(
                             format!(
-                                "超过这台电脑内存的一半：安卓用过的内存不还给电脑，电脑不够用时游戏会卡、画面会闪黑。\
-                                 建议 8 GB，最多 {} GB",
+                                "超过这台电脑内存的一半，反而更卡：安卓用过的内存不还给电脑，电脑不够用时游戏会卡、\
+                                 画面会闪黑。建议 8 GB，最多 {} GB",
                                 limit / 1024
                             ),
                             format!(
-                                "More than half of this computer's memory. Memory Android has used is not given back, \
-                                 and when the computer runs short, games stutter and the picture can flash black. \
-                                 8 GB is recommended, {} GB at most",
+                                "More than half of this computer's memory, which makes things slower: memory Android \
+                                 has used is not given back, and when the computer runs short, games stutter and the \
+                                 picture can flash black. 8 GB is recommended, {} GB at most",
                                 limit / 1024
                             )
                         ))
                         .size(12.0)
                         .color(WARNING),
+                    );
+                } else if self.settings.memory_mb > 8192 {
+                    ui.label(
+                        RichText::new(t!(
+                            "比 8 GB 多不会更快（绝区零实测安卓总共用约 9 GB，含缓存）；同时开着别的大程序时反而会卡",
+                            "More than 8 GB is no faster (Zenless Zone Zero used about 9 GB in all, cache included); \
+                             with other big apps open it can make things slower"
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
                     );
                 } else {
                     ui.label(
