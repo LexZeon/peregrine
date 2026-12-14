@@ -23,24 +23,31 @@ pub struct State {
 
 struct Button {
     icon: Icon,
-    label: &'static str,
+    /// 中文、英文。英文要短：按钮只有 48 点宽。
+    label: (&'static str, &'static str),
     command: Command,
 }
 
+impl Button {
+    fn label(&self) -> &'static str {
+        t!(self.label.0, self.label.1)
+    }
+}
+
 const TOP: [Button; 2] = [
-    Button { icon: Icon::Keyboard, label: "键位", command: Command::Editor },
-    Button { icon: Icon::Eye, label: "提示", command: Command::Hints },
+    Button { icon: Icon::Keyboard, label: ("键位", "Keys"), command: Command::Editor },
+    Button { icon: Icon::Eye, label: ("提示", "Hints"), command: Command::Hints },
 ];
 const MIDDLE: [Button; 4] = [
-    Button { icon: Icon::Back, label: "返回", command: Command::Back },
-    Button { icon: Icon::Home, label: "主页", command: Command::Home },
-    Button { icon: Icon::Recents, label: "任务", command: Command::Recents },
-    Button { icon: Icon::Apps, label: "应用", command: Command::Apps },
+    Button { icon: Icon::Back, label: ("返回", "Back"), command: Command::Back },
+    Button { icon: Icon::Home, label: ("主页", "Home"), command: Command::Home },
+    Button { icon: Icon::Recents, label: ("任务", "Recents"), command: Command::Recents },
+    Button { icon: Icon::Apps, label: ("应用", "Apps"), command: Command::Apps },
 ];
 const BOTTOM: [Button; 3] = [
-    Button { icon: Icon::Camera, label: "截图", command: Command::Screenshot },
-    Button { icon: Icon::Fullscreen, label: "全屏", command: Command::Fullscreen },
-    Button { icon: Icon::Power, label: "退出", command: Command::Quit },
+    Button { icon: Icon::Camera, label: ("截图", "Capture"), command: Command::Screenshot },
+    Button { icon: Icon::Fullscreen, label: ("全屏", "Full"), command: Command::Fullscreen },
+    Button { icon: Icon::Power, label: ("退出", "Quit"), command: Command::Quit },
 ];
 
 /// 画侧边栏，点了哪个按钮就把命令放进 `commands`。
@@ -86,7 +93,7 @@ pub fn show(ctx: &egui::Context, state: &State, commands: &mut Vec<Command>) {
 }
 
 fn paint_button(ui: &mut egui::Ui, button: &Button, rect: Rect, compact: bool, state: &State) -> bool {
-    let response = ui.interact(rect, ui.id().with(button.label), Sense::click());
+    let response = ui.interact(rect, ui.id().with(button.label.0), Sense::click());
     let on = match button.command {
         Command::Editor => state.editor,
         Command::Hints => state.hints,
@@ -110,7 +117,7 @@ fn paint_button(ui: &mut egui::Ui, button: &Button, rect: Rect, compact: bool, s
         painter.text(
             pos2(rect.center().x, rect.bottom() - 9.0),
             Align2::CENTER_CENTER,
-            button.label,
+            button.label(),
             FontId::proportional(11.0),
             color,
         );

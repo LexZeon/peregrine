@@ -15,8 +15,39 @@ const TEMPLATES: [&str; 3] = [
     include_str!("../../../profiles/moba-template.json"),
 ];
 
+/// 模板文件里写的是中文；英文界面时换成这里的名字和说明（按 [`TEMPLATES`] 的顺序）。
+const TEMPLATES_EN: [(&str, &str); 3] = [
+    (
+        "Action game template",
+        "Move with WASD or the left stick. Press Alt for mouse look (mouse turns the camera, left click attacks, \
+         right click dodges); the right stick turns the camera any time. Buttons follow the usual layout of landscape \
+         action games (Zenless Zone Zero, Genshin Impact and the like): drag each one onto the matching button in the game.",
+    ),
+    (
+        "Shooter template",
+        "Move with WASD, press ` for mouse look, left click fires. Positions follow the usual layout of landscape \
+         mobile shooters: adjust them to the game's buttons.",
+    ),
+    (
+        "MOBA template",
+        "Move with WASD. Q / E / R are aimed skills: hold, point with the mouse, release to cast. Space is the basic \
+         attack. Positions follow the usual layout of landscape MOBAs: adjust them to the game.",
+    ),
+];
+
 pub fn templates() -> Vec<Profile> {
-    TEMPLATES.iter().filter_map(|text| Profile::from_json(text).ok()).collect()
+    TEMPLATES
+        .iter()
+        .zip(TEMPLATES_EN)
+        .filter_map(|(text, (name, description))| {
+            let mut profile = Profile::from_json(text).ok()?;
+            if crate::i18n::is_en() {
+                profile.name = name.into();
+                profile.description = description.into();
+            }
+            Some(profile)
+        })
+        .collect()
 }
 
 /// 不映射任何键的方案：鼠标左键直接点画面，键盘原样传给安卓。
@@ -24,36 +55,36 @@ pub fn empty(name: &str, package: Option<String>, aspect: f32) -> Profile {
     Profile { name: name.into(), package, description: String::new(), aspect, mappings: Vec::new() }
 }
 
-/// 常见游戏的中文名，新建方案时用它当名字（认不出来就用包名）。
-pub fn game_name(package: &str) -> Option<&'static str> {
+/// 认得的游戏：中文名、英文名、新建方案时先套哪个模板（[`templates`] 里的下标：动作类、射击类、MOBA）。
+fn known_game(package: &str) -> Option<(&'static str, &'static str, usize)> {
     Some(match package {
-        "com.miHoYo.Nap" | "com.HoYoverse.Nap" => "绝区零",
-        "com.miHoYo.Yuanshen" | "com.miHoYo.GenshinImpact" => "原神",
-        "com.miHoYo.hkrpg" | "com.HoYoverse.hkrpgoversea" => "崩坏：星穹铁道",
-        "com.kurogame.mingchao" => "鸣潮",
-        "com.tencent.tmgp.sgame" => "王者荣耀",
-        "com.tencent.tmgp.pubgmhd" => "和平精英",
-        "com.tencent.lolm" => "英雄联盟手游",
+        "com.miHoYo.Nap" | "com.HoYoverse.Nap" => ("绝区零", "Zenless Zone Zero", 0),
+        "com.miHoYo.Yuanshen" | "com.miHoYo.GenshinImpact" => ("原神", "Genshin Impact", 0),
+        "com.miHoYo.hkrpg" | "com.HoYoverse.hkrpgoversea" => ("崩坏：星穹铁道", "Honkai: Star Rail", 0),
+        "com.kurogame.mingchao" => ("鸣潮", "Wuthering Waves", 0),
+        "com.tencent.tmgp.pubgmhd" => ("和平精英", "Peacekeeper Elite", 1),
+        "com.tencent.tmgp.sgame" => ("王者荣耀", "Honor of Kings", 2),
+        "com.tencent.lolm" => ("英雄联盟手游", "League of Legends: Wild Rift", 2),
         _ => return None,
     })
 }
 
-/// 给用户看的应用名：认得的游戏用中文名，桌面叫「桌面」，其余用包名。
+/// 常见游戏的名字（跟界面语言），新建方案时用它当名字（认不出来就用包名）。
+pub fn game_name(package: &str) -> Option<&'static str> {
+    known_game(package).map(|(zh, en, _)| t!(zh, en))
+}
+
+/// 给用户看的应用名：认得的游戏用游戏名，桌面叫「桌面」，其余用包名。
 pub fn display_name(package: &str) -> String {
     match package {
-        "com.android.launcher3" | "com.google.android.apps.nexuslauncher" => "桌面".into(),
+        "com.android.launcher3" | "com.google.android.apps.nexuslauncher" => t!("桌面", "Home screen").into(),
         p => game_name(p).map_or_else(|| p.to_string(), str::to_string),
     }
 }
 
-/// 常见游戏新建方案时先套哪个模板（[`templates`] 里的下标）：动作类、射击类、MOBA。
+/// 常见游戏新建方案时先套哪个模板（[`templates`] 里的下标）。
 pub fn suggested_template(package: &str) -> Option<usize> {
-    Some(match game_name(package)? {
-        "绝区零" | "原神" | "崩坏：星穹铁道" | "鸣潮" => 0,
-        "和平精英" => 1,
-        "王者荣耀" | "英雄联盟手游" => 2,
-        _ => return None,
-    })
+    known_game(package).map(|(_, _, template)| template)
 }
 
 pub struct Store {

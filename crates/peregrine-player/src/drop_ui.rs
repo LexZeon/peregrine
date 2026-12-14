@@ -155,7 +155,8 @@ impl Content {
                         None => file_drop::human_size(b.size),
                     };
                     if b.queued > 0 {
-                        format!("{size} · 后面还有 {} 个", b.queued)
+                        let q = b.queued;
+                        t!(format!("{size} · 后面还有 {q} 个"), format!("{size} · {q} more queued"))
                     } else {
                         size
                     }

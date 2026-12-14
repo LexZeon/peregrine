@@ -272,11 +272,21 @@ impl Profile {
 
     /// 检查方案里明显的错误，返回给用户看的问题列表（空 = 没问题）。
     pub fn validate(&self) -> Vec<String> {
+        self.validate_in(false)
+    }
+
+    /// 同 [`Profile::validate`]，`english` 为真时用英文写（播放器的界面语言是英文时）。
+    pub fn validate_in(&self, english: bool) -> Vec<String> {
+        let say = |zh: String, en: String| if english { en } else { zh };
         let mut problems = Vec::new();
         let mut used: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
         let check_pos = |what: &str, i: usize, p: Pos, problems: &mut Vec<String>| {
             if !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y) {
-                problems.push(format!("第 {} 条映射的 {what} 坐标 ({}, {}) 超出了 0..1", i + 1, p.x, p.y));
+                let n = i + 1;
+                problems.push(say(
+                    format!("第 {n} 条映射的 {what} 坐标 ({}, {}) 超出了 0..1", p.x, p.y),
+                    format!("Mapping {n}: {what} ({}, {}) is outside 0..1", p.x, p.y),
+                ));
             }
         };
         for (i, m) in self.mappings.iter().enumerate() {
@@ -291,7 +301,11 @@ impl Profile {
                     keys.extend(walk_key.iter().copied());
                     check_pos("center", i, *center, &mut problems);
                     if *radius <= 0.0 {
-                        problems.push(format!("第 {} 条映射的摇杆半径必须大于 0", i + 1));
+                        let n = i + 1;
+                        problems.push(say(
+                            format!("第 {n} 条映射的摇杆半径必须大于 0"),
+                            format!("Mapping {n}: the joystick radius must be above 0"),
+                        ));
                     }
                 }
                 Mapping::Look { toggle, origin, .. } => {
@@ -310,29 +324,42 @@ impl Profile {
                 Mapping::Macro { key, steps } => {
                     keys.push(*key);
                     if steps.is_empty() {
-                        problems.push(format!("第 {} 条映射的宏没有任何步骤", i + 1));
+                        let n = i + 1;
+                        problems.push(say(
+                            format!("第 {n} 条映射的宏没有任何步骤"),
+                            format!("Mapping {n}: the macro has no steps"),
+                        ));
                     }
                 }
             }
             for k in keys {
                 if let Some(prev) = used.insert(k, i) {
                     if prev != i {
-                        problems.push(format!(
-                            "按键 {} 同时被第 {} 条和第 {} 条映射使用",
-                            k.name(),
-                            prev + 1,
-                            i + 1
+                        let (name, a, b) = (k.name(), prev + 1, i + 1);
+                        problems.push(say(
+                            format!("按键 {name} 同时被第 {a} 条和第 {b} 条映射使用"),
+                            format!("Key {name} is used by both mapping {a} and mapping {b}"),
                         ));
                     }
                 }
             }
         }
         if self.mappings.iter().filter(|m| matches!(m, Mapping::Look { .. })).count() > 1 {
-            problems.push("一份方案里只能有一个视角（look）映射".into());
+            problems.push(say(
+                "一份方案里只能有一个视角（look）映射".into(),
+                "A key mapping can have only one look (camera) mapping".into(),
+            ));
         }
         for stick in [Stick::Left, Stick::Right] {
             if self.mappings.iter().filter(|m| m.stick() == Some(stick)).count() > 1 {
-                problems.push(format!("手柄的{}摇杆同时用在了几条映射上", stick.name()));
+                let en = match stick {
+                    Stick::Left => "left",
+                    Stick::Right => "right",
+                };
+                problems.push(say(
+                    format!("手柄的{}摇杆同时用在了几条映射上", stick.name()),
+                    format!("The gamepad's {en} stick is used by more than one mapping"),
+                ));
             }
         }
         problems

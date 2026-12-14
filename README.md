@@ -13,9 +13,9 @@
 
 </div>
 
-> **Early and rough.** Apple silicon Macs only (macOS 15 or later); tested on one Mac (M2 Max, macOS 27). No Google Play. The interface is in Chinese for now; English is next. Windows work is paused ([docs/windows.md](docs/windows.md)).
+> **Early and rough.** Apple silicon Macs only (macOS 15 or later); tested on one Mac (M2 Max, macOS 27). No Google Play. Windows work is paused ([docs/windows.md](docs/windows.md)).
 >
-> **早期版本。** 只支持 Apple 芯片的 Mac（macOS 15 或更新），只在一台 Mac（M2 Max、macOS 27）上测过。没有 Google Play。界面暂时只有中文，下一步做英文。Windows 暂停开发（[docs/windows.md](docs/windows.md)）。
+> **早期版本。** 只支持 Apple 芯片的 Mac（macOS 15 或更新），只在一台 Mac（M2 Max、macOS 27）上测过。没有 Google Play。Windows 暂停开发（[docs/windows.md](docs/windows.md)）。
 
 <a id="en"></a>
 
@@ -31,7 +31,7 @@ It comes in two parts, installed together or separately:
 <table>
 <tr>
 <td width="58%" valign="top"><img src="docs/images/chinese-input.png" alt="Android's settings search with a Chinese sentence and an emoji typed into it" width="100%"><br><sub><b>⌨️ Type with your Mac's input method</b><br>Click a text field and type with whatever input method your Mac uses: Chinese, Japanese, Korean, emoji. No Android keyboard to install, and game keys stay out of the way while you type.</sub></td>
-<td width="42%" valign="top"><img src="docs/images/launcher.png" alt="Peregrine's launcher: a Quick start button and settings for clarity, orientation, sound, refresh rate, memory, CPU and rendering" width="100%"><br><sub><b>🚀 Opens to a launcher</b><br>Quick start with your last settings, or change clarity, orientation, sound, refresh rate, memory, CPU and rendering. Each Android keeps its own.</sub></td>
+<td width="42%" valign="top"><img src="docs/images/launcher-en.png" alt="Peregrine's launcher: a Quick start button and settings for clarity, orientation, sound, refresh rate, memory, CPU and rendering" width="100%"><br><sub><b>🚀 Opens to a launcher</b><br>Quick start with your last settings, or change clarity, orientation, sound, refresh rate, memory, CPU and rendering. Each Android keeps its own.</sub></td>
 </tr>
 </table>
 
@@ -46,6 +46,7 @@ It comes in two parts, installed together or separately:
 - 📦 **Drag in to install.** Drop APKs and split packages (`.xapk`, `.apks`, `.apkm`) onto the window, several at once. OBB data goes to the game's folder; any other file lands in Android's Downloads. A card shows the progress and the result.
 - 🔊 **Sound.** Android plays through your Mac's default output and follows you to headphones and Bluetooth. Games' low-latency audio works too. Change the volume in Android's Settings → Sound.
 - 📱 **Feels like a phone.** A slim sidebar with keymap, key hints, back, home, recents, all apps, screenshot, full screen and quit. Esc is Android's Back.
+- 🌏 **English and Chinese.** The app follows your Mac's languages (Chinese if it is in your list, English otherwise). Switch any time from the launcher's first row or Peregrine → 语言 / Language in the menu bar; the change takes effect at once.
 - 🌐 **Networking without admin rights.** Android sees a Wi-Fi network; on the Mac it is a user-space NAT (TCP, UDP, DNS, ping).
 
 <a id="install"></a>
@@ -124,7 +125,6 @@ Known issues:
 - Sound lags about 0.18 s behind the picture: Android's audio HAL in the image mixes in fixed 85 ms periods.
 - On the Mac, GLES flat varyings take the first vertex of a primitive (GLES says the last). When every vertex has the same value, the usual case, nothing changes.
 - Not there yet: camera, microphone, Bluetooth, location and phone. Android's microphone is a silent virtual device.
-- The interface is in Chinese only.
 
 <a id="privacy"></a>
 
@@ -182,6 +182,7 @@ Peregrine 在 Apple 芯片的 Mac 上跑安卓 17（谷歌给虚拟设备出的 
 - 📦 **拖进来就装。** APK 和分包（`.xapk`、`.apks`、`.apkm`）拖进窗口直接安装，一次可以拖好几个。OBB 数据包自动放进游戏的目录，别的文件放进安卓的「下载」。画面下方一张卡片显示进度和结果。
 - 🔊 **有声音。** 安卓的声音从 Mac 的默认输出设备放出来，插耳机、连蓝牙时自动跟过去。游戏的低延迟音频也有声。音量在安卓的「设置 → 声音」里调。
 - 📱 **像手机一样操作。** 窗口右侧一条细侧边栏：键位、按键提示、返回、主页、多任务、所有应用、截图、全屏、退出。Esc 就是安卓的「返回」。
+- 🌏 **中文和英文。** 界面跟着 Mac 的语言走（语言列表里有中文就用中文，否则英文）。启动器第一行、菜单栏的 Peregrine → 语言 / Language 都能随时切换，马上生效。
 - 🌐 **联网不用管理员权限。** 安卓里看到的是一个 Wi-Fi；Mac 这边是用户态的 NAT（TCP、UDP、DNS、ping）。
 
 <a id="zh-install"></a>
@@ -260,7 +261,6 @@ peregrine stop                         # 先让安卓把数据写回磁盘，再
 - 声音比画面晚约 0.18 秒：镜像里安卓的音频驱动层固定按 85 毫秒一段混音。
 - Mac 上 GLES 的 flat 变量取图元的第一个顶点（GLES 规定取最后一个）。各顶点的值相同时（最常见的用法）没有区别。
 - 还没有：摄像头、麦克风、蓝牙、定位、电话。安卓里的麦克风是一个静音的虚拟设备。
-- 界面目前只有中文。
 
 <a id="zh-privacy"></a>
 

@@ -78,7 +78,8 @@ struct Page {
     display_hz: Option<u32>,
     host_memory_mb: Option<u64>,
     host_cpus: u32,
-    gpu_fix: Option<&'static str>,
+    /// 用不了显卡渲染时怎么补（缺 gfxstream 的库或 MoltenVK）；能用是 `None`。
+    gpu_fix: Option<GpuMissing>,
     /// 系统镜像还没下载时是镜像目录：这时启动不了，按钮变灰、给出下载方法。
     missing_image: Option<PathBuf>,
     choice: Option<Choice>,
@@ -96,7 +97,7 @@ impl Page {
             display_hz: screen::main_display_refresh_hz(),
             host_memory_mb: screen::host_memory_mb(),
             host_cpus: std::thread::available_parallelism().map_or(4, |n| n.get() as u32),
-            gpu_fix: peregrine_vmm::gfxstream::probe().fix,
+            gpu_fix: GpuMissing::probe(),
             missing_image: (!image.join("boot.img").is_file()).then(|| image.to_path_buf()),
             choice: None,
         }
@@ -116,32 +117,38 @@ impl Page {
         match (hz, self.display_hz) {
             (Some(hz), _) => format!("{hz} Hz"),
             // 软件渲染时提高刷新率不更快、只更费 CPU，所以跟显示器时也是 60（见 app.rs）。
-            (None, _) if self.software() => "自动（软件渲染时 60 Hz）".into(),
-            (None, Some(display)) => format!("跟显示器（{} Hz）", display.clamp(30, 240)),
-            (None, None) => "跟显示器".into(),
+            (None, _) if self.software() => t!("自动（软件渲染时 60 Hz）", "Auto (60 Hz with software rendering)").into(),
+            (None, Some(display)) => {
+                let hz = display.clamp(30, 240);
+                t!(format!("跟显示器（{hz} Hz）"), format!("Match display ({hz} Hz)"))
+            }
+            (None, None) => t!("跟显示器", "Match display").into(),
         }
     }
 
     fn cpus_text(cpus: Option<u32>) -> String {
         match cpus {
-            Some(n) => format!("{n} 核"),
-            None => format!("自动（{} 核）", peregrine_runtime::default_cpus()),
+            Some(n) => t!(format!("{n} 核"), format!("{n} cores")),
+            None => {
+                let n = peregrine_runtime::default_cpus();
+                t!(format!("自动（{n} 核）"), format!("Auto ({n} cores)"))
+            }
         }
     }
 
     fn gpu_text(gpu: &str) -> &'static str {
         match gpu {
-            "gfxstream" => "显卡",
-            "software" => "软件（CPU 画）",
-            _ => "自动（有显卡渲染库就用显卡）",
+            "gfxstream" => t!("显卡", "GPU"),
+            "software" => t!("软件（CPU 画）", "Software (CPU)"),
+            _ => t!("自动（有显卡渲染库就用显卡）", "Auto (GPU if available)"),
         }
     }
 
     fn boost_text(boost: &str) -> &'static str {
         match boost {
-            "on" => "开",
-            "off" => "关",
-            _ => "自动（Windows 插着电时开）",
+            "on" => t!("开", "On"),
+            "off" => t!("关", "Off"),
+            _ => t!("自动（Windows 插着电时开）", "Auto (Windows, plugged in)"),
         }
     }
 
@@ -150,9 +157,9 @@ impl Page {
         let s = &self.settings;
         let r = s.resolve(self.screen.as_ref());
         let gpu = match s.gpu.as_str() {
-            "software" => "软件渲染",
-            _ if self.gpu_fix.is_some() => "软件渲染（没找到显卡渲染库）",
-            _ => "显卡渲染",
+            "software" => t!("软件渲染", "Software rendering"),
+            _ if self.gpu_fix.is_some() => t!("软件渲染（没找到显卡渲染库）", "Software rendering (GPU renderer not found)"),
+            _ => t!("显卡渲染", "GPU rendering"),
         };
         let hz = match (s.refresh_hz, self.display_hz) {
             (Some(hz), _) => hz,
@@ -162,13 +169,13 @@ impl Page {
         let mut items = vec![
             format!("{}×{}", r.width, r.height),
             format!("{hz} Hz"),
-            format!("{} GB 内存", s.memory_mb as f64 / 1024.0),
-            format!("{} 核", s.cpus.unwrap_or_else(peregrine_runtime::default_cpus)),
+            t!(format!("{} GB 内存", s.memory_mb as f64 / 1024.0), format!("{} GB memory", s.memory_mb as f64 / 1024.0)),
+            Page::cpus_text(Some(s.cpus.unwrap_or_else(peregrine_runtime::default_cpus))),
             gpu.into(),
         ];
         // 默认有声音，只在关掉时提一句。
         if !s.sound {
-            items.push("静音".into());
+            items.push(t!("静音", "Muted").into());
         }
         items
     }
@@ -192,23 +199,27 @@ impl Page {
         egui::TopBottomPanel::bottom("actions").frame(bottom).show_separator_line(false).show(ctx, |ui| {
             ui.checkbox(
                 &mut self.settings.skip_launcher,
-                RichText::new("下次直接快速启动（想回到这一页：按住 Shift 打开）").color(MUTED),
+                RichText::new(t!(
+                    "下次直接快速启动（想回到这一页：按住 Shift 打开）",
+                    "Quick start next time (hold Shift while opening to come back here)"
+                ))
+                .color(MUTED),
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let enabled = self.missing_image.is_none();
                 if ui
-                    .add_enabled_ui(enabled, |ui| ui.add_sized([128.0, 36.0], theme::primary("保存并启动", 14.0)))
+                    .add_enabled_ui(enabled, |ui| ui.add_sized([128.0, 36.0], theme::primary(t!("保存并启动", "Save and start"), 14.0)))
                     .inner
                     .clicked()
                 {
                     self.choice = Some(Choice::Start);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_sized([64.0, 36.0], theme::quiet("退出")).clicked() {
+                    if ui.add_sized([64.0, 36.0], theme::quiet(t!("退出", "Quit"))).clicked() {
                         self.choice = Some(Choice::Cancel);
                     }
-                    if ui.add_sized([88.0, 36.0], theme::quiet("恢复默认")).clicked() {
+                    if ui.add_sized([88.0, 36.0], theme::quiet(t!("恢复默认", "Defaults"))).clicked() {
                         self.settings = Settings::default();
                     }
                 });
@@ -228,20 +239,24 @@ impl Page {
                         .show(ui, |ui| ui.label(RichText::new(&self.instance_name).size(12.0).color(MUTED)));
                 });
             });
-            ui.label(RichText::new("安卓模拟器").size(13.0).color(MUTED));
+            ui.label(RichText::new(t!("安卓模拟器", "Android emulator")).size(13.0).color(MUTED));
             ui.add_space(20.0);
 
             let width = ui.available_width();
-            let quick = theme::primary("快速启动", 19.0).corner_radius(theme::RADIUS_LARGE);
+            let quick = theme::primary(t!("快速启动", "Quick start"), 19.0).corner_radius(theme::RADIUS_LARGE);
             if ui.add_enabled_ui(self.missing_image.is_none(), |ui| ui.add_sized([width, 52.0], quick)).inner.clicked()
             {
                 self.choice = Some(Choice::Start);
             }
             ui.add_space(4.0);
             if let Some(image) = &self.missing_image {
-                let text = format!(
-                    "{} 里还没有安卓系统镜像，先在终端运行 peregrine image fetch 下载（约 1.3 GB），再打开这里",
-                    image.display()
+                let image = image.display();
+                let text = t!(
+                    format!("{image} 里还没有安卓系统镜像，先在终端运行 peregrine image fetch 下载（约 1.3 GB），再打开这里"),
+                    format!(
+                        "There is no Android system image in {image} yet. Run peregrine image fetch in a terminal \
+                         to download it (about 1.3 GB), then open this again"
+                    )
                 );
                 ui.label(RichText::new(text).size(12.0).color(WARNING));
             }
@@ -255,7 +270,7 @@ impl Page {
                 }
             });
             ui.add_space(22.0);
-            ui.label(RichText::new("设置").size(12.0).color(MUTED));
+            ui.label(RichText::new(t!("设置", "Settings")).size(12.0).color(MUTED));
             ui.add_space(2.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new()
@@ -269,7 +284,12 @@ impl Page {
                 ui.add_space(8.0);
                 let path = self.instance.join(crate::settings::FILE);
                 ui.label(
-                    RichText::new(format!("设置保存在 {}，命令行参数优先", path.display())).size(11.0).color(MUTED),
+                    RichText::new(t!(
+                        format!("设置保存在 {}，命令行参数优先", path.display()),
+                        format!("Saved in {}. Command-line options take precedence", path.display())
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
                 );
             });
         });
@@ -278,7 +298,23 @@ impl Page {
     fn settings_grid(&mut self, ui: &mut egui::Ui) {
         let combo_width = (ui.available_width() - 90.0).clamp(220.0, 320.0);
         egui::Grid::new("settings").num_columns(2).spacing([20.0, 14.0]).show(ui, |ui| {
-            ui.label("清晰度");
+            // 语言放第一行，标签两种文字都写：看不懂现在这种的人也找得到。
+            ui.label("语言 / Language");
+            let current = crate::i18n::choice();
+            let mut picked = current;
+            egui::ComboBox::from_id_salt("language").width(combo_width).selected_text(current.label()).show_ui(ui, |ui| {
+                for choice in crate::i18n::Choice::ALL {
+                    ui.selectable_value(&mut picked, choice, choice.label());
+                }
+            });
+            if picked != current {
+                crate::i18n::choose(picked);
+                crate::menu::rebuild(false);
+                ui.ctx().request_repaint();
+            }
+            ui.end_row();
+
+            ui.label(t!("清晰度", "Resolution"));
             ui.vertical(|ui| {
                 let current = self.clarity_text(self.settings.clarity);
                 let texts: Vec<(Clarity, String)> = Clarity::ALL.iter().map(|&c| (c, self.clarity_text(c))).collect();
@@ -288,25 +324,28 @@ impl Page {
                     }
                 });
                 ui.label(
-                    RichText::new("越清晰越吃显卡；游戏卡的话降一档。自动 = 全屏时画面不缩放")
+                    RichText::new(t!(
+                        "越清晰越吃显卡；游戏卡的话降一档。自动 = 全屏时画面不缩放",
+                        "Higher is heavier on the GPU; go down one step if games stutter. Auto = no scaling in full screen"
+                    ))
                         .size(12.0)
                         .color(MUTED),
                 );
             });
             ui.end_row();
 
-            ui.label("方向");
+            ui.label(t!("方向", "Orientation"));
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.settings.portrait, false, "横屏（游戏）");
-                ui.radio_value(&mut self.settings.portrait, true, "竖屏（手机应用）");
+                ui.radio_value(&mut self.settings.portrait, false, t!("横屏（游戏）", "Landscape (games)"));
+                ui.radio_value(&mut self.settings.portrait, true, t!("竖屏（手机应用）", "Portrait (phone apps)"));
             });
             ui.end_row();
 
-            ui.label("声音");
-            ui.checkbox(&mut self.settings.sound, "从这台电脑放出安卓的声音");
+            ui.label(t!("声音", "Sound"));
+            ui.checkbox(&mut self.settings.sound, t!("从这台电脑放出安卓的声音", "Play Android's sound on this computer"));
             ui.end_row();
 
-            ui.label("刷新率");
+            ui.label(t!("刷新率", "Refresh rate"));
             let refresh = self.refresh_text(self.settings.refresh_hz);
             let options: Vec<(Option<u32>, String)> =
                 [None, Some(60), Some(90), Some(120), Some(144), Some(165), Some(240)]
@@ -320,7 +359,7 @@ impl Page {
             });
             ui.end_row();
 
-            ui.label("内存");
+            ui.label(t!("内存", "Memory"));
             ui.vertical(|ui| {
                 let memory = self.memory_choices();
                 let limit = crate::settings::memory_limit_mb(self.host_memory_mb);
@@ -330,8 +369,8 @@ impl Page {
                     .show_ui(ui, |ui| {
                         for mb in memory {
                             let hint = match mb {
-                                8192 => "（大型游戏推荐）",
-                                _ if mb > limit => "（太大）",
+                                8192 => t!("（大型游戏推荐）", " (recommended for big games)"),
+                                _ if mb > limit => t!("（太大）", " (too much)"),
                                 _ => "",
                             };
                             ui.selectable_value(
@@ -343,16 +382,31 @@ impl Page {
                     });
                 if self.settings.memory_mb > limit {
                     ui.label(
-                        RichText::new(format!(
-                            "超过这台电脑内存的一半：安卓用过的内存不还给电脑，电脑不够用时游戏会卡、画面会闪黑。\
-                             建议 8 GB，最多 {} GB",
-                            limit / 1024
+                        RichText::new(t!(
+                            format!(
+                                "超过这台电脑内存的一半：安卓用过的内存不还给电脑，电脑不够用时游戏会卡、画面会闪黑。\
+                                 建议 8 GB，最多 {} GB",
+                                limit / 1024
+                            ),
+                            format!(
+                                "More than half of this computer's memory. Memory Android has used is not given back, \
+                                 and when the computer runs short, games stutter and the picture can flash black. \
+                                 8 GB is recommended, {} GB at most",
+                                limit / 1024
+                            )
                         ))
                         .size(12.0)
                         .color(WARNING),
                     );
                 } else {
-                    ui.label(RichText::new("大型游戏 8 GB 就够；给多了电脑和显卡会不够用").size(12.0).color(MUTED));
+                    ui.label(
+                        RichText::new(t!(
+                            "大型游戏 8 GB 就够；给多了电脑和显卡会不够用",
+                            "8 GB is enough for big games; more leaves too little for the computer and GPU"
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
                 }
             });
             ui.end_row();
@@ -369,7 +423,7 @@ impl Page {
                 });
             ui.end_row();
 
-            ui.label("渲染");
+            ui.label(t!("渲染", "Rendering"));
             ui.vertical(|ui| {
                 egui::ComboBox::from_id_salt("gpu")
                     .width(combo_width)
@@ -380,12 +434,12 @@ impl Page {
                         }
                     });
                 if let (Some(fix), false) = (self.gpu_fix, self.settings.gpu == "software") {
-                    ui.label(RichText::new(fix).size(12.0).color(WARNING));
+                    ui.label(RichText::new(fix.text()).size(12.0).color(WARNING));
                 }
             });
             ui.end_row();
 
-            ui.label("性能保持");
+            ui.label(t!("性能保持", "Host boost"));
             egui::ComboBox::from_id_salt("boost")
                 .width(combo_width)
                 .selected_text(Page::boost_text(&self.settings.host_boost))
@@ -396,10 +450,16 @@ impl Page {
                 });
             ui.end_row();
 
-            ui.label("数据盘");
+            ui.label(t!("数据盘", "Data disk"));
             match self.existing_data_gib {
                 Some(gib) => {
-                    ui.label(RichText::new(format!("{gib} GB（这台安卓已经建好，不能再改）")).color(MUTED));
+                    ui.label(
+                        RichText::new(t!(
+                            format!("{gib} GB（这台安卓已经建好，不能再改）"),
+                            format!("{gib} GB (this Android already exists and can't change it)")
+                        ))
+                        .color(MUTED),
+                    );
                 }
                 None => {
                     egui::ComboBox::from_id_salt("data")
@@ -407,7 +467,7 @@ impl Page {
                         .selected_text(format!("{} GB", self.settings.data_gib))
                         .show_ui(ui, |ui| {
                             for gib in [32, 64, 128, 256, 512] {
-                                let text = format!("{gib} GB（用多少占多少）");
+                                let text = t!(format!("{gib} GB（用多少占多少）"), format!("{gib} GB (grows as used)"));
                                 ui.selectable_value(&mut self.settings.data_gib, gib, text);
                             }
                         });
@@ -415,6 +475,50 @@ impl Page {
             }
             ui.end_row();
         });
+    }
+}
+
+/// 为什么用不了显卡渲染（`gfxstream::probe` 的 `fix` 是给命令行看的中文，这里按界面语言重写）。
+#[derive(Clone, Copy)]
+enum GpuMissing {
+    Unsupported,
+    Library,
+    Vulkan,
+}
+
+impl GpuMissing {
+    fn probe() -> Option<GpuMissing> {
+        let probe = peregrine_vmm::gfxstream::probe();
+        probe.fix?;
+        Some(if cfg!(not(any(target_os = "macos", windows))) {
+            GpuMissing::Unsupported
+        } else if !probe.library_found {
+            GpuMissing::Library
+        } else {
+            GpuMissing::Vulkan
+        })
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            GpuMissing::Unsupported => {
+                t!("这个平台上还没接显卡渲染，目前用软件渲染", "GPU rendering isn't available on this platform yet; using software")
+            }
+            GpuMissing::Library if cfg!(windows) => t!(
+                "没有 gfxstream 的库：重新运行安装脚本并加 -WithGpu（需要 git 和 Python 3）",
+                "The gfxstream library is missing: run the install script again with -WithGpu (needs git and Python 3)"
+            ),
+            GpuMissing::Library => t!(
+                "没有 gfxstream 的库：重新运行安装脚本并加 --with-gpu（需要 brew install meson ninja molten-vk）",
+                "The gfxstream library is missing: run the install script again with --with-gpu \
+                 (needs brew install meson ninja molten-vk)"
+            ),
+            GpuMissing::Vulkan if cfg!(windows) => t!(
+                "没有找到 Vulkan（系统目录里的 vulkan-1.dll）：安装或更新显卡驱动",
+                "Vulkan (vulkan-1.dll) was not found: install or update the graphics driver"
+            ),
+            GpuMissing::Vulkan => t!("没有找到 MoltenVK：brew install molten-vk", "MoltenVK was not found: brew install molten-vk"),
+        }
     }
 }
 
@@ -517,10 +621,20 @@ impl ApplicationHandler<UserEvent> for LauncherApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        // 启动器这一页只认「退出」（菜单栏、Dock）；别的命令要等安卓开起来。
-        if let UserEvent::Command(Command::Quit) = event {
-            self.page.choice = Some(Choice::Cancel);
-            self.close(event_loop);
+        // 启动器这一页只认「退出」（菜单栏、Dock）和换语言；别的命令要等安卓开起来。
+        match event {
+            UserEvent::Command(Command::Quit) => {
+                self.page.choice = Some(Choice::Cancel);
+                self.close(event_loop);
+            }
+            UserEvent::Command(Command::Language(choice)) => {
+                crate::i18n::choose(choice);
+                crate::menu::rebuild(false);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            _ => {}
         }
     }
 

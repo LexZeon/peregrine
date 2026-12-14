@@ -2,6 +2,10 @@
 // Windows 上是窗口程序：双击打开时不弹黑色的控制台窗口（报错和日志的去处见 notice.rs）。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+// 放在最前面：`t!` 宏要先定义，后面的模块才用得到。
+#[cfg(target_arch = "aarch64")]
+#[macro_use]
+mod i18n;
 #[cfg(target_arch = "aarch64")]
 mod app;
 #[cfg(target_arch = "aarch64")]

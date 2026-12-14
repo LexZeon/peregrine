@@ -41,10 +41,14 @@ pub enum Action {
     Unsupported(String),
 }
 
+fn no_folders() -> &'static str {
+    t!("不支持拖入文件夹，请拖文件", "Folders can't be dropped; drop files instead")
+}
+
 /// 按文件名决定怎么处理。
 pub fn action_for(path: &Path) -> Action {
     if path.is_dir() {
-        return Action::Unsupported("不支持拖入文件夹，请拖文件".into());
+        return Action::Unsupported(no_folders().into());
     }
     if package::is_package(path) {
         return Action::Install;
@@ -89,7 +93,10 @@ pub fn hint(paths: &[PathBuf], can_drop: bool) -> Option<Hint> {
     let refuse = |headline: String, detail: String| Hint { kind: HintKind::Refuse, headline, detail };
     match paths {
         [] => None,
-        _ if !can_drop => Some(refuse("这台虚拟机没开 adb，不能拖入文件".into(), String::new())),
+        _ if !can_drop => Some(refuse(
+            t!("这台虚拟机没开 adb，不能拖入文件", "adb isn't enabled for this machine, so files can't be dropped").into(),
+            String::new(),
+        )),
         [one] => {
             let name = shorten(&file_name(one), 48);
             let sized = || match std::fs::metadata(one) {
@@ -98,16 +105,18 @@ pub fn hint(paths: &[PathBuf], can_drop: bool) -> Option<Hint> {
             };
             Some(match action_for(one) {
                 Action::Install => {
-                    Hint { kind: HintKind::Install, headline: "松开鼠标安装".into(), detail: sized() }
+                    Hint { kind: HintKind::Install, headline: t!("松开鼠标安装", "Release to install").into(), detail: sized() }
                 }
                 Action::Push { dir, .. } if dir != DOWNLOADS => Hint {
                     kind: HintKind::File,
-                    headline: "松开鼠标放好游戏数据包".into(),
+                    headline: t!("松开鼠标放好游戏数据包", "Release to put the game data in place").into(),
                     detail: format!("{} → {}", sized(), dir.trim_start_matches("/sdcard/")),
                 },
                 Action::Push { .. } => {
                     Hint {
-                        kind: HintKind::File, headline: "松开鼠标放进安卓的「下载」".into(), detail: sized()
+                        kind: HintKind::File,
+                        headline: t!("松开鼠标放进安卓的「下载」", "Release to copy into Android's Download folder").into(),
+                        detail: sized(),
                     }
                 }
                 Action::Unsupported(why) => refuse(why, name),
@@ -123,15 +132,21 @@ pub fn hint(paths: &[PathBuf], can_drop: bool) -> Option<Hint> {
                 }
             }
             if packages + files == 0 {
-                return Some(refuse(format!("这 {} 个都处理不了", many.len()), "不支持拖入文件夹，请拖文件".into()));
+                let n = many.len();
+                return Some(refuse(t!(format!("这 {n} 个都处理不了"), format!("None of these {n} can be handled")), no_folders().into()));
             }
-            let parts = [(packages, "个安装包直接安装"), (files, "个文件放进安卓"), (refused, "个处理不了，会跳过")];
+            let parts = [
+                (packages, t!("个安装包直接安装", "app packages to install")),
+                (files, t!("个文件放进安卓", "files to copy into Android")),
+                (refused, t!("个处理不了，会跳过", "can't be handled and will be skipped")),
+            ];
             let detail: Vec<String> =
                 parts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+            let n = many.len();
             Some(Hint {
                 kind: if packages > 0 { HintKind::Install } else { HintKind::File },
-                headline: format!("松开鼠标处理这 {} 个", many.len()),
-                detail: detail.join("，"),
+                headline: t!(format!("松开鼠标处理这 {n} 个"), format!("Release to handle these {n}")),
+                detail: detail.join(t!("，", ", ")),
             })
         }
     }
@@ -195,8 +210,16 @@ impl Status {
         match self {
             Status::Busy(b) => {
                 let progress = b.fraction.map_or_else(|| "…".to_string(), |f| format!(" {}%", percent(f)));
-                let queued = if b.queued > 0 { format!("（后面还有 {} 个）", b.queued) } else { String::new() };
-                format!("{} {}（{}）{progress}{queued}", b.doing, b.name, human_size(b.size))
+                let q = b.queued;
+                let queued = match q {
+                    0 => String::new(),
+                    _ => t!(format!("（后面还有 {q} 个）"), format!(" ({q} more queued)")),
+                };
+                let size = human_size(b.size);
+                t!(
+                    format!("{} {}（{size}）{progress}{queued}", b.doing, b.name),
+                    format!("{} {} ({size}){progress}{queued}", b.doing, b.name)
+                )
             }
             Status::Done(d) => {
                 let mut text = d.headline.clone();
@@ -205,8 +228,8 @@ impl Status {
                 }
                 match (d.note.is_empty(), d.ok) {
                     (true, _) => text,
-                    (false, true) => format!("{text}（{}）", d.note),
-                    (false, false) => format!("{text}：{}", d.note),
+                    (false, true) => t!(format!("{text}（{}）", d.note), format!("{text} ({})", d.note)),
+                    (false, false) => t!(format!("{text}：{}", d.note), format!("{text}: {}", d.note)),
                 }
             }
         }
@@ -275,7 +298,8 @@ struct Batch {
 }
 
 fn seconds(started: Instant) -> String {
-    format!("用时 {:.1} 秒", started.elapsed().as_secs_f64())
+    let secs = started.elapsed().as_secs_f64();
+    t!(format!("用时 {secs:.1} 秒"), format!("took {secs:.1} s"))
 }
 
 impl Worker {
@@ -288,7 +312,7 @@ impl Worker {
             batch.done += 1;
             if !done.ok {
                 log::warn!("拖入的 {}：{}", path.display(), done.note);
-                batch.failed.push(format!("{name}：{}", done.note));
+                batch.failed.push(t!(format!("{name}：{}", done.note), format!("{name}: {}", done.note)));
             }
             if left > 0 {
                 // 下一个文件马上会报它自己的进度。
@@ -296,11 +320,15 @@ impl Worker {
             }
             let summary = match (batch.done, batch.failed.len()) {
                 (1, _) => done,
-                (n, 0) => Done { ok: true, headline: format!("{n} 个文件都处理好了"), ..Done::default() },
+                (n, 0) => Done {
+                    ok: true,
+                    headline: t!(format!("{n} 个文件都处理好了"), format!("All {n} files done")),
+                    ..Done::default()
+                },
                 (n, failed) => Done {
                     ok: false,
-                    headline: format!("{n} 个文件，{failed} 个没成功"),
-                    note: batch.failed.join("；"),
+                    headline: t!(format!("{n} 个文件，{failed} 个没成功"), format!("{failed} of {n} files failed")),
+                    note: batch.failed.join(t!("；", "; ")),
                     ..Done::default()
                 },
             };
@@ -312,9 +340,9 @@ impl Worker {
     fn handle(&mut self, path: &Path, name: &str) -> Done {
         let action = action_for(path);
         let headline = match &action {
-            Action::Install => "没装上",
-            Action::Push { .. } => "没放进去",
-            Action::Unsupported(_) => "处理不了",
+            Action::Install => t!("没装上", "Not installed"),
+            Action::Push { .. } => t!("没放进去", "Not copied"),
+            Action::Unsupported(_) => t!("处理不了", "Can't handle"),
         };
         match self.try_handle(path, name, action) {
             Ok(done) => done,
@@ -326,8 +354,9 @@ impl Worker {
         if let Action::Unsupported(why) = action {
             return Err(why);
         }
-        let mut file = std::fs::File::open(path).map_err(|e| format!("打不开：{e}"))?;
-        let meta = file.metadata().map_err(|e| format!("读不了：{e}"))?;
+        let mut file =
+            std::fs::File::open(path).map_err(|e| t!(format!("打不开：{e}"), format!("can't open it: {e}")))?;
+        let meta = file.metadata().map_err(|e| t!(format!("读不了：{e}"), format!("can't read it: {e}")))?;
         let size = meta.len();
         let mtime = meta
             .modified()
@@ -362,10 +391,15 @@ impl Worker {
                 }
             }
             if started.elapsed() >= BOOT_WAIT {
-                return Err(format!("等了 {} 秒安卓还没启动完", BOOT_WAIT.as_secs()));
+                let secs = BOOT_WAIT.as_secs();
+                return Err(t!(
+                    format!("等了 {secs} 秒安卓还没启动完"),
+                    format!("Android still hadn't finished starting after {secs} s")
+                ));
             }
             if !told {
-                self.reporter.busy("等安卓启动完再处理", package, name, size, None);
+                let doing = t!("等安卓启动完再处理", "Waiting for Android to finish starting:");
+                self.reporter.busy(doing, package, name, size, None);
                 told = true;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -375,7 +409,7 @@ impl Worker {
     fn install(&self, path: &Path, size: u64, name: &str) -> Result<Done, String> {
         let adb = self.adb.as_ref().expect("connect 之后才调用");
         let reporter = &self.reporter;
-        reporter.busy("正在安装", true, name, size, Some(0.0));
+        reporter.busy(installing(), true, name, size, Some(0.0));
         let started = Instant::now();
         let mut last = Instant::now();
         let mut finishing = false;
@@ -386,10 +420,10 @@ impl Worker {
             if done >= total {
                 // 传完了，安卓还要校验、解压、优化一会儿（大游戏几秒），这段时间说不准进度。
                 finishing = true;
-                reporter.busy("正在完成安装", true, name, size, None);
+                reporter.busy(t!("正在完成安装", "Finishing install of"), true, name, size, None);
             } else if last.elapsed() >= PROGRESS_EVERY {
                 last = Instant::now();
-                reporter.busy("正在安装", true, name, size, Some(done as f32 / total as f32));
+                reporter.busy(installing(), true, name, size, Some(done as f32 / total as f32));
             }
         };
         let installed = package::install_file(adb, path, INSTALL_OPTIONS, &mut progress).map_err(|e| match e {
@@ -398,10 +432,13 @@ impl Worker {
         })?;
         let obbs = match installed.obbs {
             0 => String::new(),
-            n => format!("，{n} 个数据包已放好"),
+            n => t!(format!("，{n} 个数据包已放好"), format!(", {n} data packs in place")),
         };
         Ok(Done {
-            ok: true, headline: "已安装".into(), name: name.into(), note: format!("{}{obbs}", seconds(started))
+            ok: true,
+            headline: t!("已安装", "Installed").into(),
+            name: name.into(),
+            note: format!("{}{obbs}", seconds(started)),
         })
     }
 
@@ -423,18 +460,17 @@ impl Worker {
         let target = output.stdout_text().trim().to_string();
         if output.exit_code.is_some_and(|code| code != 0) || target.is_empty() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!(
-                "在安卓的 {dir} 里建不了文件{}",
-                if stderr.is_empty() { String::new() } else { format!("：{stderr}") }
-            ));
+            let why = if stderr.is_empty() { String::new() } else { t!(format!("：{stderr}"), format!(": {stderr}")) };
+            return Err(t!(format!("在安卓的 {dir} 里建不了文件{why}"), format!("Can't create files in {dir} in Android{why}")));
         }
         let started = Instant::now();
         let mut reader = Progress::new(file, size, name, &self.reporter);
         adb.push(&mut reader, &format!("{dir}/{target}"), 0o644, mtime).map_err(|e| e.to_string())?;
         let headline = if dir == DOWNLOADS {
-            "已放进安卓的「下载」".to_string()
+            t!("已放进安卓的「下载」", "Copied into Android's Download folder:").to_string()
         } else {
-            format!("已放进 {}", dir.trim_start_matches("/sdcard/"))
+            let dir = dir.trim_start_matches("/sdcard/");
+            t!(format!("已放进 {dir}"), format!("Copied into {dir}:"))
         };
         Ok(Done { ok: true, headline, name: target, note: seconds(started) })
     }
@@ -454,6 +490,10 @@ fn free_name_script(name: &str) -> String {
     )
 }
 
+fn installing() -> &'static str {
+    t!("正在安装", "Installing")
+}
+
 /// 包成安卓的 shell 不会再拆分、展开的一个参数。
 fn quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
@@ -461,22 +501,34 @@ fn quote(arg: &str) -> String {
 
 /// `pm install` 的失败原因换成用户看得懂的话；认不出来的原样给出。
 fn explain_install_failure(reply: &str) -> String {
-    const KNOWN: &[(&str, &str)] = &[
-        ("INSTALL_FAILED_NO_MATCHING_ABIS", "这个应用没有 64 位 ARM 的版本（只有 32 位或 x86 的），这个安卓镜像跑不了"),
-        ("INSTALL_FAILED_INSUFFICIENT_STORAGE", "安卓里的存储空间不够"),
-        ("INSTALL_FAILED_UPDATE_INCOMPATIBLE", "已经装了一个签名不同的同名应用，先把它卸载"),
-        ("INSTALL_FAILED_VERSION_DOWNGRADE", "已经装了更新的版本"),
-        ("INSTALL_FAILED_OLDER_SDK", "这个应用要求更新的安卓版本"),
-        ("INSTALL_FAILED_MISSING_SPLIT", "这个应用拆成了好几个安装包，只拖进来一个装不了：请拖整个 .xapk / .apks"),
-        ("INSTALL_PARSE_FAILED_NO_CERTIFICATES", "安装包没有签名"),
-        ("INSTALL_PARSE_FAILED_NOT_APK", "不是有效的安装包"),
-        ("INSTALL_FAILED_INVALID_APK", "不是有效的安装包"),
-        ("INSTALL_PARSE_FAILED", "安装包解析不了，可能已经损坏"),
+    const KNOWN: &[(&str, &str, &str)] = &[
+        (
+            "INSTALL_FAILED_NO_MATCHING_ABIS",
+            "这个应用没有 64 位 ARM 的版本（只有 32 位或 x86 的），这个安卓镜像跑不了",
+            "This app has no 64-bit ARM version (only 32-bit or x86), which this Android image can't run",
+        ),
+        ("INSTALL_FAILED_INSUFFICIENT_STORAGE", "安卓里的存储空间不够", "Not enough storage in Android"),
+        (
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+            "已经装了一个签名不同的同名应用，先把它卸载",
+            "An app with the same name but a different signature is installed; uninstall it first",
+        ),
+        ("INSTALL_FAILED_VERSION_DOWNGRADE", "已经装了更新的版本", "A newer version is already installed"),
+        ("INSTALL_FAILED_OLDER_SDK", "这个应用要求更新的安卓版本", "This app needs a newer Android version"),
+        (
+            "INSTALL_FAILED_MISSING_SPLIT",
+            "这个应用拆成了好几个安装包，只拖进来一个装不了：请拖整个 .xapk / .apks",
+            "This app comes in several packages and one alone can't be installed: drop the whole .xapk / .apks",
+        ),
+        ("INSTALL_PARSE_FAILED_NO_CERTIFICATES", "安装包没有签名", "The package isn't signed"),
+        ("INSTALL_PARSE_FAILED_NOT_APK", "不是有效的安装包", "Not a valid app package"),
+        ("INSTALL_FAILED_INVALID_APK", "不是有效的安装包", "Not a valid app package"),
+        ("INSTALL_PARSE_FAILED", "安装包解析不了，可能已经损坏", "The package can't be read; it may be damaged"),
     ];
     KNOWN
         .iter()
-        .find(|(code, _)| reply.contains(code))
-        .map_or_else(|| reply.to_string(), |(_, text)| (*text).to_string())
+        .find(|(code, _, _)| reply.contains(code))
+        .map_or_else(|| reply.to_string(), |(_, zh, en)| t!(*zh, *en).to_string())
 }
 
 pub fn human_size(bytes: u64) -> String {
@@ -489,7 +541,7 @@ pub fn human_size(bytes: u64) -> String {
     } else if b >= KIB {
         format!("{:.0} KiB", b / KIB)
     } else {
-        format!("{bytes} 字节")
+        t!(format!("{bytes} 字节"), format!("{bytes} bytes"))
     }
 }
 
@@ -504,10 +556,12 @@ struct Progress<'a> {
 }
 
 impl<'a> Progress<'a> {
-    const DOING: &'static str = "正在传进安卓";
+    fn doing() -> &'static str {
+        t!("正在传进安卓", "Copying into Android:")
+    }
 
     fn new(inner: &'a mut std::fs::File, total: u64, name: &'a str, reporter: &'a Reporter) -> Progress<'a> {
-        reporter.busy(Self::DOING, false, name, total, Some(0.0));
+        reporter.busy(Self::doing(), false, name, total, Some(0.0));
         Progress { inner, done: 0, total, name, reporter, last: Instant::now() }
     }
 }
@@ -519,7 +573,7 @@ impl Read for Progress<'_> {
         if self.last.elapsed() >= PROGRESS_EVERY && self.total > 0 {
             self.last = Instant::now();
             let fraction = self.done as f32 / self.total as f32;
-            self.reporter.busy(Self::DOING, false, self.name, self.total, Some(fraction));
+            self.reporter.busy(Self::doing(), false, self.name, self.total, Some(fraction));
         }
         Ok(n)
     }

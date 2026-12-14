@@ -88,6 +88,7 @@
 - [x] 键位映射引擎（有单元测试）
 - [x] 播放器里的键位编辑界面、按前台应用自动切换键位方案、手柄（摇杆、按钮）、按键提示叠加层
 - [x] 播放器侧边栏和 macOS 菜单栏（返回、主页、多任务、所有应用、截图、全屏、退出）；Esc 是安卓的「返回」
+- [x] 播放器界面中英双语（`crates/peregrine-player/src/i18n.rs`）：跟着系统的语言列表走，启动器和菜单栏里随时切换，记在 `ui.json`
 - [x] 中文等任意文字输入：安卓里自带的「用电脑的输入法」（`tools/peregrine-ime`），播放器、命令行 `type`、MCP `type_text` 都走它
 - [x] 一句话安装脚本（macOS 和 Windows 11 ARM64 真机实测过，Windows 上 `-WithGpu` 在本机编译 gfxstream）
 

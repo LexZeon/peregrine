@@ -497,6 +497,12 @@ impl App {
             Command::Recents => self.press(codes::KEY_APPSELECT),
             Command::Apps => self.show_all_apps(),
             Command::Screenshot => self.screenshot(),
+            Command::Language(choice) => {
+                crate::i18n::choose(choice);
+                crate::menu::rebuild(self.hints);
+                self.update_title();
+                self.ui_changed();
+            }
         }
     }
 
@@ -549,17 +555,20 @@ impl App {
                 Ok(path) => {
                     log::info!("截图存到了 {}", path.display());
                     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    format!("截图存好了：「图片」里的 Peregrine 文件夹，{name}")
+                    t!(
+                        format!("截图存好了：「图片」里的 Peregrine 文件夹，{name}"),
+                        format!("Screenshot saved to the Peregrine folder in Pictures: {name}")
+                    )
                 }
                 Err(e) => {
                     log::warn!("截图失败：{e:#}");
-                    format!("截图失败：{e:#}")
+                    t!(format!("截图失败：{e:#}"), format!("Screenshot failed: {e:#}"))
                 }
             };
             let _ = proxy.send_event(UserEvent::Notice(text));
         });
         if let Err(e) = spawned {
-            self.notice(format!("截图失败：{e}"));
+            self.notice(t!(format!("截图失败：{e}"), format!("Screenshot failed: {e}")));
         }
     }
 
@@ -579,7 +588,9 @@ impl App {
             }
         }
         if self.hints && self.engine.profile().mappings.is_empty() {
-            self.notice("这个应用还没有键位：点右边的「键位」设置".into());
+            self.notice(
+                t!("这个应用还没有键位：点右边的「键位」设置", "This app has no key mapping yet: click Keys on the right").into(),
+            );
         }
         self.ui_changed();
     }
@@ -596,12 +607,16 @@ impl App {
             current.clone()
         } else {
             let package = self.foreground.clone();
-            let name = package.as_deref().map_or_else(|| "我的键位".to_string(), profiles::display_name);
+            let name = package.as_deref().map_or_else(|| t!("我的键位", "My keys").to_string(), profiles::display_name);
             let mut profile = profiles::empty(&name, package.clone(), self.display_aspect());
             // 认得的游戏先套上同类的模板，用户只要把钮拖到位。
             let template = package.as_deref().and_then(profiles::suggested_template);
             if let Some(template) = template.and_then(|t| profiles::templates().into_iter().nth(t)) {
-                note = Some(format!("先套用了「{}」：把每个钮拖到游戏里对应的按钮上，再点保存", template.name));
+                let name = &template.name;
+                note = Some(t!(
+                    format!("先套用了「{name}」：把每个钮拖到游戏里对应的按钮上，再点保存"),
+                    format!("Started from the {name}: drag each button onto the matching one in the game, then save")
+                ));
                 profile.mappings = template.mappings;
                 profile.description = template.description;
             }
@@ -627,14 +642,20 @@ impl App {
                 _ => self.store.save(&profile).map(Some),
             };
             match saved {
-                Ok(None) => self.notice(format!("{} 的键位已清空", profile.name)),
+                Ok(None) => self.notice(t!(
+                    format!("{} 的键位已清空", profile.name),
+                    format!("Cleared the key mapping for {}", profile.name)
+                )),
                 Ok(Some(path)) => {
                     log::info!("键位方案存到了 {}", path.display());
-                    self.notice(format!("键位已保存：{}", profile.name));
+                    self.notice(t!(format!("键位已保存：{}", profile.name), format!("Key mapping saved: {}", profile.name)));
                 }
                 Err(e) => {
                     log::warn!("键位方案没存上：{e:#}");
-                    self.notice(format!("键位没存上（这次照样能用）：{e:#}"));
+                    self.notice(t!(
+                        format!("键位没存上（这次照样能用）：{e:#}"),
+                        format!("Couldn't save the key mapping (it still works this time): {e:#}")
+                    ));
                 }
             }
             self.switch_profile(profile);
@@ -665,17 +686,20 @@ impl App {
             .store
             .for_package(&package)
             .cloned()
-            .unwrap_or_else(|| profiles::empty("默认", None, self.display_aspect()));
+            .unwrap_or_else(|| profiles::empty(t!("默认", "Default"), None, self.display_aspect()));
         if next == *self.engine.profile() {
             return;
         }
         let name = (!next.mappings.is_empty()).then(|| next.name.clone());
         self.switch_profile(next);
         match name {
-            Some(name) => self.notice(format!("键位：{name}")),
+            Some(name) => self.notice(t!(format!("键位：{name}"), format!("Keys: {name}"))),
             None => {
                 if let Some(game) = profiles::game_name(&package) {
-                    self.notice(format!("{game}还没有键位：点右边的「键位」设置"));
+                    self.notice(t!(
+                        format!("{game}还没有键位：点右边的「键位」设置"),
+                        format!("{game} has no key mapping yet: click Keys on the right")
+                    ));
                 }
             }
         }
@@ -1167,8 +1191,8 @@ impl ApplicationHandler<UserEvent> for App {
                         let until = Some(Instant::now() + FAILURE_SHOWN);
                         let done = file_drop::Done {
                             ok: false,
-                            headline: "不能拖入文件".into(),
-                            note: "这台虚拟机没开 adb".into(),
+                            headline: t!("不能拖入文件", "Can't drop files here").into(),
+                            note: t!("这台虚拟机没开 adb", "adb isn't enabled for this machine").into(),
                             ..Default::default()
                         };
                         let status = Status::Done(done);

@@ -38,10 +38,10 @@ impl Clarity {
 
     pub fn name(self) -> &'static str {
         match self {
-            Clarity::Auto => "自动（跟屏幕）",
-            Clarity::P720 => "标清 720p",
-            Clarity::P1080 => "高清 1080p",
-            Clarity::P1440 => "超清 1440p",
+            Clarity::Auto => t!("自动（跟屏幕）", "Auto (fit screen)"),
+            Clarity::P720 => t!("标清 720p", "720p"),
+            Clarity::P1080 => t!("高清 1080p", "1080p"),
+            Clarity::P1440 => t!("超清 1440p", "1440p"),
             Clarity::P2160 => "4K 2160p",
         }
     }

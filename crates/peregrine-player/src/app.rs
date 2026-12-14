@@ -141,6 +141,7 @@ fn save_png(frame: &Frame, path: &Path) -> Result<()> {
 }
 
 pub fn main() {
+    crate::i18n::init();
     let args = Args::parse();
     let instance = match &args.kernel {
         Some(_) => None,
@@ -167,7 +168,10 @@ pub fn main() {
             crate::logging::to_file(&message);
             crate::logging::restore_stderr();
             match crate::logging::file_path() {
-                Some(log) => crate::notice::fatal(&format!("{message}\n\n日志：{}", log.display())),
+                Some(log) => {
+                    let log = log.display();
+                    crate::notice::fatal(&t!(format!("{message}\n\n日志：{log}"), format!("{message}\n\nLog: {log}")))
+                }
                 None => crate::notice::fatal(&message),
             }
             1
@@ -199,10 +203,16 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
         }
     };
     if !image.join("boot.img").is_file() {
-        bail!(
-            "{} 里没有安卓系统镜像。\n先运行 peregrine image fetch 下载（约 1.3 GB），或者用 --image 指向已经解压好的镜像目录。",
-            image.display()
-        );
+        let image = image.display();
+        bail!(t!(
+            format!(
+                "{image} 里没有安卓系统镜像。\n先运行 peregrine image fetch 下载（约 1.3 GB），或者用 --image 指向已经解压好的镜像目录。"
+            ),
+            format!(
+                "There is no Android system image in {image}.\nRun peregrine image fetch to download it (about 1.3 GB), \
+                 or point --image at an unpacked image folder."
+            )
+        ));
     }
     let mut config = peregrine_runtime::AndroidConfig::new(&image, &instance);
     config.cpus = args.cpus.unwrap_or_else(peregrine_runtime::default_cpus);
@@ -396,7 +406,7 @@ fn run(mut args: Args) -> Result<()> {
             profile
         }
         // 没有方案时：鼠标左键直接点击画面，键盘原样传给安卓；之后跟着前台应用换成它的方案。
-        None => crate::profiles::empty("默认", None, width as f32 / height as f32),
+        None => crate::profiles::empty(t!("默认", "Default"), None, width as f32 / height as f32),
     };
 
     let running = match &args.kernel {
@@ -436,7 +446,7 @@ fn run(mut args: Args) -> Result<()> {
                 Some(secs) => watcher.wait_timeout(Duration::from_secs(secs)).unwrap_or(ExitReason::Stopped),
             };
             let message = match reason {
-                ExitReason::Error(e) => format!("虚拟机出错停机：{e}"),
+                ExitReason::Error(e) => t!(format!("虚拟机出错停机：{e}"), format!("The virtual machine stopped on an error: {e}")),
                 _ => String::new(),
             };
             let _ = proxy.send_event(UserEvent::MachineExited(message));

@@ -29,23 +29,23 @@ fn to_pos(vp: Rect, p: Pos2) -> Pos {
 /// 钮上写的字：尽量短。
 pub fn key_label(key: Key) -> &'static str {
     match key {
-        Key::MouseLeft => "左键",
-        Key::MouseRight => "右键",
-        Key::MouseMiddle => "中键",
-        Key::MouseBack => "侧键",
-        Key::MouseForward => "侧键2",
-        Key::WheelUp => "滚上",
-        Key::WheelDown => "滚下",
-        Key::Space => "空格",
-        Key::Enter => "回车",
-        Key::Backspace => "退格",
+        Key::MouseLeft => t!("左键", "LMB"),
+        Key::MouseRight => t!("右键", "RMB"),
+        Key::MouseMiddle => t!("中键", "MMB"),
+        Key::MouseBack => t!("侧键", "M4"),
+        Key::MouseForward => t!("侧键2", "M5"),
+        Key::WheelUp => t!("滚上", "Wh↑"),
+        Key::WheelDown => t!("滚下", "Wh↓"),
+        Key::Space => t!("空格", "Space"),
+        Key::Enter => t!("回车", "Enter"),
+        Key::Backspace => t!("退格", "Bksp"),
         Key::CapsLock => "Caps",
         Key::Up | Key::PadUp => "↑",
         Key::Down | Key::PadDown => "↓",
         Key::Left | Key::PadLeft => "←",
         Key::Right | Key::PadRight => "→",
-        Key::PadSelect => "选择",
-        Key::PadStart => "开始",
+        Key::PadSelect => t!("选择", "Select"),
+        Key::PadStart => t!("开始", "Start"),
         k if k.is_gamepad() => k.name().trim_start_matches("Pad"),
         k => k.name(),
     }
@@ -53,13 +53,13 @@ pub fn key_label(key: Key) -> &'static str {
 
 fn kind_name(m: &Mapping) -> &'static str {
     match m {
-        Mapping::Tap { .. } => "点击",
-        Mapping::RepeatTap { .. } => "连点",
-        Mapping::Joystick { .. } => "摇杆",
-        Mapping::Look { .. } => "视角",
-        Mapping::Skill { .. } => "技能",
-        Mapping::Swipe { .. } => "滑动",
-        Mapping::Macro { .. } => "宏",
+        Mapping::Tap { .. } => t!("点击", "Tap"),
+        Mapping::RepeatTap { .. } => t!("连点", "Repeat tap"),
+        Mapping::Joystick { .. } => t!("摇杆", "Joystick"),
+        Mapping::Look { .. } => t!("视角", "Look"),
+        Mapping::Skill { .. } => t!("技能", "Skill"),
+        Mapping::Swipe { .. } => t!("滑动", "Swipe"),
+        Mapping::Macro { .. } => t!("宏", "Macro"),
     }
 }
 
@@ -155,10 +155,10 @@ fn paint_mapping(painter: &Painter, m: &Mapping, vp: Rect, selected: bool, waiti
             }
             let mut notes = Vec::new();
             if let Some(walk) = walk_key {
-                notes.push(format!("{} 慢走", key_label(*walk)));
+                notes.push(t!(format!("{} 慢走", key_label(*walk)), format!("{} walk", key_label(*walk))));
             }
             if stick.is_some() {
-                notes.push("手柄左摇杆".to_string());
+                notes.push(t!("手柄左摇杆", "Left stick").to_string());
             }
             if !notes.is_empty() {
                 pill(painter, &notes.join(" · "), c + vec2(0.0, r + 12.0));
@@ -171,7 +171,11 @@ fn paint_mapping(painter: &Painter, m: &Mapping, vp: Rect, selected: bool, waiti
                 painter.line_segment([c + dir * 5.0, c + dir * 19.0], stroke);
             }
             chip(painter, c + vec2(30.0, 22.0), 12.0, *toggle, stroke, waiting == Some(Slot::Main));
-            pill(painter, if stick.is_some() { "视角 · 手柄右摇杆" } else { "视角" }, c + vec2(0.0, -30.0));
+            let label = match stick {
+                Some(_) => t!("视角 · 手柄右摇杆", "Look · right stick"),
+                None => t!("视角", "Look"),
+            };
+            pill(painter, label, c + vec2(0.0, -30.0));
         }
         Mapping::Skill { key, pos, radius, .. } => {
             let c = to_screen(vp, *pos);
@@ -186,7 +190,7 @@ fn paint_mapping(painter: &Painter, m: &Mapping, vp: Rect, selected: bool, waiti
         Mapping::Macro { key, .. } => {
             let c = to_screen(vp, m.anchor());
             chip(painter, c, CHIP, *key, stroke, waiting == Some(Slot::Main));
-            pill(painter, "宏", c + vec2(0.0, CHIP + 10.0));
+            pill(painter, t!("宏", "Macro"), c + vec2(0.0, CHIP + 10.0));
         }
     }
 }
@@ -288,7 +292,10 @@ impl Editor {
         match key {
             Key::Escape if self.selected.is_some() => self.selected = None,
             Key::Escape if self.profile == self.original => return Some(Action::Cancel),
-            Key::Escape => self.warn("改过还没保存：点「保存」存下来，或者点「取消」不要了"),
+            Key::Escape => self.warn(t!(
+                "改过还没保存：点「保存」存下来，或者点「取消」不要了",
+                "There are unsaved changes: click Save to keep them, or Cancel to discard them"
+            )),
             Key::Backspace => self.delete_selected(),
             _ => {}
         }
@@ -524,14 +531,14 @@ impl Editor {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&self.profile.name).strong().color(TEXT));
                         ui.add_space(8.0);
-                        ui.menu_button("＋ 添加", |ui| {
+                        ui.menu_button(t!("＋ 添加", "＋ Add"), |ui| {
                             let has_look = self.profile.mappings.iter().any(|m| matches!(m, Mapping::Look { .. }));
                             for (what, text, enabled) in [
-                                (Add::Tap, "点击", true),
-                                (Add::RepeatTap, "连点（按住一直点）", true),
-                                (Add::Joystick, "摇杆（走路）", true),
-                                (Add::Look, "视角（鼠标转镜头）", !has_look),
-                                (Add::Skill, "技能（按住瞄准）", true),
+                                (Add::Tap, t!("点击", "Tap"), true),
+                                (Add::RepeatTap, t!("连点（按住一直点）", "Repeat tap (taps while held)"), true),
+                                (Add::Joystick, t!("摇杆（走路）", "Joystick (walking)"), true),
+                                (Add::Look, t!("视角（鼠标转镜头）", "Look (mouse turns camera)"), !has_look),
+                                (Add::Skill, t!("技能（按住瞄准）", "Skill (hold to aim)"), true),
                             ] {
                                 if ui.add_enabled(enabled, egui::Button::new(text).min_size(vec2(150.0, 0.0))).clicked()
                                 {
@@ -540,7 +547,7 @@ impl Editor {
                                 }
                             }
                         });
-                        egui::ComboBox::from_id_salt("keymap-template").selected_text("套用模板").width(100.0).show_ui(
+                        egui::ComboBox::from_id_salt("keymap-template").selected_text(t!("套用模板", "Template")).width(100.0).show_ui(
                             ui,
                             |ui| {
                                 for (t, profile) in self.templates.iter().enumerate() {
@@ -550,18 +557,18 @@ impl Editor {
                                 }
                             },
                         );
-                        if ui.add(theme::quiet("清空")).clicked() {
+                        if ui.add(theme::quiet(t!("清空", "Clear"))).clicked() {
                             self.profile.mappings.clear();
                             self.selected = None;
                             self.binding = None;
                             self.fresh = None;
                         }
                         ui.add_space(12.0);
-                        if ui.add(theme::quiet("取消")).clicked() {
+                        if ui.add(theme::quiet(t!("取消", "Cancel"))).clicked() {
                             action = Some(Action::Cancel);
                         }
-                        if ui.add(theme::primary("保存", 14.0)).clicked() {
-                            match self.profile.validate().into_iter().next() {
+                        if ui.add(theme::primary(t!("保存", "Save"), 14.0)).clicked() {
+                            match self.profile.validate_in(crate::i18n::is_en()).into_iter().next() {
                                 // 第一次点先提醒；不改再点一次就照样存（同一个键按出两处也能用）。
                                 Some(problem) if self.message.as_ref().is_none_or(|(m, _)| *m != problem) => {
                                     self.warn(problem)
@@ -573,8 +580,17 @@ impl Editor {
                     let (text, color) = match &self.message {
                         Some((message, true)) => (message.as_str(), WARNING),
                         Some((message, false)) => (message.as_str(), ACCENT),
-                        None if self.profile.mappings.is_empty() => ("还没有按键：点「＋ 添加」，或者套用模板", MUTED),
-                        None => ("把钮拖到游戏里对应的按钮上；点一下钮可以改键。Esc 返回", MUTED),
+                        None if self.profile.mappings.is_empty() => (
+                            t!("还没有按键：点「＋ 添加」，或者套用模板", "No buttons yet: click ＋ Add, or pick a template"),
+                            MUTED,
+                        ),
+                        None => (
+                            t!(
+                                "把钮拖到游戏里对应的按钮上；点一下钮可以改键。Esc 返回",
+                                "Drag each button onto the matching one in the game; click a button to change its key. Esc goes back"
+                            ),
+                            MUTED,
+                        ),
                     };
                     ui.label(RichText::new(text).size(12.0).color(color));
                 });
@@ -589,7 +605,11 @@ impl Editor {
             self.selected = None;
             self.binding = None;
             self.fresh = None;
-            self.note(format!("已套用「{}」：把每个钮拖到游戏里对应的按钮上", template.name));
+            let name = &template.name;
+            self.note(t!(
+                format!("已套用「{name}」：把每个钮拖到游戏里对应的按钮上"),
+                format!("Applied the {name}: drag each button onto the matching one in the game")
+            ));
         }
         action
     }
@@ -646,9 +666,9 @@ impl Editor {
     fn key_button(&self, ui: &mut egui::Ui, i: usize, slot: Slot, key: Option<Key>) -> bool {
         let waiting = self.binding == Some((i, slot));
         let text = match (waiting, key) {
-            (true, _) => "按新键…",
+            (true, _) => t!("按新键…", "Press a key…"),
             (false, Some(key)) => key_label(key),
-            (false, None) => "无",
+            (false, None) => t!("无", "None"),
         };
         let button = egui::Button::new(RichText::new(text).color(if waiting { Color32::WHITE } else { TEXT }))
             .fill(if waiting { ACCENT } else { theme::RAISED })
@@ -658,8 +678,12 @@ impl Editor {
 
     fn binding_help(&mut self, ui: &mut egui::Ui, unit: &[usize]) {
         let Some((b, slot)) = self.binding.filter(|(b, _)| unit.contains(b)) else { return };
-        ui.label(RichText::new("按下键盘、鼠标右键 / 中键 / 侧键或手柄按钮；Esc 取消").size(11.0).color(MUTED));
-        if slot == Slot::Main && ui.add(theme::quiet("设成鼠标左键")).clicked() {
+        let help = t!(
+            "按下键盘、鼠标右键 / 中键 / 侧键或手柄按钮；Esc 取消",
+            "Press a key, the right / middle / side mouse button or a gamepad button; Esc cancels"
+        );
+        ui.label(RichText::new(help).size(11.0).color(MUTED));
+        if slot == Slot::Main && ui.add(theme::quiet(t!("设成鼠标左键", "Use left click"))).clicked() {
             self.set_key(b, slot, Key::MouseLeft);
             self.binding = None;
             self.fresh = None;
@@ -672,11 +696,11 @@ impl Editor {
         let mut drop = None;
         egui::Grid::new("keymap-tap-keys").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
             for (n, &i) in unit.iter().enumerate() {
-                ui.label(if n == 0 { "按键" } else { "" });
+                ui.label(if n == 0 { t!("按键", "Key") } else { "" });
                 if self.key_button(ui, i, Slot::Main, Some(self.profile.mappings[i].keys()[0])) {
                     toggle = Some(i);
                 }
-                if unit.len() > 1 && ui.add(theme::quiet("移除")).clicked() {
+                if unit.len() > 1 && ui.add(theme::quiet(t!("移除", "Remove"))).clicked() {
                     drop = Some(i);
                 }
                 ui.end_row();
@@ -695,7 +719,7 @@ impl Editor {
             self.remove(&[i]);
             return;
         }
-        if self.binding.is_none() && ui.add(theme::quiet("＋ 再加一个键")).clicked() {
+        if self.binding.is_none() && ui.add(theme::quiet(t!("＋ 再加一个键", "＋ Add another key"))).clicked() {
             self.add_key(unit[0]);
         }
         let unit = self.selected.map(|s| self.unit_of(s)).unwrap_or_default();
@@ -708,8 +732,8 @@ impl Editor {
             Mapping::Joystick { up, down, left, right, walk_key, .. } => {
                 egui::Grid::new("keymap-joystick-keys").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
                     for row in [
-                        [("上", Slot::Up, Some(up)), ("下", Slot::Down, Some(down))],
-                        [("左", Slot::Left, Some(left)), ("右", Slot::Right, Some(right))],
+                        [(t!("上", "Up"), Slot::Up, Some(up)), (t!("下", "Down"), Slot::Down, Some(down))],
+                        [(t!("左", "Left"), Slot::Left, Some(left)), (t!("右", "Right"), Slot::Right, Some(right))],
                     ] {
                         for (label, slot, key) in row {
                             ui.label(label);
@@ -719,7 +743,7 @@ impl Editor {
                         }
                         ui.end_row();
                     }
-                    ui.label("慢走");
+                    ui.label(t!("慢走", "Walk"));
                     if self.key_button(ui, i, Slot::Walk, walk_key) {
                         toggle = Some(Slot::Walk);
                     }
@@ -728,7 +752,7 @@ impl Editor {
             }
             m => {
                 ui.horizontal(|ui| {
-                    ui.label(if matches!(m, Mapping::Look { .. }) { "开关" } else { "按键" });
+                    ui.label(if matches!(m, Mapping::Look { .. }) { t!("开关", "Toggle") } else { t!("按键", "Key") });
                     if self.key_button(ui, i, Slot::Main, Some(m.keys()[0])) {
                         toggle = Some(Slot::Main);
                     }
@@ -746,41 +770,46 @@ impl Editor {
         match &mut self.profile.mappings[i] {
             Mapping::Joystick { radius, stick, .. } => {
                 ui.horizontal(|ui| {
-                    ui.label("大小");
+                    ui.label(t!("大小", "Size"));
                     ui.spacing_mut().slider_width = slider_width;
                     ui.add(egui::Slider::new(radius, 0.05..=0.3).show_value(false));
                 });
                 let mut on = stick.is_some();
-                if ui.checkbox(&mut on, "手柄左摇杆也能推").changed() {
+                if ui.checkbox(&mut on, t!("手柄左摇杆也能推", "Left stick moves it too")).changed() {
                     *stick = on.then_some(Stick::Left);
                 }
             }
             Mapping::Look { sensitivity, stick, default_on, .. } => {
                 ui.horizontal(|ui| {
-                    ui.label("灵敏度");
+                    ui.label(t!("灵敏度", "Sensitivity"));
                     ui.spacing_mut().slider_width = slider_width;
                     ui.add(egui::Slider::new(sensitivity, 0.2..=5.0).logarithmic(true).max_decimals(1));
                 });
                 let mut on = stick.is_some();
-                if ui.checkbox(&mut on, "手柄右摇杆转视角").changed() {
+                if ui.checkbox(&mut on, t!("手柄右摇杆转视角", "Right stick turns the camera")).changed() {
                     *stick = on.then_some(Stick::Right);
                 }
-                ui.checkbox(default_on, "进游戏就用鼠标转视角");
-                ui.label(RichText::new("鼠标视角里左键、右键可以绑成按钮；按开关键切回光标").size(11.0).color(MUTED));
+                ui.checkbox(default_on, t!("进游戏就用鼠标转视角", "Start in mouse look"));
+                let help = t!(
+                    "鼠标视角里左键、右键可以绑成按钮；按开关键切回光标",
+                    "In mouse look, left and right click can be bound to buttons; the toggle key brings the cursor back"
+                );
+                ui.label(RichText::new(help).size(11.0).color(MUTED));
             }
             Mapping::Skill { radius, .. } => {
                 ui.horizontal(|ui| {
-                    ui.label("轮盘");
+                    ui.label(t!("轮盘", "Wheel"));
                     ui.spacing_mut().slider_width = slider_width;
                     ui.add(egui::Slider::new(radius, 0.04..=0.2).show_value(false));
                 });
-                ui.label(RichText::new("按住时鼠标指向哪里，技能就往哪里放").size(11.0).color(MUTED));
+                let help = t!("按住时鼠标指向哪里，技能就往哪里放", "While held, the skill goes where the mouse points");
+                ui.label(RichText::new(help).size(11.0).color(MUTED));
             }
             Mapping::RepeatTap { interval_ms, .. } => {
                 ui.horizontal(|ui| {
-                    ui.label("间隔");
+                    ui.label(t!("间隔", "Interval"));
                     ui.spacing_mut().slider_width = slider_width;
-                    ui.add(egui::Slider::new(interval_ms, 30..=400).suffix(" 毫秒"));
+                    ui.add(egui::Slider::new(interval_ms, 30..=400).suffix(t!(" 毫秒", " ms")));
                 });
             }
             Mapping::Tap { .. } | Mapping::Swipe { .. } | Mapping::Macro { .. } => {}

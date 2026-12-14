@@ -26,10 +26,12 @@ pub enum Command {
     /// 打开安卓的应用列表（桌面上不一定有图标，比如用命令行装的游戏）。
     Apps,
     Screenshot,
+    /// 换界面语言（菜单栏「语言」里的三项）。
+    Language(crate::i18n::Choice),
 }
 
 impl Command {
-    const ALL: [Command; 9] = [
+    const ALL: [Command; 12] = [
         Command::Quit,
         Command::Editor,
         Command::Hints,
@@ -39,6 +41,9 @@ impl Command {
         Command::Recents,
         Command::Apps,
         Command::Screenshot,
+        Command::Language(crate::i18n::Choice::Auto),
+        Command::Language(crate::i18n::Choice::Zh),
+        Command::Language(crate::i18n::Choice::En),
     ];
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -65,6 +70,17 @@ pub fn install(proxy: EventLoopProxy<UserEvent>) {
     *PROXY.lock().unwrap() = Some(proxy);
     #[cfg(target_os = "macos")]
     mac::install();
+}
+
+/// 换了界面语言后重建菜单栏（菜单项的字是建的时候定下的）。按键提示的勾照旧。
+pub fn rebuild(hints: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        mac::build();
+        mac::set_checked(Command::Hints, hints);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = hints;
 }
 
 /// 系统要这个程序退出（Dock 上的「退出」、注销、关机），正等着我们落盘后自己结束。
@@ -117,7 +133,7 @@ mod mac {
         }
     );
 
-    /// 带勾的菜单项（「显示按键提示」），留着以后改状态。
+    /// 带勾的菜单项（「显示按键提示」、现在的语言），留着以后改状态。
     type Checkable = Vec<(Command, Retained<NSMenuItem>)>;
 
     thread_local! {
@@ -169,6 +185,9 @@ mod mac {
                 item.setTarget(Some(self.target as &AnyObject));
                 item.setTag(command.tag());
             }
+            if let Command::Language(choice) = command {
+                unsafe { item.setState((choice == crate::i18n::choice()) as isize) };
+            }
             if command == Command::Hints {
                 self.checkable.push((command, item.clone()));
             }
@@ -183,12 +202,27 @@ mod mac {
             menu
         }
 
+        /// 菜单里的子菜单（应用菜单里的「语言」）。
+        fn nested(&self, parent: &NSMenu, title: &str) -> Retained<NSMenu> {
+            let menu = unsafe { NSMenu::initWithTitle(self.mtm.alloc(), &NSString::from_str(title)) };
+            let item = self.item(title, None, "", CMD);
+            item.setSubmenu(Some(&menu));
+            parent.addItem(&item);
+            menu
+        }
+
         fn separator(&self, menu: &NSMenu) {
             menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         }
     }
 
     pub fn install() {
+        build();
+        hook_terminate();
+    }
+
+    /// 按现在的界面语言建整条菜单栏（换语言时再建一次）。
+    pub fn build() {
         let Some(mtm) = MainThreadMarker::new() else { return };
         let app = NSApplication::sharedApplication(mtm);
         let target: Retained<Target> = unsafe { msg_send_id![mtm.alloc::<Target>(), init] };
@@ -197,36 +231,41 @@ mod mac {
 
         // 第一个菜单的标题由系统换成应用名。
         let menu = b.submenu(&main, "Peregrine");
-        b.system(&menu, "关于 Peregrine", sel!(orderFrontStandardAboutPanel:), "", CMD);
+        b.system(&menu, t!("关于 Peregrine", "About Peregrine"), sel!(orderFrontStandardAboutPanel:), "", CMD);
         b.separator(&menu);
-        b.system(&menu, "隐藏 Peregrine", sel!(hide:), "h", CMD);
-        b.system(&menu, "隐藏其他", sel!(hideOtherApplications:), "h", CMD | OPTION);
-        b.system(&menu, "全部显示", sel!(unhideAllApplications:), "", CMD);
+        // 「语言」放在应用菜单里：不管现在是哪种文字，都在同一个位置找得到。
+        let language = b.nested(&menu, "语言 / Language");
+        for choice in crate::i18n::Choice::ALL {
+            b.command(&language, &choice.label(), Command::Language(choice), "", CMD);
+        }
         b.separator(&menu);
-        b.command(&menu, "退出 Peregrine", Command::Quit, "q", CMD);
-
-        let menu = b.submenu(&main, "安卓");
-        b.command(&menu, "返回", Command::Back, "[", CMD);
-        b.command(&menu, "主屏幕", Command::Home, "h", CMD | SHIFT);
-        b.command(&menu, "最近任务", Command::Recents, "r", CMD | SHIFT);
-        b.command(&menu, "所有应用", Command::Apps, "a", CMD | SHIFT);
+        b.system(&menu, t!("隐藏 Peregrine", "Hide Peregrine"), sel!(hide:), "h", CMD);
+        b.system(&menu, t!("隐藏其他", "Hide Others"), sel!(hideOtherApplications:), "h", CMD | OPTION);
+        b.system(&menu, t!("全部显示", "Show All"), sel!(unhideAllApplications:), "", CMD);
         b.separator(&menu);
-        b.command(&menu, "截图", Command::Screenshot, "s", CMD | SHIFT);
+        b.command(&menu, t!("退出 Peregrine", "Quit Peregrine"), Command::Quit, "q", CMD);
 
-        let menu = b.submenu(&main, "键位");
-        b.command(&menu, "编辑键位…", Command::Editor, "k", CMD);
-        b.command(&menu, "显示按键提示", Command::Hints, "/", CMD);
+        let menu = b.submenu(&main, t!("安卓", "Android"));
+        b.command(&menu, t!("返回", "Back"), Command::Back, "[", CMD);
+        b.command(&menu, t!("主屏幕", "Home"), Command::Home, "h", CMD | SHIFT);
+        b.command(&menu, t!("最近任务", "Recents"), Command::Recents, "r", CMD | SHIFT);
+        b.command(&menu, t!("所有应用", "All Apps"), Command::Apps, "a", CMD | SHIFT);
+        b.separator(&menu);
+        b.command(&menu, t!("截图", "Screenshot"), Command::Screenshot, "s", CMD | SHIFT);
 
-        let menu = b.submenu(&main, "窗口");
-        b.system(&menu, "最小化", sel!(performMiniaturize:), "m", CMD);
-        b.system(&menu, "缩放", sel!(performZoom:), "", CMD);
-        b.command(&menu, "全屏", Command::Fullscreen, "f", CMD | CONTROL);
+        let menu = b.submenu(&main, t!("键位", "Keys"));
+        b.command(&menu, t!("编辑键位…", "Edit Key Mapping…"), Command::Editor, "k", CMD);
+        b.command(&menu, t!("显示按键提示", "Show Key Hints"), Command::Hints, "/", CMD);
+
+        let menu = b.submenu(&main, t!("窗口", "Window"));
+        b.system(&menu, t!("最小化", "Minimize"), sel!(performMiniaturize:), "m", CMD);
+        b.system(&menu, t!("缩放", "Zoom"), sel!(performZoom:), "", CMD);
+        b.command(&menu, t!("全屏", "Full Screen"), Command::Fullscreen, "f", CMD | CONTROL);
         unsafe { app.setWindowsMenu(Some(&menu)) };
 
         app.setMainMenu(Some(&main));
         let checkable = std::mem::take(&mut b.checkable);
         KEEP.with(|keep| *keep.borrow_mut() = Some((target, checkable)));
-        hook_terminate();
     }
 
     pub fn set_checked(command: Command, on: bool) {
