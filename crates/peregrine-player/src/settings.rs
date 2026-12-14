@@ -58,6 +58,15 @@ impl Clarity {
     }
 }
 
+/// 安卓内存最多给多少（MiB）：这台电脑内存的一半。
+///
+/// 安卓用过又释放的内存不会还给电脑（没有内存气球），显卡用的也是同一块内存。实测 32 GB 的 Mac 给安卓 24 GB，
+/// 绝区零进游戏世界一分钟内虚拟机进程涨到 15 GB（安卓自己只用了约 9 GB），macOS 开始压缩、换页。
+/// 读不到电脑内存时按 32 GB 算。
+pub fn memory_limit_mb(host_memory_mb: Option<u64>) -> u64 {
+    host_memory_mb.unwrap_or(32768) / 2
+}
+
 /// 自动清晰度的短边：主显示器全屏（全屏时侧边栏收起）放得下的最大 16:9 画面有多少实际像素，取 72 的倍数
 /// （宽 = 高 × 16 / 9 正好是整数），在 720 到 1440 之间。
 ///
@@ -244,5 +253,12 @@ mod tests {
         std::fs::write(dir.join(FILE), "{not json").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_limit_is_half_of_host() {
+        assert_eq!(memory_limit_mb(Some(32768)), 16384);
+        assert_eq!(memory_limit_mb(Some(16384)), 8192);
+        assert_eq!(memory_limit_mb(None), 16384);
     }
 }

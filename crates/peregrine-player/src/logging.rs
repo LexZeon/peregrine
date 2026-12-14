@@ -2,10 +2,12 @@
 //!
 //! 普通用户双击打开播放器时没有终端（Windows 上播放器是窗口程序），出了问题只能靠这个文件：信息级别以上都写，
 //! 带时间；每次启动接在后面写，超过 2 MiB 时把旧的改名成 `player.old.log`。
+//! 别的库直接写标准错误的（MoltenVK 的警告和报错）由 `capture_stderr` 收进同一个文件。
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +22,18 @@ struct Logger {
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
+/// 终端的标准错误。`capture_stderr` 以后 fd 2 换成了管道，这里是原来那个（日志打到终端走它，不绕回管道）。
+static CONSOLE_FD: AtomicI32 = AtomicI32::new(2);
+
+fn console(line: &str) {
+    #[cfg(unix)]
+    // SAFETY：写一段有效的字节；fd 无效时只是写失败。
+    unsafe {
+        libc::write(CONSOLE_FD.load(Ordering::Relaxed), line.as_ptr().cast(), line.len());
+    }
+    #[cfg(not(unix))]
+    eprint!("{line}");
+}
 static FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 impl Logger {
@@ -40,7 +54,7 @@ impl Log for Logger {
 
     fn log(&self, record: &Record) {
         if record.level() <= self.console {
-            eprintln!("[{}] {}", record.level(), record.args());
+            console(&format!("[{}] {}\n", record.level(), record.args()));
         }
         if record.level() <= Level::Info {
             self.write_file(record.level().as_str(), record.args());
@@ -74,6 +88,91 @@ pub fn init(verbose: u8, instance: Option<&Path>) {
         }
         default_hook(info);
     }));
+}
+
+/// 把标准错误接到日志文件：别的库（MoltenVK）直接写到 fd 2 的东西，每种第一次出现时记一行，之后只在出现
+/// 第 10、100、1000……次时记一次次数，刷屏的警告不会把日志撑大。终端上照样原样打出来。
+#[cfg(unix)]
+pub fn capture_stderr() {
+    use std::os::fd::FromRawFd;
+    // SAFETY：只操作这里新建的描述符和 fd 2；每一步失败都把已经开的关掉、保持原样。
+    let reader = unsafe {
+        let original = libc::dup(2);
+        if original < 0 {
+            return;
+        }
+        let mut fds = [0; 2];
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            libc::close(original);
+            return;
+        }
+        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(original, libc::F_SETFD, libc::FD_CLOEXEC);
+        if libc::dup2(fds[1], 2) < 0 {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            libc::close(original);
+            return;
+        }
+        libc::close(fds[1]);
+        CONSOLE_FD.store(original, Ordering::Relaxed);
+        File::from_raw_fd(fds[0])
+    };
+    let _ = std::thread::Builder::new().name("stderr-log".into()).spawn(move || forward_stderr(reader));
+}
+
+#[cfg(not(unix))]
+pub fn capture_stderr() {}
+
+/// 把 fd 2 换回原来的终端：马上要退出时调用，之后写的（致命错误）不经过管道，进程退出前一定打得出来。
+pub fn restore_stderr() {
+    #[cfg(unix)]
+    {
+        let original = CONSOLE_FD.load(Ordering::Relaxed);
+        if original != 2 {
+            // SAFETY：original 是 capture_stderr 留着的原 fd 2。
+            unsafe { libc::dup2(original, 2) };
+        }
+    }
+}
+
+#[cfg(unix)]
+fn forward_stderr(reader: File) {
+    use std::collections::HashMap;
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut seen: HashMap<String, u64> = HashMap::new();
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = String::from_utf8_lossy(&line).trim_end().to_string();
+        line.clear();
+        console(&format!("{text}\n"));
+        if text.is_empty() {
+            continue;
+        }
+        let Some(logger) = LOGGER.get() else { continue };
+        // 记不同的行最多记 512 种，再多的每次都写（不会无限占内存）。
+        let count = if seen.len() < 512 || seen.contains_key(&text) {
+            let n = seen.entry(text.clone()).or_insert(0);
+            *n += 1;
+            *n
+        } else {
+            1
+        };
+        if count == 1 {
+            logger.write_file("STDERR", &format_args!("{text}"));
+        } else if is_power_of_ten(count) {
+            logger.write_file("STDERR", &format_args!("（第 {count} 次）{text}"));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_power_of_ten(mut n: u64) -> bool {
+    while n >= 10 && n % 10 == 0 {
+        n /= 10;
+    }
+    n == 1
 }
 
 /// 只写进日志文件（已经用别的方式告诉过用户的，比如致命错误）。
@@ -128,5 +227,12 @@ mod tests {
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
         assert_eq!(civil_from_days(20_433), (2025, 12, 11));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn power_of_ten() {
+        let hits: Vec<u64> = (1..=10_000).filter(|&n| super::is_power_of_ten(n)).collect();
+        assert_eq!(hits, [1, 10, 100, 1000, 10_000]);
     }
 }

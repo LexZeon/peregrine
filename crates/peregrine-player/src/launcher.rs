@@ -174,8 +174,7 @@ impl Page {
     }
 
     fn memory_choices(&self) -> Vec<u64> {
-        // 留四分之一给主机自己。
-        let limit = self.host_memory_mb.map_or(16384, |mb| mb * 3 / 4);
+        let limit = crate::settings::memory_limit_mb(self.host_memory_mb);
         let mut choices: Vec<u64> =
             [2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768].into_iter().filter(|&mb| mb <= limit).collect();
         if !choices.contains(&self.settings.memory_mb) {
@@ -322,20 +321,40 @@ impl Page {
             ui.end_row();
 
             ui.label("内存");
-            let memory = self.memory_choices();
-            egui::ComboBox::from_id_salt("memory")
-                .width(combo_width)
-                .selected_text(format!("{} GB", self.settings.memory_mb as f64 / 1024.0))
-                .show_ui(ui, |ui| {
-                    for mb in memory {
-                        let hint = if mb >= 8192 { "（大型游戏推荐）" } else { "" };
-                        ui.selectable_value(
-                            &mut self.settings.memory_mb,
-                            mb,
-                            format!("{} GB{hint}", mb as f64 / 1024.0),
-                        );
-                    }
-                });
+            ui.vertical(|ui| {
+                let memory = self.memory_choices();
+                let limit = crate::settings::memory_limit_mb(self.host_memory_mb);
+                egui::ComboBox::from_id_salt("memory")
+                    .width(combo_width)
+                    .selected_text(format!("{} GB", self.settings.memory_mb as f64 / 1024.0))
+                    .show_ui(ui, |ui| {
+                        for mb in memory {
+                            let hint = match mb {
+                                8192 => "（大型游戏推荐）",
+                                _ if mb > limit => "（太大）",
+                                _ => "",
+                            };
+                            ui.selectable_value(
+                                &mut self.settings.memory_mb,
+                                mb,
+                                format!("{} GB{hint}", mb as f64 / 1024.0),
+                            );
+                        }
+                    });
+                if self.settings.memory_mb > limit {
+                    ui.label(
+                        RichText::new(format!(
+                            "超过这台电脑内存的一半：安卓用过的内存不还给电脑，电脑不够用时游戏会卡、画面会闪黑。\
+                             建议 8 GB，最多 {} GB",
+                            limit / 1024
+                        ))
+                        .size(12.0)
+                        .color(WARNING),
+                    );
+                } else {
+                    ui.label(RichText::new("大型游戏 8 GB 就够；给多了电脑和显卡会不够用").size(12.0).color(MUTED));
+                }
+            });
             ui.end_row();
 
             ui.label("CPU");

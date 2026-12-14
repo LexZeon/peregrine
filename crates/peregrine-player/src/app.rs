@@ -159,11 +159,13 @@ pub fn main() {
         std::process::exit(code);
     }
     crate::logging::init(args.verbose, instance.as_deref());
+    crate::logging::capture_stderr();
     let code = match run(args) {
         Ok(()) => 0,
         Err(e) => {
             let message = format!("{e:#}");
             crate::logging::to_file(&message);
+            crate::logging::restore_stderr();
             match crate::logging::file_path() {
                 Some(log) => crate::notice::fatal(&format!("{message}\n\n日志：{}", log.display())),
                 None => crate::notice::fatal(&message),
@@ -227,6 +229,7 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
         config.serial_out = Box::new(std::io::stdout());
         config.kernel_log = true;
     }
+    crate::host_watch::start(config.memory_mb);
     let vm = peregrine_runtime::start(config)?;
     if let Some(adb) = vm.adb {
         log::info!("adb 地址：{adb}");

@@ -13,6 +13,8 @@ mod foreground;
 #[cfg(target_arch = "aarch64")]
 mod gamepad;
 #[cfg(target_arch = "aarch64")]
+mod host_watch;
+#[cfg(target_arch = "aarch64")]
 mod icon;
 #[cfg(target_arch = "aarch64")]
 mod keymap_ui;

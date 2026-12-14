@@ -1706,6 +1706,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "gilrs",
+ "libc",
  "log",
  "objc2 0.5.3",
  "objc2-app-kit",

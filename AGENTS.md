@@ -275,6 +275,10 @@ Windows 上播放器是窗口程序：双击打开时不带控制台窗口，出
 播放器每次启动都把日志（信息级别以上，带时间，含致命错误和 panic）接着写进实例目录的 `player.log`
 （默认 `%LOCALAPPDATA%\Peregrine\instances\default\player.log`，macOS 上在 `~/.peregrine/instances/default/`），
 超过 2 MiB 时旧的改名成 `player.old.log`；用户报问题时要这个文件。出错对话框里写着它的路径。
+别的库直接写到标准错误的（MoltenVK 的 `[mvk-warn]` / `[mvk-error]`）也收进这个文件，标 `STDERR`，同一行只在第 1、10、100……次记。
+macOS 上播放器每 2 秒看一次电脑的内存，紧张（可用低于 35%）和每多换出 512 MB 时记一行，带虚拟机进程占多少；
+安卓内存超过电脑内存一半时开机就记一条警告（启动器里也只给到一半）。用户说游戏卡、画面闪黑时先找同一时间的这几种记录，
+原因见 [docs/research/gpu.md](docs/research/gpu.md) 的「绝区零建模闪黑」。
 
 ### 在 Windows 真机上自检
 

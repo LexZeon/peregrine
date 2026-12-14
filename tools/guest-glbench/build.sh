@@ -25,6 +25,12 @@ if [ -f "$LIBS/libvulkan.so" ] && [ -f "$VK_INCLUDE/vulkan/vulkan_core.h" ]; the
     "$LLD" -flavor gnu -pie --dynamic-linker=/system/bin/linker64 -z now -z relro --hash-style=gnu \
         --build-id=none -z noexecstack -e _start -o vkastc "$OBJ" "$LIBS/libvulkan.so" "$LIBS/libc.so"
     ls -l vkastc
+    # vkcoherent：「主机可见 + 一致」显存是不是真的一致（见 docs/research/gpu.md「绝区零建模闪黑」）。
+    clang -target aarch64-linux-android34 -O2 -fPIE -ffreestanding -nostdlib -fno-stack-protector -I"$VK_INCLUDE" \
+        -c vkcoherent.c -o "$OBJ"
+    "$LLD" -flavor gnu -pie --dynamic-linker=/system/bin/linker64 -z now -z relro --hash-style=gnu \
+        --build-id=none -z noexecstack -e _start -o vkcoherent "$OBJ" "$LIBS/libvulkan.so" "$LIBS/libc.so"
+    ls -l vkcoherent
 fi
 # tone（AAudio 放正弦波，测声音的整条路）要 libaaudio.so 和 libm.so，有才编。
 if [ -f "$LIBS/libaaudio.so" ] && [ -f "$LIBS/libm.so" ]; then
