@@ -31,7 +31,7 @@ use crate::gamepad::Gamepads;
 use crate::keymap_ui::{self, Editor};
 use crate::menu::Command;
 use crate::profiles::{self, Store};
-use crate::scale::{Scaler, Viewport};
+use crate::scale::{Rotation, Scaler, Viewport};
 use crate::ui::Canvas;
 use crate::{drop_ui, files_ui, keys, sidebar, typing};
 
@@ -160,6 +160,12 @@ struct App {
     ime: Option<Arc<ime::Link>>,
     /// 电脑和安卓共用剪贴板；关着时是 `None`。
     clipboard: Option<crate::clipboard::Sync>,
+    /// 安卓的屏幕转了多少（「用电脑的输入法」报来的）。转着时画面经 CPU 转正，触摸坐标转回帧里。
+    rotation: Rotation,
+    /// 横着、竖着时窗口上次多大（下标 0 是帧本来的方向，1 是侧过来）：转回来时恢复，不因为中途被屏幕限制缩小过而越转越小。
+    window_sizes: [Option<PhysicalSize<u32>>; 2],
+    /// 按了「旋转」：到这个时候屏幕还是这个方向，就说一声这个界面不让转。
+    rotate_check: Option<(Instant, Rotation)>,
     /// 安卓里有输入框有焦点：键盘用来打字，不当游戏键位。
     typing: bool,
     /// 输入框的光标在安卓屏幕上的位置：横坐标、上沿、下沿。
@@ -265,6 +271,9 @@ pub fn run(
         pad_events: Vec::new(),
         ime,
         clipboard: session.clipboard.then(crate::clipboard::Sync::default),
+        rotation: Rotation::R0,
+        window_sizes: [None; 2],
+        rotate_check: None,
         typing: false,
         ime_cursor: None,
         ime_allowed: false,
@@ -348,6 +357,8 @@ impl App {
             || (self.hints && !self.engine.profile().mappings.is_empty())
             || !self.hovered.is_empty()
             || self.drop_card.is_some()
+            // 显卡直接画的子视图不会转：转着屏时画面经 CPU 转正。
+            || self.rotation != Rotation::R0
     }
 
     /// 按要不要在画面上画东西，在「显卡直接画」和「CPU 拷贝」之间切换。
@@ -382,7 +393,7 @@ impl App {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         let area = (size.width.saturating_sub(bar_pixels(window.scale_factor())), size.height);
         let display = (self.session.display.width(), self.session.display.height());
-        self.viewport = Viewport::fit(display, area);
+        self.viewport = Viewport::fit(self.rotation.upright(display), area);
         self.sync_render_path(&window);
         if self.ui_dirty {
             self.ui_dirty = false;
@@ -428,13 +439,14 @@ impl App {
             };
             // 画面还没出来时按配置的分辨率占位，这样点击坐标从一开始就是对的。
             let frame_size = if frame.width > 0 { (frame.width, frame.height) } else { display };
-            self.viewport = Viewport::fit(frame_size, area);
+            self.viewport = Viewport::fit(self.rotation.upright(frame_size), area);
             self.scaler.blit(
                 &frame.pixels,
                 (frame.width, frame.height),
                 &mut buffer,
                 (size.width, size.height),
                 self.viewport,
+                self.rotation,
             );
         }
         self.canvas.paint(&mut buffer, w.get() as usize, h.get() as usize);
@@ -532,6 +544,7 @@ impl App {
             Command::Files if self.files.is_some() => self.close_files(),
             Command::Files => self.open_files(),
             Command::Clipboard => self.toggle_clipboard(),
+            Command::Rotate => self.rotate(),
             Command::Language(choice) => {
                 crate::i18n::choose(choice);
                 crate::menu::rebuild(self.hints, self.clipboard.is_some());
@@ -584,9 +597,10 @@ impl App {
 
     fn screenshot(&mut self) {
         let display = self.session.display.clone();
+        let rotation = self.rotation;
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
-            let text = match save_screenshot(&display) {
+            let text = match save_screenshot(&display, rotation) {
                 Ok(path) => {
                     log::info!("截图存到了 {}", path.display());
                     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -707,6 +721,66 @@ impl App {
         }
     }
 
+    /// 安卓转了屏：画面转正，窗口换成新的宽高比（全屏、最大化时不动窗口，画面加黑边）。
+    fn set_rotation(&mut self, rotation: Rotation) {
+        if rotation == self.rotation {
+            return;
+        }
+        let turned = rotation.sideways() != self.rotation.sideways();
+        log::info!("安卓的屏幕转到了 {}°", rotation as u32 * 90);
+        self.rotation = rotation;
+        self.need_fresh = true;
+        if let Some(window) = self.window.clone() {
+            if turned && window.fullscreen().is_none() && !window.is_maximized() {
+                let bar = bar_pixels(window.scale_factor());
+                let size = window.inner_size();
+                self.window_sizes[usize::from(!rotation.sideways())] = Some(size);
+                if let Some(saved) = self.window_sizes[usize::from(rotation.sideways())] {
+                    let _ = window.request_inner_size(saved);
+                    self.ui_changed();
+                    return;
+                }
+                // 画面那块的长边不变、宽高对调，再缩到屏幕放得下。
+                let (mut width, mut height) = (size.height as f64, size.width.saturating_sub(bar) as f64);
+                if let Some(monitor) = window.current_monitor() {
+                    let share = crate::settings::WINDOW_SHARE;
+                    let screen = monitor.size();
+                    let fit = ((screen.width as f64 * share - bar as f64) / width.max(1.0))
+                        .min(screen.height as f64 * share / height.max(1.0));
+                    if fit < 1.0 {
+                        width *= fit;
+                        height *= fit;
+                    }
+                }
+                let _ = window.request_inner_size(PhysicalSize::new(width.round() as u32 + bar, height.round() as u32));
+            }
+        }
+        self.ui_changed();
+    }
+
+    /// 侧边栏的「旋转」：横着的转成竖的，竖着的转回来。安卓里的应用要求固定方向时，安卓不听这个。
+    fn rotate(&mut self) {
+        let target = if self.rotation.sideways() { 0 } else { 1 };
+        self.rotate_check = Some((Instant::now() + Duration::from_millis(1500), self.rotation));
+        self.lock_rotation(target);
+    }
+
+    /// 把安卓的「屏幕方向」固定在 `quarters` 个 90°（关掉自动旋转；这台安卓也没有重力感应）。
+    fn lock_rotation(&self, quarters: u8) {
+        let Some(adb) = self.session.adb else { return };
+        let spawned = std::thread::Builder::new().name("rotate".into()).spawn(move || {
+            let result = peregrine_adb::Adb::connect_tcp(adb, Duration::from_secs(2)).and_then(|adb| {
+                adb.shell(&format!("settings put system accelerometer_rotation 0; wm user-rotation lock {quarters}"))
+            });
+            if let Err(e) = result {
+                log::warn!("没能让安卓转屏：{e}");
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("没能启动转屏线程：{e}");
+        }
+    }
+
     /// 电脑的剪贴板变了就交给安卓（`now` 为真时不管到没到点都看一次：窗口刚拿到焦点、输入框刚得到焦点）。
     ///
     /// 只在安卓里有输入框有焦点时交：安卓 13 起剪贴板一变，左下角就弹几秒「已复制」的预览，
@@ -741,8 +815,10 @@ impl App {
         self.ui_changed();
     }
 
+    /// 转正以后画面的宽高比。
     fn display_aspect(&self) -> f32 {
-        self.session.display.width() as f32 / self.session.display.height().max(1) as f32
+        let (width, height) = self.rotation.upright((self.session.display.width(), self.session.display.height()));
+        width as f32 / height.max(1) as f32
     }
 
     fn open_editor(&mut self) {
@@ -865,20 +941,25 @@ impl App {
 
     fn apply_outputs(&mut self) {
         let (width, height) = (self.session.display.width() as f32, self.session.display.height() as f32);
+        let rotation = self.rotation;
         self.points.clear();
         let mut capture = None;
         for output in self.outputs.drain(..) {
             match output {
-                Output::Touch(t) => self.points.push(TouchPoint {
-                    slot: t.slot as usize,
-                    phase: match t.phase {
-                        MapPhase::Down => TouchPhase::Down,
-                        MapPhase::Move => TouchPhase::Move,
-                        MapPhase::Up => TouchPhase::Up,
-                    },
-                    x: (t.x.clamp(0.0, 1.0) * (width - 1.0)).round() as u32,
-                    y: (t.y.clamp(0.0, 1.0) * (height - 1.0)).round() as u32,
-                }),
+                Output::Touch(t) => {
+                    // 键位和鼠标按转正后的画面算；触摸屏按帧算，安卓自己再转回去。
+                    let (x, y) = rotation.to_frame(t.x.clamp(0.0, 1.0), t.y.clamp(0.0, 1.0));
+                    self.points.push(TouchPoint {
+                        slot: t.slot as usize,
+                        phase: match t.phase {
+                            MapPhase::Down => TouchPhase::Down,
+                            MapPhase::Move => TouchPhase::Move,
+                            MapPhase::Up => TouchPhase::Up,
+                        },
+                        x: (x * (width - 1.0)).round() as u32,
+                        y: (y * (height - 1.0)).round() as u32,
+                    })
+                }
                 Output::CaptureCursor(on) => capture = Some(on),
                 Output::PassKey { key, down } => {
                     // Esc 是安卓的返回键：一层层往回退，最多退到桌面（模拟器本身不会因此退出）。
@@ -1052,6 +1133,10 @@ impl App {
                 }
                 return;
             }
+            ime::Event::Rotation(quarters) => {
+                self.set_rotation(Rotation::from_quarters(quarters));
+                return;
+            }
         }
         self.sync_ime();
     }
@@ -1077,7 +1162,9 @@ impl App {
 
     /// 候选窗贴着的地方（窗口物理像素）：输入框的光标；输入框不报光标时用画面下方的正中。
     fn ime_area_now(&self) -> (u32, u32, u32) {
-        let (width, height) = (self.session.display.width().max(1) as f64, self.session.display.height().max(1) as f64);
+        // 输入框的光标是安卓按转正后的屏幕报的。
+        let (width, height) = self.rotation.upright((self.session.display.width(), self.session.display.height()));
+        let (width, height) = (width.max(1) as f64, height.max(1) as f64);
         let (x, top, bottom) = match self.ime_cursor {
             Some((x, top, bottom)) => (x as f64, top as f64, bottom as f64),
             None => (width / 2.0, height * 0.75, height * 0.75),
@@ -1101,6 +1188,8 @@ impl App {
             KeyCode::F11 => Some(Command::Fullscreen),
             #[cfg(not(target_os = "macos"))]
             KeyCode::KeyK if self.modifiers.control_key() && self.modifiers.shift_key() => Some(Command::Editor),
+            #[cfg(not(target_os = "macos"))]
+            KeyCode::KeyR if self.modifiers.control_key() && self.modifiers.shift_key() => Some(Command::Rotate),
             _ => None,
         }
     }
@@ -1214,7 +1303,7 @@ impl App {
 }
 
 /// 截图存进「图片/Peregrine」，返回文件路径。
-fn save_screenshot(display: &Display) -> Result<PathBuf> {
+fn save_screenshot(display: &Display, rotation: Rotation) -> Result<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("找不到主目录")?;
     let dir = PathBuf::from(home).join("Pictures").join("Peregrine");
     std::fs::create_dir_all(&dir).with_context(|| format!("创建 {}", dir.display()))?;
@@ -1224,7 +1313,16 @@ fn save_screenshot(display: &Display) -> Result<PathBuf> {
     }
     // 按顺序编号：不为文件名里的本地时间引入日期库，编号也一样好找。
     let path = (1..).map(|n| dir.join(format!("截图 {n}.png"))).find(|p| !p.exists()).context("截图编号用完了")?;
-    crate::ui::save_png(&frame.pixels, frame.width as usize, frame.height as usize, &path)?;
+    if rotation == Rotation::R0 {
+        crate::ui::save_png(&frame.pixels, frame.width as usize, frame.height as usize, &path)?;
+    } else {
+        // 存转正以后的样子（和窗口里看到的一样）。
+        let (width, height) = rotation.upright((frame.width, frame.height));
+        let mut upright = vec![0u32; width as usize * height as usize];
+        let view = Viewport { x: 0, y: 0, width, height };
+        Scaler::default().blit(&frame.pixels, (frame.width, frame.height), &mut upright, (width, height), view, rotation);
+        crate::ui::save_png(&upright, width as usize, height as usize, &path)?;
+    }
     Ok(path)
 }
 
@@ -1474,6 +1572,22 @@ impl ApplicationHandler<UserEvent> for App {
             self.ui_changed();
         }
         self.gamepad();
+        if let Some((at, before)) = self.rotate_check {
+            if now >= at {
+                self.rotate_check = None;
+                if self.rotation == before {
+                    // 撤回刚才的设置：不然之后打开能转的应用时会突然转过去。
+                    self.lock_rotation(if before.sideways() { 1 } else { 0 });
+                    self.notice(
+                        t!(
+                            "这个界面固定了方向，安卓不让转（桌面和多数游戏都是这样）",
+                            "This screen has a fixed orientation and Android won't rotate it (like the home screen and most games)"
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
         if self.clipboard.as_ref().and_then(|sync| sync.next_poll()).is_some_and(|at| now >= at) {
             self.sync_clipboard(false);
         }

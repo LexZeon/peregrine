@@ -46,7 +46,8 @@ const MIDDLE: [Button; 4] = [
     Button { icon: Icon::Recents, label: ("任务", "Recents"), command: Command::Recents },
     Button { icon: Icon::Apps, label: ("应用", "Apps"), command: Command::Apps },
 ];
-const BOTTOM: [Button; 4] = [
+const BOTTOM: [Button; 5] = [
+    Button { icon: Icon::Rotate, label: ("旋转", "Rotate"), command: Command::Rotate },
     Button { icon: Icon::Folder, label: ("文件", "Files"), command: Command::Files },
     Button { icon: Icon::Camera, label: ("截图", "Capture"), command: Command::Screenshot },
     Button { icon: Icon::Fullscreen, label: ("全屏", "Full"), command: Command::Fullscreen },

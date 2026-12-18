@@ -30,12 +30,14 @@ pub enum Command {
     Files,
     /// 电脑和安卓共用剪贴板（开 / 关）。
     Clipboard,
+    /// 安卓转屏：横的转成竖的，竖的转回来。
+    Rotate,
     /// 换界面语言（菜单栏「语言」里的三项）。
     Language(crate::i18n::Choice),
 }
 
 impl Command {
-    const ALL: [Command; 14] = [
+    const ALL: [Command; 15] = [
         Command::Quit,
         Command::Editor,
         Command::Hints,
@@ -47,6 +49,7 @@ impl Command {
         Command::Screenshot,
         Command::Files,
         Command::Clipboard,
+        Command::Rotate,
         Command::Language(crate::i18n::Choice::Auto),
         Command::Language(crate::i18n::Choice::Zh),
         Command::Language(crate::i18n::Choice::En),
@@ -255,6 +258,7 @@ mod mac {
         let menu = b.submenu(&main, t!("安卓", "Android"));
         b.command(&menu, t!("返回", "Back"), Command::Back, "[", CMD);
         b.command(&menu, t!("主屏幕", "Home"), Command::Home, "h", CMD | SHIFT);
+        b.command(&menu, t!("旋转屏幕", "Rotate Screen"), Command::Rotate, "r", CMD);
         b.command(&menu, t!("最近任务", "Recents"), Command::Recents, "r", CMD | SHIFT);
         b.command(&menu, t!("所有应用", "All Apps"), Command::Apps, "a", CMD | SHIFT);
         b.separator(&menu);

@@ -31,6 +31,8 @@ pub enum Icon {
     Video,
     /// 音符：音频。
     Audio,
+    /// 横着的手机外面绕一圈箭头：转屏。
+    Rotate,
 }
 
 /// 在 `rect` 里画一个图标（按短边缩放、居中）。
@@ -131,6 +133,19 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.circle_stroke(p(12.0, 12.0), 9.0 * s, stroke);
             painter.add(line(vec![p(12.0, 7.5), p(12.0, 13.0)]));
             painter.circle_filled(p(12.0, 16.3), 1.1 * s, color);
+        }
+        Icon::Rotate => {
+            rounded(p(8.0, 4.5), p(16.0, 19.5), 1.8);
+            // 从左上绕到右下的弧，末端一个箭头。
+            let arc: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = (200.0 + i as f32 * 10.0).to_radians();
+                    p(12.0 + 10.0 * a.cos(), 12.0 + 10.0 * a.sin())
+                })
+                .collect();
+            let end = arc[arc.len() - 1];
+            painter.add(line(arc));
+            painter.add(line(vec![pos2(end.x - 3.2 * s, end.y - 0.6 * s), end, pos2(end.x - 0.2 * s, end.y - 3.4 * s)]));
         }
         Icon::Folder => {
             painter.add(line(vec![

@@ -45,6 +45,7 @@ It comes in two parts, installed together or separately:
 - 🕹️ **Keymapping and gamepads.** Place buttons right on the game: tap, rapid tap, joystick, camera look, skill wheel, swipe, macros. Start from an action, shooter or MOBA template. Each game keeps its own layout, and Peregrine switches to it when the game comes to the front. Xbox, PlayStation and Switch Pro controllers work when plugged in.
 - 📦 **Drag in to install.** Drop APKs and split packages (`.xapk`, `.apks`, `.apkm`) onto the window, several at once. OBB data goes to the game's folder; any other file lands in Android's Downloads. A card shows the progress and the result.
 - 📤 **Drag files out.** **文件** (Files) on the sidebar lists Android's downloads, photos, screenshots, videos, music and documents, newest first. Drag one to Finder or the desktop to save it there (macOS), or click Save to put it in your Downloads folder.
+- 🔄 **Rotate.** Press **旋转** (Rotate) or ⌘R to turn Android between landscape and portrait; the window follows, also when an app turns the screen by itself.
 - 📋 **Shared clipboard.** Text you copy in Android is on your Mac's clipboard right away; text you copy on the Mac is ready to paste as soon as you tap a text field in Android.
 - 🔊 **Sound.** Android plays through your Mac's default output and follows you to headphones and Bluetooth. Games' low-latency audio works too. Change the volume in Android's Settings → Sound.
 - 📱 **Feels like a phone.** A slim sidebar with keymap, key hints, back, home, recents, all apps, screenshot, full screen and quit. Esc is Android's Back.
@@ -183,6 +184,7 @@ Peregrine 在 Apple 芯片的 Mac 上跑安卓 17（谷歌给虚拟设备出的 
 - 🕹️ **键位映射和手柄。** 直接在游戏画面上摆按钮：点击、连点、摇杆、视角、技能轮盘、滑动、宏；可以从「动作 / 射击 / MOBA」模板开始改。每个游戏存一份，切到哪个游戏就换成它的键位。Xbox、PlayStation、Switch Pro 手柄插上就能用。
 - 📦 **拖进来就装。** APK 和分包（`.xapk`、`.apks`、`.apkm`）拖进窗口直接安装，一次可以拖好几个。OBB 数据包自动放进游戏的目录，别的文件放进安卓的「下载」。画面下方一张卡片显示进度和结果。
 - 📤 **把文件拖出来。** 侧边栏的「文件」列出安卓里的下载、相册、截图、视频、音乐和文档，新的在前。拖到访达或桌面就存到那里（macOS），也可以点「存到下载」存进电脑的「下载」文件夹。
+- 🔄 **横竖屏一键切换。** 点侧边栏的「旋转」或按 ⌘R，安卓在横屏、竖屏之间切换，窗口跟着变；应用自己转屏时也一样。
 - 📋 **剪贴板互通。** 安卓里复制的文字马上就在电脑的剪贴板里；电脑上复制的文字，在安卓里点一下输入框就能粘贴。
 - 🔊 **有声音。** 安卓的声音从 Mac 的默认输出设备放出来，插耳机、连蓝牙时自动跟过去。游戏的低延迟音频也有声。音量在安卓的「设置 → 声音」里调。
 - 📱 **像手机一样操作。** 窗口右侧一条细侧边栏：键位、按键提示、返回、主页、多任务、所有应用、截图、全屏、退出。Esc 就是安卓的「返回」。

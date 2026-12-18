@@ -41,6 +41,9 @@ pub enum Event {
     Cursor { x: i32, top: i32, bottom: i32 },
     /// 安卓的剪贴板里现在是这段文字（安卓里有人复制了文字）。主机自己放进去的不会再报回来。
     Clipboard(String),
+    /// 屏幕转了几个 90°（0 到 3，同安卓的 `Surface.ROTATION_*`）。连上时报一次，转了再报。
+    /// 安卓转屏时把画面侧着画进同一块屏，主机要把它转正。
+    Rotation(u8),
 }
 
 /// 开机整备时调用：没装、或者装的不是这一版就装上。第一次装上时设成默认输入法；
@@ -265,6 +268,7 @@ fn parse(kind: u8, body: &[u8]) -> Option<Event> {
         b'F' => Some(Event::Editing(*body.first()? != 0)),
         b'R' => Some(Event::Cursor { x: int(0)?, top: int(4)?, bottom: int(8)? }),
         b'K' => Some(Event::Clipboard(String::from_utf8_lossy(body).into_owned())),
+        b'O' => Some(Event::Rotation(*body.first()? & 3)),
         _ => None,
     }
 }

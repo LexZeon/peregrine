@@ -2,12 +2,14 @@ package io.github.lexzeon.peregrine.ime;
 
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.hardware.display.DisplayManager;
 import android.inputmethodservice.InputMethodService;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Display;
 import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -33,7 +35,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *       {@code 'K'} 把安卓的剪贴板设成这段文字（UTF-8）；{@code 'k'} 问安卓的剪贴板里是什么（内容为空）。
  *   <li>安卓 → 主机：{@code 'F'} 输入框焦点（1 字节 0/1，再 4 字节 inputType）；
  *       {@code 'R'} 光标位置（3 个 4 字节整数：横坐标、上沿、下沿，屏幕像素）；
- *       {@code 'K'} 剪贴板里的文字：安卓里有人复制了文字时发给所有连着的主机，回答 {@code 'k'} 时只发给问的那个。
+ *       {@code 'K'} 剪贴板里的文字：安卓里有人复制了文字时发给所有连着的主机，回答 {@code 'k'} 时只发给问的那个；
+ *       {@code 'O'} 屏幕方向（1 字节：0、1、2、3 对应转了 0°、90°、180°、270°），连上时和转了以后发。
  * </ul>
  *
  * <p>剪贴板放在输入法里做，是因为安卓 10 起只有当前的默认输入法（和前台应用）能在后台读剪贴板。
@@ -58,6 +61,25 @@ public final class PeregrineIme extends InputMethodService {
     /** 主机刚设进剪贴板的文字：剪贴板随后报「变了」时认出是自己设的，不再发回去（不然两边来回传）。只在主线程用。 */
     private static String fromHost;
     private ClipboardManager clipboard;
+    private DisplayManager displays;
+    /** 主屏幕现在转了几个 90°；-1 是还不知道。主机据此把画面转正（安卓转屏时画面是侧着画进同一块屏的）。 */
+    private static volatile int rotation = -1;
+    private final DisplayManager.DisplayListener onDisplay = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {
+        }
+
+        @Override
+        public void onDisplayRemoved(int displayId) {
+        }
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            if (displayId == 0) {
+                updateRotation();
+            }
+        }
+    };
     private final ClipboardManager.OnPrimaryClipChangedListener onClip = new ClipboardManager.OnPrimaryClipChangedListener() {
         @Override
         public void onPrimaryClipChanged() {
@@ -84,6 +106,11 @@ public final class PeregrineIme extends InputMethodService {
         if (clipboard != null) {
             clipboard.addPrimaryClipChangedListener(onClip);
         }
+        displays = (DisplayManager) getSystemService("display");
+        if (displays != null) {
+            displays.registerDisplayListener(onDisplay, MAIN);
+            updateRotation();
+        }
         synchronized (LOCK) {
             if (!serving) {
                 serving = true;
@@ -103,6 +130,9 @@ public final class PeregrineIme extends InputMethodService {
     public void onDestroy() {
         if (clipboard != null) {
             clipboard.removePrimaryClipChangedListener(onClip);
+        }
+        if (displays != null) {
+            displays.unregisterDisplayListener(onDisplay);
         }
         if (current == this) {
             current = null;
@@ -221,8 +251,9 @@ public final class PeregrineIme extends InputMethodService {
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             CLIENTS.add(out);
-            // 新连上的一方先知道现在是不是在输入框里。
+            // 新连上的一方先知道现在是不是在输入框里（命令行连上后读的第一条就是它），再知道屏幕方向。
             sendFocus(out);
+            sendRotation(out);
             while (true) {
                 final int type = in.readUnsignedByte();
                 int length = in.readInt();
@@ -325,6 +356,38 @@ public final class PeregrineIme extends InputMethodService {
                 out.writeByte('K');
                 out.writeInt(length);
                 out.write(bytes, 0, length);
+                out.flush();
+            } catch (IOException e) {
+                CLIENTS.remove(out);
+            }
+        }
+    }
+
+    private void updateRotation() {
+        Display display = displays.getDisplay(0);
+        if (display == null) {
+            return;
+        }
+        int now = display.getRotation();
+        if (now == rotation) {
+            return;
+        }
+        rotation = now;
+        for (DataOutputStream out : CLIENTS) {
+            sendRotation(out);
+        }
+    }
+
+    private static void sendRotation(DataOutputStream out) {
+        int now = rotation;
+        if (now < 0) {
+            return;
+        }
+        synchronized (out) {
+            try {
+                out.writeByte('O');
+                out.writeInt(1);
+                out.writeByte(now);
                 out.flush();
             } catch (IOException e) {
                 CLIENTS.remove(out);

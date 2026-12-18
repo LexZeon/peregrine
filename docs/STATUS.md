@@ -79,6 +79,7 @@
       松手时才取，`drag_out.rs`），各系统都能「存到下载」
 - [x] 电脑和安卓共用剪贴板（文字）：经「用电脑的输入法」读写安卓的剪贴板，播放器对接 macOS 的剪贴板（`clipboard.rs`）；
       命令行 `peregrine clipboard`、MCP 的 `clipboard`
+- [x] 播放器跟着安卓转屏：输入法报告屏幕方向，画面转正、窗口变成竖的 / 横的，触摸坐标换回帧里；侧边栏「旋转」（⌘R）
 - [x] 播放器的启动器页面（快速启动 + 设置），按屏幕缩放自动定清晰度；安装脚本在 macOS「应用程序」里放 Peregrine.app、
       在 Windows 开始菜单里加快捷方式（图标由 `tools/make-icon` 生成）
 - [x] 网络：virtio-net + 用户态 NAT（DHCP、DNS、TCP、UDP、ping；不需要管理员权限）。安卓里显示为连着
