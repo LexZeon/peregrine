@@ -8,6 +8,7 @@
 //! - （可选）停掉把 logcat 写到串口的服务。它每 16 字节就让虚拟机陷出一次，
 //!   是空闲时陷出的最大来源；日志仍然可以随时用 `logcat` 命令通过 adb 取。
 //! - （有声卡时）让所有声音都真的放出来，见 [`AUDIO_PORTS`] 和 [`MEDIA_VOLUME`]。
+//! - （有内存气球时）加载它的驱动，安卓空出来的内存才会还给电脑，见 [`BALLOON_DRIVER`]。
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -33,7 +34,19 @@ pub struct Provision {
     pub input_method: bool,
     /// 有声卡：去掉音频服务里不出声的输出端口（[`AUDIO_PORTS`]），第一次开机把媒体音量开到最大（[`MEDIA_VOLUME`]）。
     pub sound: bool,
+    /// 有内存气球：加载驱动（[`BALLOON_DRIVER`]）。
+    pub balloon: bool,
 }
+
+/// 镜像里有 virtio-balloon 驱动，但它在 system_dlkm 里、不在开机自动加载的列表上，得自己 `insmod`。
+/// 加载以后驱动和设备谈好「空闲页上报」，之后安卓空出来的整块内存每隔两秒左右报给电脑（见
+/// `peregrine_vmm::virtio::balloon`）。早加载早还：开机时的临时内存（解压的 ramdisk 等）一放就报。
+/// 找不到驱动或者加载失败都不影响别的事。
+const BALLOON_DRIVER: &str = "\
+grep -q \"^virtio_balloon \" /proc/modules && exit 0; \
+for m in /system_dlkm/lib/modules/virtio_balloon.ko /vendor_dlkm/lib/modules/virtio_balloon.ko \
+/vendor/lib/modules/virtio_balloon.ko; do [ -f $m ] && { insmod $m || echo 加载内存气球驱动失败; exit 0; }; done; \
+echo 镜像里没有内存气球驱动";
 
 /// 镜像里的音频服务（AIDL 的参考实现）声明了 MMAP（`mmap_no_irq_out`）和压缩直通（`compressed_offload`）两个输出端口，
 /// 但这两种流在它那里是空壳：数据交给它就没了，不写声卡。游戏的声音引擎常用 AAudio 的低延迟模式，
@@ -70,6 +83,7 @@ impl Default for Provision {
             serial_logcat: true,
             input_method: true,
             sound: false,
+            balloon: false,
         }
     }
 }
@@ -111,6 +125,10 @@ impl Provision {
         if self.sound {
             steps.push(format!("su 0 sh -c '{AUDIO_PORTS}'"));
         }
+        if self.balloon {
+            // 放在最后、自己总是成功：前面的步骤失败时不做它也无妨，它失败也不该挡住别的。
+            steps.push(format!("su 0 sh -c '{BALLOON_DRIVER}'"));
+        }
         (!steps.is_empty()).then(|| steps.join(" && "))
     }
 
@@ -122,6 +140,9 @@ impl Provision {
         }
         if self.sound {
             parts.push("换好音频端口");
+        }
+        if self.balloon {
+            parts.push("加载内存气球驱动");
         }
         parts.join("、")
     }
@@ -245,6 +266,7 @@ mod tests {
             serial_logcat: false,
             input_method: true,
             sound: false,
+            balloon: false,
         };
         assert_eq!(
             all.script().unwrap(),
@@ -261,6 +283,10 @@ mod tests {
         // 整段放在单引号里，里面不能再有单引号。
         assert!(!AUDIO_PORTS.contains('\''));
         assert_eq!(sound.early_description(), "停掉串口 logcat、换好音频端口");
+        let balloon = Provision { balloon: true, ..sound };
+        assert!(balloon.early_script().unwrap().ends_with(&format!(" && su 0 sh -c '{BALLOON_DRIVER}'")));
+        assert!(!BALLOON_DRIVER.contains('\''));
+        assert_eq!(balloon.early_description(), "停掉串口 logcat、换好音频端口、加载内存气球驱动");
         let none = Provision {
             skip_lock_screen: false,
             stay_awake: false,
@@ -268,6 +294,7 @@ mod tests {
             serial_logcat: true,
             input_method: false,
             sound: false,
+            balloon: false,
         };
         assert_eq!(none.script(), None);
         assert_eq!(none.early_script(), None);

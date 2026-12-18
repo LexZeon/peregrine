@@ -49,6 +49,9 @@ const SLOT_NET_ETHERNET: u8 = 28;
 const SLOT_NET_WIFI: u8 = 29;
 /// 声卡。安卓里是唯一的一块，所以总是 0 号声卡，音频服务就认这个。
 const SLOT_SOUND: u8 = 30;
+/// 内存气球：只用来把安卓空出来的内存还给电脑（空闲页上报）。
+#[cfg(target_os = "macos")]
+const SLOT_BALLOON: u8 = 31;
 
 /// 各路控制台，下标就是 hvc 编号，编号和用途照官方启动器的约定（镜像里的硬件服务按编号打开它们）。
 ///
@@ -414,6 +417,16 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         (SLOT_VSOCK, Box::new(vsock_device)),
         (SLOT_RNG, Box::new(Rng::new())),
     ];
+    // Windows 上没实测过（开发暂停），先不加。
+    #[cfg(target_os = "macos")]
+    let balloon = {
+        let (device, stats) = peregrine_vmm::virtio::balloon::Balloon::new();
+        devices.push((SLOT_BALLOON, Box::new(device)));
+        Some(stats)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let balloon = None;
+    let has_balloon = balloon.is_some();
     if config.network {
         let nat = Nat::new(NatConfig { host_loopback: config.net_host_loopback, ..NatConfig::default() })
             .context("初始化用户态网络")?;
@@ -490,6 +503,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         gpu,
         audio: audio_name,
         boost: boost.clone(),
+        balloon,
     })
     .context("打开控制通道")?;
     control.write(&config.instance_dir).context("写 run.json")?;
@@ -502,6 +516,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         let mut provision = config.provision;
         provision.connect_wifi &= config.network;
         provision.sound = has_sound;
+        provision.balloon = has_balloon;
         provision::spawn(provision, Arc::downgrade(&machine), adb, stage).context("启动开机整备线程")?;
     }
 

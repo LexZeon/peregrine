@@ -292,6 +292,7 @@ impl VirtioPci {
                 (Some((_, len)), Some(base), Some(mapper)) => Some(SharedMemory { base, len, mapper: mapper.clone() }),
                 _ => None,
             },
+            mapper: self.mapper.clone(),
         });
         s.activated = true;
         self.ring_doorbells(s);

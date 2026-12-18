@@ -116,11 +116,41 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// 把一段内存换成全新的空白页，原来的页立刻还给系统（不再算在这个进程头上）。之后再碰时按需分配、
+    /// 照常记账，读到的是 0。`addr`、`len` 要按主机页对齐。
+    ///
+    /// # Safety
+    /// 这段内存此刻不能映射在虚拟机里（先用 [`crate::virtio::GuestMapper::unmap`] 拿掉，换完再映射回去）：
+    /// 虚拟机那边还指着原来的页，换了以后两边就不是同一块内存了。也不能有别的线程正在读写它。
+    pub unsafe fn replace_pages(&self, addr: u64, len: usize) -> Result<(), MemError> {
+        let ptr = self.ptr(addr, len)?;
+        let page = os::page_size();
+        if !(ptr as usize).is_multiple_of(page) || !len.is_multiple_of(page) {
+            return Err(MemError::OutOfBounds { addr, len });
+        }
+        os::replace(ptr, len).map_err(|_| MemError::OutOfBounds { addr, len })
+    }
+
     pub fn fill(&self, addr: u64, len: usize, byte: u8) -> Result<(), MemError> {
         let dst = self.ptr(addr, len)?;
         unsafe { std::ptr::write_bytes(dst, byte, len) };
         Ok(())
     }
+}
+
+/// 本进程现在算多少内存（活动监视器「内存」一栏的那个数，含压缩、换出的部分），字节。只有 macOS 有。
+pub fn process_footprint() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY：缓冲区就是 rusage_info_v2，内核按 flavor 填。
+        let ret = unsafe {
+            libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V2, (&raw mut info).cast())
+        };
+        (ret == 0).then_some(info.ri_phys_footprint)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 #[cfg(unix)]
@@ -149,6 +179,23 @@ mod os {
     pub unsafe fn free(ptr: *mut u8, len: usize) {
         libc::munmap(ptr.cast(), len);
     }
+
+    /// 在原地址上建一块新的匿名映射：旧映射连同它的页一起丢掉。macOS 上 `madvise` 动不了已经映射给
+    /// Hypervisor.framework 的页（实测 `MADV_FREE_REUSABLE`、`MADV_FREE` 都不起作用），这样才真正还得掉。
+    pub unsafe fn replace(ptr: *mut u8, len: usize) -> std::io::Result<()> {
+        let p = libc::mmap(
+            ptr.cast(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED,
+            -1,
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -173,6 +220,11 @@ mod os {
 
     pub unsafe fn free(ptr: *mut u8, _len: usize) {
         VirtualFree(ptr.cast(), 0, MEM_RELEASE);
+    }
+
+    /// 还没用到（Windows 上不加内存气球）。
+    pub unsafe fn replace(_ptr: *mut u8, _len: usize) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -200,5 +252,33 @@ mod tests {
         assert!(mem.ptr(mem.end() - 1, 1).is_ok());
         assert!(mem.ptr(mem.end(), 0).is_ok());
         assert!(mem.ptr(u64::MAX, 2).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn footprint() -> u64 {
+        process_footprint().unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replaced_pages_stop_counting_and_count_again_when_used() {
+        const SIZE: usize = 256 << 20;
+        let mem = GuestMemory::new(0x4000_0000, SIZE).unwrap();
+        let before = footprint();
+        mem.fill(0x4000_0000, SIZE, 0x5a).unwrap();
+        let used = footprint();
+        assert!(used >= before + SIZE as u64 * 9 / 10, "写满之后应该多出约 256 MiB：{before} → {used}");
+        unsafe { mem.replace_pages(0x4000_0000 + (64 << 20), 128 << 20).unwrap() };
+        let freed = footprint();
+        assert!(freed + (120 << 20) <= used, "换掉 128 MiB 以后应该少这么多：{used} → {freed}");
+        let mut byte = [0u8];
+        mem.read(0x4000_0000 + (64 << 20) + 4097, &mut byte).unwrap();
+        assert_eq!(byte[0], 0, "换上的是空白页");
+        mem.read(0x4000_0000 + (64 << 20) - 1, &mut byte).unwrap();
+        assert_eq!(byte[0], 0x5a, "旁边的不动");
+        mem.fill(0x4000_0000, SIZE, 0x11).unwrap();
+        let again = footprint();
+        assert!(again >= freed + (120 << 20), "再用的时候照常算：{freed} → {again}");
+        assert!(unsafe { mem.replace_pages(0x4000_0000 + 1, 16384) }.is_err(), "没对齐的不换");
     }
 }

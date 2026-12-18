@@ -114,6 +114,15 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 新实例的用户数据盘（`/data`）默认 64 GiB，`--data-size <GiB>` 可以改，只在第一次创建实例时生效；盘是稀疏文件，
 用多少占多少。大型游戏（比如绝区零）装好后还要在游戏里下载几十 GB 资源，内存也建议给 `--mem 8192`。
 
+内存回收（只在 macOS 上，`virtio/balloon.rs`）：虚拟机有一块只用「空闲页上报」的内存气球（PCI 31 号槽），开机早期整备
+`insmod` 镜像里的 `virtio_balloon.ko`（`provision.rs` 的 `BALLOON_DRIVER`，它不在自动加载的列表上）。安卓内核每攒够空闲的
+4 MiB 整块就报上来（约 2 秒一批，每批最多 32 块），这边把这段先从虚拟机里拿掉（`hv_vm_unmap`）、用 `mmap(MAP_FIXED)` 换成
+空白页（原来的页当场还给系统）、再映射回去，一块约 24 微秒。不能只 `madvise`：被客户机碰过的、映射给 Hypervisor.framework
+的页，`MADV_FREE_REUSABLE` 和 `MADV_FREE` 都不起作用（实测占用一点不变）。实测安卓 6 GB、占满 4 GB 再释放，约 20 秒内
+进程占用从 7.7 GB 回到 4.4 GB；开机后几秒就还掉 1 GB 多开机时的临时内存。安卓里碎成小块的空闲内存不报（Linux 只报
+4 MiB 整块，和 Cuttlefish 官方的 crosvm 一样）。`info` 的 `memory`：`footprint_mb` 是进程现在占的（活动监视器里那个数），
+`balloon.returned_mb` 是累计还了多少（同一块用完再空出来会再还）。Windows 上没加（没实测过）。
+
 它会一直运行到虚拟机关机。另开一个终端（或把上面那条放到后台）操作它，
 `--instance` 也可以用环境变量 `PEREGRINE_INSTANCE` 给：
 

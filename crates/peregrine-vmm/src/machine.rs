@@ -404,8 +404,8 @@ impl Machine {
         bus.insert(layout::RTC_BASE, layout::RTC_SIZE, Arc::new(Pl031::new()))?;
 
         let doorbells = doorbells_for(&vm);
-        let mapper: Option<Arc<dyn GuestMapper>> =
-            has_mmio64.then(|| Arc::new(VmMapper(Arc::downgrade(&vm))) as Arc<dyn GuestMapper>);
+        // 共享内存区要 64 位窗口才有地方放；内存气球换页不需要，总是给。
+        let mapper: Option<Arc<dyn GuestMapper>> = Some(Arc::new(VmMapper(Arc::downgrade(&vm))));
         let mut slots = Vec::new();
         let mut pci_host = None;
         for (VirtioConfig { device, .. }, pci_slot) in cfg.virtio.into_iter().zip(pci_slots) {
@@ -632,6 +632,11 @@ impl GuestMapper for VmMapper {
     fn unmap(&self, gpa: u64, len: usize) -> Result<(), String> {
         let vm = self.0.upgrade().ok_or("虚拟机已经关了")?;
         vm.unmap_memory(gpa, len).map_err(|e| e.to_string())
+    }
+
+    unsafe fn map_ram(&self, gpa: u64, host: *mut u8, len: usize) -> Result<(), String> {
+        let vm = self.0.upgrade().ok_or("虚拟机已经关了")?;
+        vm.map_memory(gpa, host, len, MemPerm::RWX).map_err(|e| e.to_string())
     }
 
     fn granule(&self) -> u64 {

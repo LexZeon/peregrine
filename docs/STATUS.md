@@ -43,7 +43,7 @@
 | crate | 内容 |
 |---|---|
 | `peregrine-hv` | 虚拟化后端抽象：HVF（macOS）、WHPX（Windows ARM64 / x64） |
-| `peregrine-vmm` | 机器模型：客户机内存、总线、PL011 / PL031、PCI 主桥、virtio（mmio 与 pci 两种传输；blk、console、rng、gpu、input、vsock、snd）、磁盘后端（稀疏镜像、写时复制、GPT 组合盘）、arm64 启动（设备树、内核加载、PSCI） |
+| `peregrine-vmm` | 机器模型：客户机内存、总线、PL011 / PL031、PCI 主桥、virtio（mmio 与 pci 两种传输；blk、console、rng、gpu、input、vsock、snd、balloon）、磁盘后端（稀疏镜像、写时复制、GPT 组合盘）、arm64 启动（设备树、内核加载、PSCI） |
 | `peregrine-image` | 认识 Cuttlefish 镜像：拼 initrd、bootconfig、内核命令行和系统盘 |
 | `peregrine-runtime` | 把上面这些拼成一台安卓虚拟机（设备插在哪、各路控制台、传感器），命令行和播放器共用 |
 | `peregrine-adb` | 内置的 adb 客户端（shell、装包、推拉文件） |
@@ -79,6 +79,8 @@
       松手时才取，`drag_out.rs`），各系统都能「存到下载」
 - [x] 电脑和安卓共用剪贴板（文字）：经「用电脑的输入法」读写安卓的剪贴板，播放器对接 macOS 的剪贴板（`clipboard.rs`）；
       命令行 `peregrine clipboard`、MCP 的 `clipboard`
+- [x] 内存气球（空闲页上报，只在 macOS 上）：安卓空出来的 4 MiB 整块换成空白页还给电脑；安卓 6 GB、占满 4 GB
+      再释放，约 20 秒内进程占用从 7.7 GB 回到 4.4 GB。`info` 的 `memory` 里看占用和累计还了多少
 - [x] 播放器跟着安卓转屏：输入法报告屏幕方向，画面转正、窗口变成竖的 / 横的，触摸坐标换回帧里；侧边栏「旋转」（⌘R）
 - [x] 播放器的启动器页面（快速启动 + 设置），按屏幕缩放自动定清晰度；安装脚本在 macOS「应用程序」里放 Peregrine.app、
       在 Windows 开始菜单里加快捷方式（图标由 `tools/make-icon` 生成）
@@ -125,8 +127,6 @@
       32 位 ARM 代码；只有 32 位版本的老应用（谷歌商店 2019 年起要求 64 位）安装时会提示装不了，要支持得做 32→64 位的指令翻译
 
 还没做的：
-
-- [ ] 内存气球（空闲页回报）：安卓用过又释放的内存现在不还给电脑，见 [research/gpu.md](research/gpu.md) 的「绝区零建模闪黑」
 
 - [ ] Windows x64 上的 GPU 加速实测（库照样能构建，但 x64 上安卓还起不来）
 - [ ] 蓝牙、电话、定位、摄像头、麦克风的主机侧

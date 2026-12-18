@@ -1,5 +1,6 @@
 //! virtio 设备框架：传输层（MMIO、PCI）、virtqueue、以及各个设备。
 
+pub mod balloon;
 pub mod blk;
 pub mod console;
 pub mod edid;
@@ -28,6 +29,7 @@ pub mod device_type {
     pub const BLOCK: u32 = 2;
     pub const CONSOLE: u32 = 3;
     pub const RNG: u32 = 4;
+    pub const BALLOON: u32 = 5;
     pub const GPU: u32 = 16;
     pub const INPUT: u32 = 18;
     pub const VSOCK: u32 = 19;
@@ -185,6 +187,8 @@ pub struct Activation {
     pub features: u64,
     /// 设备声明了共享内存区（[`VirtioDevice::shared_memory`]）、传输层也支持时才有。
     pub shm: Option<SharedMemory>,
+    /// 改客户机内存映射用（内存气球换页）。传输层拿得到时才有。
+    pub mapper: Option<std::sync::Arc<dyn GuestMapper>>,
 }
 
 /// virtio 共享内存区（virtio 1.2 §2.10）：客户机物理地址空间里的一段，设备往里映射主机内存，
@@ -204,6 +208,13 @@ pub trait GuestMapper: Send + Sync {
     /// 在 [`GuestMapper::unmap`] 之前这段主机内存必须一直有效。
     unsafe fn map(&self, gpa: u64, host: *mut u8, len: usize) -> Result<(), String>;
     fn unmap(&self, gpa: u64, len: usize) -> Result<(), String>;
+    /// 把客户机内存里被 [`GuestMapper::unmap`] 拿掉的一段映射回去（可读写可执行，和开机时一样）。
+    ///
+    /// # Safety
+    /// 同 [`GuestMapper::map`]。
+    unsafe fn map_ram(&self, _gpa: u64, _host: *mut u8, _len: usize) -> Result<(), String> {
+        Err("不支持".into())
+    }
     /// 映射的粒度：`gpa`、`host`、`len` 都要按它对齐（Apple Silicon 上是 16 KiB）。
     fn granule(&self) -> u64;
 }

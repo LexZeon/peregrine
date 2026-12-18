@@ -262,6 +262,22 @@ mod server {
         /// 声音的去向（`"off"`、`"speaker"`、`"silent"`、`"wav"`）。
         pub audio: &'static str,
         pub boost: Arc<peregrine_hv::HostBoost>,
+        /// 内存气球（空闲页上报）的计数；没有这个设备时是 `None`。
+        pub balloon: Option<Arc<peregrine_vmm::virtio::balloon::BalloonStats>>,
+    }
+
+    /// `info` 的 `memory`：进程占了多少，安卓一共还回来多少（累计，都是 MiB）。
+    fn memory(t: &Targets) -> serde_json::Value {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mb = |bytes: u64| bytes >> 20;
+        json!({
+            "footprint_mb": peregrine_vmm::mem::process_footprint().map(mb),
+            "balloon": t.balloon.as_ref().map(|b| json!({
+                "returned_mb": mb(b.returned.load(Relaxed)),
+                "reports": b.reports.load(Relaxed),
+                "failed_mb": mb(b.failed.load(Relaxed)),
+            })),
+        })
     }
 
     /// 开始监听。返回的 [`RunInfo`] 由调用方写进实例目录。
@@ -394,6 +410,7 @@ mod server {
                         "exits": exits,
                         "handler_ns": handler_ns,
                         "blk": blk,
+                        "memory": memory(t),
                     }),
                     Vec::new(),
                 ))

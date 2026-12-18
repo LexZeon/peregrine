@@ -161,9 +161,9 @@ ANGLE 在分块渲染的显卡（Apple 的就是）上模拟 `GL_EXT_multisample
 
 下次用户再看到闪黑，先在 `player.log` 里找同一时间有没有「电脑内存紧张」「往硬盘换页」或 `[mvk-error]`。
 
-还可以做的：virtio-balloon 的空闲页回报（`VIRTIO_BALLOON_F_REPORTING`）。客户机内核有 `CONFIG_PAGE_REPORTING=y`、
-`CONFIG_VIRTIO_BALLOON=m`，空闲页还给主机后，虚拟机占的内存就跟着安卓实际用的走，而不是停在最高点。要先确认镜像里的
-`virtio_balloon.ko` 开机时会加载。
+后来做了（2026-12-18）：virtio-balloon 的空闲页上报（`VIRTIO_BALLOON_F_REPORTING`，`virtio/balloon.rs`）。镜像里的
+`virtio_balloon.ko` 开机时不会自己加载，由开机整备 `insmod`。空闲页还给主机后，虚拟机占的内存跟着安卓实际用的走，
+不再停在最高点：安卓 6 GB、占满 4 GB 再释放，约 20 秒内进程占用从 7.7 GB 回到 4.4 GB。做法和坑见 AGENTS.md「内存回收」。
 
 **后来找到的真正原因：MoltenVK 的「快速数学」。** 上面的改动之后，用户按 8 GB 开机，Mac 可用内存 72% 到 85%、没有换页，
 绝区零里角色的脸照样满是黑色和亮黄的噪点（用户截图：头发、衣服正常，只有脸部皮肤），连拍几张噪点位置每帧都不一样。
@@ -328,7 +328,6 @@ gfxstream 的 `vulkan.ranchu.so`，bootconfig 改成 `hardware.vulkan=ranchu`、
 - **Windows x64**：库照样能编，但 x64 上安卓还起不来，没法实测。AMD、Intel 显卡的 Vulkan 驱动也还没测过。
 - **Windows 打包**：和 macOS 一样，以后发版时放预编译的 DLL，就不用在用户机器上下载编译器了。
 - **游戏实测**：Vulkan 帧率测试、真实游戏；设备复位、渲染器出错时的恢复。
-- **内存气球**：空闲页回报，见「绝区零建模闪黑」一节。
 
 ## 调研时记下的（2026-12）
 

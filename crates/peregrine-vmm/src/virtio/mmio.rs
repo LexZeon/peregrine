@@ -70,6 +70,7 @@ pub struct VirtioMmio {
     mem: GuestMemory,
     device_type: u32,
     queue_max: Vec<u16>,
+    mapper: Option<std::sync::Arc<dyn super::GuestMapper>>,
 }
 
 impl VirtioMmio {
@@ -93,7 +94,14 @@ impl VirtioMmio {
                 activated: false,
             }),
             queue_max,
+            mapper: None,
         }
+    }
+
+    /// 让设备能改客户机内存的映射（见 [`super::Activation::mapper`]）。
+    pub fn with_mapper(mut self, mapper: Option<std::sync::Arc<dyn super::GuestMapper>>) -> VirtioMmio {
+        self.mapper = mapper;
+        self
     }
 
     fn reset(&self, s: &mut State) {
@@ -124,6 +132,7 @@ impl VirtioMmio {
             features: s.driver_features,
             // virtio-mmio 也能描述共享内存区，但我们只在 PCI 上实现（BAR 才放得下几个 GiB）。
             shm: None,
+            mapper: self.mapper.clone(),
         });
         s.activated = true;
     }
