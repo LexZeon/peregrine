@@ -330,6 +330,22 @@ fn userdata_size(params: &BootParams) -> u64 {
     }
 }
 
+/// 镜像目录里缺了哪些 [`plan`] 必须要的文件（按 [`Userdata::Blank`]，也就是默认的用法）。
+///
+/// 只看文件在不在，不打开、不解析，启动器每次打开都能调用。和 [`plan`]、组盘用的是同一张表，
+/// 这里说齐了，启动时就不会再因为缺文件失败；文件坏了的话仍要到启动时才知道。
+pub fn missing_files(image_dir: &Path) -> Vec<&'static str> {
+    required_files().filter(|file| !image_dir.join(file).is_file()).collect()
+}
+
+/// 镜像目录里必须有的文件（按 [`Userdata::Blank`]）。
+pub fn required_files() -> impl Iterator<Item = &'static str> {
+    SLOTTED.iter().filter(|&&(_, _, required)| required).map(|&(_, file, _)| file).chain([SUPER_IMAGE])
+}
+
+/// 系统分区（`system`、`vendor`、`product`……）都在这一个动态分区镜像里。
+const SUPER_IMAGE: &str = "super.img";
+
 fn require(images: &Path, name: &str) -> Result<PathBuf> {
     let path = images.join(name);
     if path.is_file() {
@@ -360,7 +376,7 @@ fn assemble_disk(images: &Path, instance: &Path, params: &BootParams) -> Result<
 
     // super 是 sparse 格式发布的，而且系统会往里写（remount、virtual A/B 的快照），
     // 所以只读地展开它，上面套一层写时复制，镜像文件本身永远不动。
-    let super_image = require(images, "super.img")?;
+    let super_image = require(images, SUPER_IMAGE)?;
     parts.push(Partition::new("super", overlay(images, &super_image, &instance.join("super.cow"))?));
 
     let userdata: Arc<dyn Disk> = match params.userdata {
@@ -704,11 +720,24 @@ mod tests {
         bad.set_bootconfig("not a key", "1");
         assert!(matches!(run(&bad), Err(Error::BootConfig(_))));
 
+        // 可有可无的（init_boot、vbmeta_system）不算缺。
+        std::fs::remove_file(images.dir.path().join("vbmeta_system.img")).unwrap();
+        assert!(missing_files(images.dir.path()).is_empty());
+        let mut removed = Vec::new();
         for name in ["super.img", "vbmeta.img", "vendor_boot.img", "boot.img"] {
             std::fs::remove_file(images.dir.path().join(name)).unwrap();
+            removed.push(name);
+            // 启动前的检查和真正启动时要的是同一套文件。
+            let mut missing = missing_files(images.dir.path());
+            missing.sort_unstable();
+            let mut want = removed.clone();
+            want.sort_unstable();
+            assert_eq!(missing, want);
             let Err(Error::MissingImage(path)) = run(&params()) else { panic!("缺 {name} 时应当报 MissingImage") };
             assert!(path.ends_with(name));
         }
+        // 缺文件时不往实例目录里写任何东西：补齐镜像后直接重试就行。
+        assert_eq!(std::fs::read_dir(instance.path()).map_or(0, |dir| dir.count()), 0);
     }
 
     #[test]

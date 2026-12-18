@@ -111,7 +111,7 @@ pub enum Ctl {
     },
     /// 把本机的文件传到安卓里
     Push { local: PathBuf, remote: String },
-    /// 把安卓里的文件取回本机
+    /// 把安卓里的文件取回本机（本机路径是已有的文件夹时放进去；取回失败时本机原来的同名文件不动）
     Pull { remote: String, local: PathBuf },
 }
 
@@ -250,8 +250,7 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             println!("{} → {remote}（{bytes} 字节）", local.display());
         }
         Ctl::Pull { remote, local } => {
-            let mut file = std::fs::File::create(&local).with_context(|| format!("创建 {}", local.display()))?;
-            let bytes = target.adb(Duration::from_secs(5))?.pull(&remote, &mut file)?;
+            let (bytes, local) = pull_file(&target, &remote, &local)?;
             println!("{remote} → {}（{bytes} 字节）", local.display());
         }
     }
@@ -321,12 +320,32 @@ fn wait_boot(target: &Target, timeout: Duration, network: bool) -> Result<i32> {
     }
 }
 
+/// 把安卓里的 `remote` 取回到本机的 `local`（`pull` 命令和 MCP 的 `pull_file` 共用）。`local` 是已有的目录时
+/// 放进这个目录、用安卓里的文件名。取回失败时本机原来的同名文件不动。返回字节数和实际存到哪。
+pub(crate) fn pull_file(target: &Target, remote: &str, local: &Path) -> Result<(u64, PathBuf)> {
+    let local = if local.is_dir() {
+        let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        if name.is_empty() {
+            bail!("{remote} 不是文件路径");
+        }
+        local.join(name)
+    } else {
+        local.to_path_buf()
+    };
+    let bytes = target
+        .adb(Duration::from_secs(5))?
+        .pull_to_file(remote, &local)
+        .with_context(|| format!("取回 {remote} 到 {}", local.display()))?;
+    Ok((bytes, local))
+}
+
 /// 「12.3 MiB」或「3 个 APK、1 个数据包，812.0 MiB」。
 pub fn describe_installed(done: &peregrine_adb::package::Installed) -> String {
     let size = format!("{:.1} MiB", done.bytes as f64 / 1048576.0);
     match (done.apks, done.obbs) {
         (1, 0) => size,
         (apks, 0) => format!("{apks} 个 APK，{size}"),
-        (apks, obbs) => format!("{apks} 个 APK、{obbs} 个数据包，{size}"),
+        (apks, obbs) if done.reused == 0 => format!("{apks} 个 APK、{obbs} 个数据包，{size}"),
+        (apks, obbs) => format!("{apks} 个 APK、{obbs} 个数据包（{} 个本来就放好了，没再传），{size}", done.reused),
     }
 }

@@ -9,6 +9,7 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
+use peregrine_runtime::paths::{check_image, ImageCheck};
 
 /// 实际启动验证过的那一版。换别的版本可能要调 bootconfig（各版本的硬件服务不一样）。
 const VERIFIED_BUILD: &str = "17174557";
@@ -45,6 +46,26 @@ fn image_url(product: &str, build: &str) -> String {
     format!("https://ci.android.com/builds/submitted/{build}/{product}-userdebug/latest/raw/{product}-img-{build}.zip")
 }
 
+/// 启动前确认镜像目录 `image` 里启动要的文件都在，不在就说缺什么、怎么补。
+pub fn ensure_ready(image: &Path) -> Result<()> {
+    let fetch = match default_dest() {
+        Ok(default) if default == image => "peregrine image fetch".to_string(),
+        _ => format!("peregrine image fetch --dest {}", image.display()),
+    };
+    match check_image(image) {
+        ImageCheck::Ready => Ok(()),
+        ImageCheck::Absent => bail!(
+            "{} 里没有安卓系统镜像。\n先运行 {fetch} 下载（约 1.3 GB），或者用 --image 指向已经解压好的镜像目录。",
+            image.display()
+        ),
+        ImageCheck::Incomplete(missing) => bail!(
+            "{} 里的安卓系统镜像不全，缺 {}（可能解压到一半，或者拷漏了）。\n运行 {fetch} 重新下载补齐，或者用 --image 指向完整的镜像目录。",
+            image.display(),
+            missing.join("、")
+        ),
+    }
+}
+
 fn default_dest() -> Result<PathBuf> {
     peregrine_runtime::paths::default_image_dir().context("找不到主目录，请用 --dest 指明目录")
 }
@@ -62,7 +83,8 @@ fn fetch(build: &str, dest: &Path, force: bool) -> Result<()> {
     if !build.bytes().all(|b| b.is_ascii_digit()) || build.is_empty() {
         bail!("构建号应该是一串数字，例如 {VERIFIED_BUILD}");
     }
-    if dest.join("boot.img").is_file() && dest.join("super.img").is_file() && !force {
+    // 不全的（解压到一半、拷漏了）照样重新下载，解压时覆盖。
+    if check_image(dest) == ImageCheck::Ready && !force {
         println!("{} 里已经有镜像了（要重新下载请加 --force）", dest.display());
         return Ok(());
     }
@@ -85,10 +107,9 @@ fn fetch(build: &str, dest: &Path, force: bool) -> Result<()> {
     } else {
         run_tool(Command::new("unzip").arg("-o").arg("-q").arg(&zip).arg("-d").arg(dest), "解压")?;
     }
-    for required in ["boot.img", "vendor_boot.img", "super.img"] {
-        if !dest.join(required).is_file() {
-            bail!("解压出来的内容里没有 {required}，这个构建的镜像包可能不是预期的格式");
-        }
+    let missing = peregrine_runtime::paths::missing_image_files(dest);
+    if !missing.is_empty() {
+        bail!("解压出来的内容里没有 {}，这个构建的镜像包可能不是预期的格式", missing.join("、"));
     }
     std::fs::remove_file(&zip).ok();
     let note = format!("{{\n  \"product\": \"{product}\",\n  \"build\": \"{build}\",\n  \"source\": \"{url}\"\n}}\n");

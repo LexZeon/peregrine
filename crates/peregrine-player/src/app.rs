@@ -202,17 +202,8 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
             peregrine_runtime::paths::default_instance_dir().context("找不到主目录，请用 --instance 指明数据目录")?
         }
     };
-    if !image.join("boot.img").is_file() {
-        let image = image.display();
-        bail!(t!(
-            format!(
-                "{image} 里没有安卓系统镜像。\n先运行 peregrine image fetch 下载（约 1.3 GB），或者用 --image 指向已经解压好的镜像目录。"
-            ),
-            format!(
-                "There is no Android system image in {image}.\nRun peregrine image fetch to download it (about 1.3 GB), \
-                 or point --image at an unpacked image folder."
-            )
-        ));
+    if let Some(why) = crate::launcher::image_problem(&image, false) {
+        bail!(why);
     }
     let mut config = peregrine_runtime::AndroidConfig::new(&image, &instance);
     config.cpus = args.cpus.unwrap_or_else(peregrine_runtime::default_cpus);

@@ -243,31 +243,71 @@ pub fn percent(fraction: f32) -> u32 {
 
 /// 见模块说明。丢掉时后台线程做完手上的这个文件后退出。
 pub struct Dropper {
-    tx: mpsc::Sender<PathBuf>,
+    /// 后台线程没建起来时是 `None`。
+    tx: Option<mpsc::Sender<PathBuf>>,
     pending: Arc<AtomicUsize>,
+    /// 和后台线程共用：线程没建起来、已经退出时，拖进来的文件在这里直接报失败。
+    report: Report,
 }
+
+/// 窗口给的报告函数。加锁是为了能在窗口线程和后台线程之间共用（报告函数本身不一定能跨线程共享）。
+type Report = Arc<std::sync::Mutex<Box<dyn Fn(Status) + Send>>>;
 
 impl Dropper {
     pub fn start(adb: SocketAddr, report: impl Fn(Status) + Send + 'static) -> Dropper {
-        let (tx, rx) = mpsc::channel();
-        let pending = Arc::new(AtomicUsize::new(0));
-        let counter = pending.clone();
-        let reporter = Reporter { pending: counter, report: Box::new(report) };
-        let spawned = std::thread::Builder::new()
-            .name("drop".into())
-            .spawn(move || Worker { addr: adb, adb: None, reporter }.run(rx));
-        if let Err(e) = spawned {
-            log::warn!("拖入文件的后台线程没建起来：{e}");
-        }
-        Dropper { tx, pending }
+        Self::start_with(report, move |rx, reporter| Worker { addr: adb, adb: None, reporter }.run(rx))
     }
 
+    /// `work` 在后台线程里处理拖进来的文件（测试时换成假的）。
+    fn start_with(
+        report: impl Fn(Status) + Send + 'static,
+        work: impl FnOnce(mpsc::Receiver<PathBuf>, Reporter) + Send + 'static,
+    ) -> Dropper {
+        let (tx, rx) = mpsc::channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let report: Report = Arc::new(std::sync::Mutex::new(Box::new(report)));
+        let reporter = Reporter { pending: pending.clone(), report: report.clone() };
+        let spawned = std::thread::Builder::new().name("drop".into()).spawn(move || work(rx, reporter));
+        let tx = match spawned {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                log::error!("拖入文件的后台线程没建起来：{e}");
+                None
+            }
+        };
+        Dropper { tx, pending, report }
+    }
+
+    /// 交给后台线程。交不出去（线程没建起来、已经退出）时马上报一个失败，不让拖进来的文件没有下文。
     pub fn drop_file(&self, path: PathBuf) {
         self.pending.fetch_add(1, Ordering::AcqRel);
-        if self.tx.send(path).is_err() {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
-        }
+        let Some(path) = (match &self.tx {
+            Some(tx) => tx.send(path).err().map(|e| e.0),
+            None => Some(path),
+        }) else {
+            return;
+        };
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        log::error!("拖入的 {}：后台线程不在了，没处理", path.display());
+        // 只给文件名：卡片可能被截图分享出去，不带电脑上的目录。
+        let done = Done {
+            ok: false,
+            headline: t!("没处理", "Not handled").into(),
+            name: file_name(&path),
+            note: t!(
+                "处理拖入文件的后台线程不在了，重新打开播放器再试（详情在 player.log）",
+                "the background worker for dropped files isn't running; reopen the player and try again (details in player.log)"
+            )
+            .into(),
+        };
+        call(&self.report, Status::Done(done));
     }
+}
+
+fn call(report: &Report, status: Status) {
+    // 报告函数 panic 过也照样用：里面只是往窗口发个事件。
+    let report = report.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    report(status);
 }
 
 struct Worker {
@@ -280,13 +320,17 @@ struct Worker {
 struct Reporter {
     /// 还没做完的文件数（包括手上这个）。
     pending: Arc<AtomicUsize>,
-    report: Box<dyn Fn(Status) + Send>,
+    report: Report,
 }
 
 impl Reporter {
     fn busy(&self, doing: &'static str, package: bool, name: &str, size: u64, fraction: Option<f32>) {
         let queued = self.pending.load(Ordering::Acquire).saturating_sub(1);
-        (self.report)(Status::Busy(Busy { doing, package, name: name.to_string(), size, fraction, queued }));
+        self.report(Status::Busy(Busy { doing, package, name: name.to_string(), size, fraction, queued }));
+    }
+
+    fn report(&self, status: Status) {
+        call(&self.report, status);
     }
 }
 
@@ -332,7 +376,7 @@ impl Worker {
                     ..Done::default()
                 },
             };
-            (self.reporter.report)(Status::Done(summary));
+            self.reporter.report(Status::Done(summary));
             batch = Batch::default();
         }
     }
@@ -369,7 +413,7 @@ impl Worker {
             Action::Push { dir, replace } => self.push(&mut file, size, mtime, name, &dir, replace),
             Action::Unsupported(_) => unreachable!(),
         };
-        if result.is_err() {
+        if !result.as_ref().is_ok_and(|done| done.ok) {
             // 连接可能已经坏了（比如虚拟机重启），下一个文件重新连。
             self.adb = None;
         }
@@ -426,13 +470,33 @@ impl Worker {
                 reporter.busy(installing(), true, name, size, Some(done as f32 / total as f32));
             }
         };
-        let installed = package::install_file(adb, path, INSTALL_OPTIONS, &mut progress).map_err(|e| match e {
-            peregrine_adb::Error::InstallFailed(reply) => explain_install_failure(&reply),
-            other => other.to_string(),
-        })?;
-        let obbs = match installed.obbs {
-            0 => String::new(),
-            n => t!(format!("，{n} 个数据包已放好"), format!(", {n} data packs in place")),
+        let installed = match package::install_file(adb, path, INSTALL_OPTIONS, &mut progress) {
+            Ok(installed) => installed,
+            // 应用装上了，只是数据包没放全：不能说「没装上」，要说清楚再拖一次会补上。
+            Err(peregrine_adb::Error::ObbIncomplete { placed, total, file, cause }) => {
+                return Ok(Done {
+                    ok: false,
+                    headline: t!("已安装，但数据包没放全", "Installed, but game data incomplete").into(),
+                    name: name.into(),
+                    note: t!(
+                        format!("{placed} / {total} 个放好了，{file} 没放好（{cause}）。再拖一次同一个文件会补上，已经放好的不再传"),
+                        format!(
+                            "{placed} of {total} in place, {file} failed ({cause}). Drop the same file again to finish; \
+                             what's already in place won't be copied again"
+                        )
+                    ),
+                })
+            }
+            Err(peregrine_adb::Error::InstallFailed(reply)) => return Err(explain_install_failure(&reply)),
+            Err(other) => return Err(other.to_string()),
+        };
+        let obbs = match (installed.obbs, installed.reused) {
+            (0, _) => String::new(),
+            (n, 0) => t!(format!("，{n} 个数据包已放好"), format!(", {n} data packs in place")),
+            (n, r) => t!(
+                format!("，{n} 个数据包已放好（{r} 个本来就在，没再传）"),
+                format!(", {n} data packs in place ({r} were already there)")
+            ),
         };
         Ok(Done {
             ok: true,
@@ -626,6 +690,43 @@ mod tests {
         assert_eq!(short.chars().count(), 30);
         assert!(short.starts_with("com.HoYoverse.Nap_3") && short.ends_with("r.com.apkm"), "{short}");
         assert_eq!(shorten("绝区零国际服安装包最新版本", 7), "绝区零国…版本");
+    }
+
+    #[test]
+    fn every_drop_gets_an_outcome_even_when_the_worker_is_gone() {
+        // 后台线程一启动就退出（相当于线程没了）：之后每个拖进来的文件都马上有失败的结果，计数归零。
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let dropper = Dropper::start_with(
+            move |status| sink.lock().unwrap().push(status),
+            move |rx, _reporter| {
+                drop(rx);
+                ready_tx.send(()).unwrap();
+            },
+        );
+        ready_rx.recv().unwrap();
+        dropper.drop_file(PathBuf::from("/某个用户/的目录/game.apk"));
+        dropper.drop_file(PathBuf::from("/某个用户/的目录/照片.png"));
+        assert_eq!(dropper.pending.load(Ordering::Acquire), 0);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for (status, name) in seen.iter().zip(["game.apk", "照片.png"]) {
+            let Status::Done(done) = status else { panic!("应该是结果：{status:?}") };
+            assert!(!done.ok);
+            assert_eq!(done.name, name);
+            // 卡片上不出现电脑上的目录。
+            assert!(!status.text().contains("某个用户"), "{}", status.text());
+        }
+
+        // 线程根本没建起来时也一样（tx 是 None）。
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let report: Report = Arc::new(std::sync::Mutex::new(Box::new(move |s| sink.lock().unwrap().push(s))));
+        let dropper = Dropper { tx: None, pending: Arc::new(AtomicUsize::new(0)), report };
+        dropper.drop_file(PathBuf::from("a.txt"));
+        assert_eq!(dropper.pending.load(Ordering::Acquire), 0);
+        assert!(matches!(&seen.lock().unwrap()[..], [Status::Done(Done { ok: false, .. })]));
     }
 
     #[test]

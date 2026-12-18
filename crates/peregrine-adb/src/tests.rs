@@ -15,6 +15,10 @@ const FAKE_MAX_PAYLOAD: usize = 256 << 10;
 #[derive(Default)]
 struct Seen {
     files: HashMap<String, (u32, Vec<u8>)>,
+    /// 推上来的文件的修改时间（DONE 里带的）。
+    mtimes: HashMap<String, u32>,
+    /// 内容以 `flaky` 开头的文件第一次推时失败（模拟传到一半磁盘满了），记下推过哪些。
+    flaked: std::collections::HashSet<String>,
     /// 每次安装收到的命令行、字节数和逐字节和。
     installs: Vec<(String, u64, u32)>,
     /// 分包安装会话和 shell 里 mkdir 的经过，一步一行。
@@ -162,9 +166,40 @@ impl Fake {
             self.seen.steps.push(format!("abandon {id}"));
             self.write(local, remote, b"Success\n");
             self.send(A_CLSE, local, remote, &[]);
-        } else if let Some(dir) = service.strip_prefix("shell,v2,raw:mkdir -p ") {
+        } else if let Some(probe) = service.strip_prefix("shell,v2,raw:mkdir -p ") {
+            // package.rs 的 obb_in_place：建目录，并报数据包现在的大小和修改时间。
             self.send(A_OKAY, local, remote, &[]);
+            let (dir, rest) = probe.split_once(" && { stat -c '%s %Y' ").expect("建目录时顺便看数据包在不在");
+            let file = rest.split_once(" 2>/dev/null").unwrap().0;
             self.seen.steps.push(format!("mkdir {dir}"));
+            if let Some((_, content)) = self.seen.files.get(file) {
+                let stat = format!("{} {}\n", content.len(), self.seen.mtimes.get(file).copied().unwrap_or(0));
+                self.write(local, remote, &shell_packet(1, stat.as_bytes()));
+            }
+            self.write(local, remote, &shell_packet(3, &[0]));
+            self.send(A_CLSE, local, remote, &[]);
+        } else if let Some(args) = service.strip_prefix("shell,v2,raw:mv -f ") {
+            self.send(A_OKAY, local, remote, &[]);
+            let (from, to) = args.split_once(' ').unwrap();
+            self.seen.steps.push(format!("mv {from} {to}"));
+            let moved = self.seen.files.remove(from);
+            let code = match moved {
+                Some(file) => {
+                    self.seen.files.insert(to.to_string(), file);
+                    if let Some(mtime) = self.seen.mtimes.remove(from) {
+                        self.seen.mtimes.insert(to.to_string(), mtime);
+                    }
+                    0
+                }
+                None => 1,
+            };
+            self.write(local, remote, &shell_packet(3, &[code]));
+            self.send(A_CLSE, local, remote, &[]);
+        } else if let Some(path) = service.strip_prefix("shell,v2,raw:rm -f ") {
+            self.send(A_OKAY, local, remote, &[]);
+            self.seen.steps.push(format!("rm {path}"));
+            self.seen.files.remove(path);
+            self.seen.mtimes.remove(path);
             self.write(local, remote, &shell_packet(3, &[0]));
             self.send(A_CLSE, local, remote, &[]);
         } else if let Some(args) = service.strip_prefix("exec:cmd package install") {
@@ -211,27 +246,29 @@ impl Fake {
                     let spec = String::from_utf8(buf.drain(..len).collect()).unwrap();
                     let (path, mode) = spec.rsplit_once(',').unwrap();
                     let mut content = Vec::new();
-                    loop {
+                    let mtime = loop {
                         assert!(self.fill(&mut buf, 8, local, remote));
                         let id: [u8; 4] = buf[..4].try_into().unwrap();
                         let len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
                         buf.drain(..8);
                         if &id == b"DONE" {
-                            break;
+                            break len as u32;
                         }
                         assert_eq!(&id, b"DATA");
                         assert!(len <= 64 << 10, "数据块不能超过 64K");
                         assert!(self.fill(&mut buf, len, local, remote));
                         content.extend(buf.drain(..len));
-                    }
-                    if path.starts_with("/readonly/") {
-                        let message = b"Read-only file system";
+                    };
+                    let flaky = content.starts_with(b"flaky") && self.seen.flaked.insert(path.to_string());
+                    if path.starts_with("/readonly/") || flaky {
+                        let message: &[u8] = if flaky { b"No space left on device" } else { b"Read-only file system" };
                         let mut reply = b"FAIL".to_vec();
                         reply.extend((message.len() as u32).to_le_bytes());
                         reply.extend(message);
                         self.write(local, remote, &reply);
                     } else {
                         self.seen.files.insert(path.to_string(), (mode.parse().unwrap(), content));
+                        self.seen.mtimes.insert(path.to_string(), mtime);
                         self.write(local, remote, b"OKAY\0\0\0\0");
                     }
                 }
@@ -369,6 +406,71 @@ fn files_round_trip_through_push_and_pull() {
 }
 
 #[test]
+fn pulling_into_a_file_replaces_it_only_once_everything_arrived() {
+    let (adb, device) = connect();
+    let content = sample(200_000);
+    adb.push(&mut &content[..], "/sdcard/a.bin", 0o644, 0).unwrap();
+    let dir = std::env::temp_dir().join(format!("peregrine-adb-pull-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("a.bin");
+    std::fs::write(&local, b"old").unwrap();
+
+    // 设备上没有这个文件：本机原来的不动，也不留临时文件。
+    assert!(adb.pull_to_file("/nope", &local).is_err());
+    assert_eq!(std::fs::read(&local).unwrap(), b"old");
+    // 连不上（本机这边就失败）时也一样。
+    assert!(adb.pull_to_file("/sdcard/a.bin", &dir.join("没有的目录").join("a.bin")).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    assert_eq!(adb.pull_to_file("/sdcard/a.bin", &local).unwrap(), 200_000);
+    assert_eq!(std::fs::read(&local).unwrap(), content);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(adb);
+    device.join().unwrap();
+}
+
+#[test]
+fn a_failed_obb_leaves_the_app_installed_and_a_retry_only_sends_what_is_missing() {
+    use crate::zip::tests::{build, Method};
+    let (adb, device) = connect();
+    let dir = "/sdcard/Android/obb/com.example.game";
+    // 上次留下的旧数据包：这次没放好时它不能被换成半个。
+    adb.push(&mut &b"old patch"[..], &format!("{dir}/patch.3.com.example.game.obb"), 0o644, 1).unwrap();
+    let xapk = build(
+        &[
+            ("com.example.game.apk", b"base", Method::Stored),
+            ("Android/obb/com.example.game/main.3.com.example.game.obb", b"game data", Method::Stored),
+            ("Android/obb/com.example.game/patch.3.com.example.game.obb", b"flaky patch", Method::Stored),
+        ],
+        true,
+    );
+    let file = TempFile::new("retry.xapk", &xapk);
+
+    let error = crate::package::install_file(&adb, &file.0, &[], &mut |_, _| {}).unwrap_err();
+    let Error::ObbIncomplete { placed, total, file: failed, cause } = &error else { panic!("{error}") };
+    assert_eq!((*placed, *total, failed.as_str()), (1, 2, "patch.3.com.example.game.obb"));
+    assert!(matches!(&**cause, Error::Sync(m) if m.contains("No space left")), "{cause}");
+    assert!(error.to_string().contains("应用装好了"), "{error}");
+
+    // 再装一次同一个文件：放好的那个不再传，补上没放好的。
+    let installed = crate::package::install_file(&adb, &file.0, &[], &mut |_, _| {}).unwrap();
+    assert_eq!((installed.obbs, installed.reused), (2, 1));
+    drop(adb);
+    let seen = device.join().unwrap();
+
+    assert_eq!(seen.steps.iter().filter(|s| s.starts_with("commit")).count(), 2, "{:?}", seen.steps);
+    let main_moves = seen.steps.iter().filter(|s| s.starts_with("mv") && s.ends_with("/main.3.com.example.game.obb"));
+    assert_eq!(main_moves.count(), 1, "放好的数据包第二次不应再传：{:?}", seen.steps);
+    // 第一次失败后删掉了传到一半的临时文件，旧的那个一直没被换成半个。
+    let first_fail = seen.steps.iter().position(|s| s.starts_with("rm ")).expect("失败后应删临时文件");
+    assert!(seen.steps[first_fail].ends_with(".patch.3.com.example.game.obb.peregrine-part"), "{:?}", seen.steps);
+    assert_eq!(seen.files[&format!("{dir}/patch.3.com.example.game.obb")].1, b"flaky patch");
+    assert_eq!(seen.files[&format!("{dir}/main.3.com.example.game.obb")].1, b"game data");
+    assert!(!seen.files.keys().any(|k| k.ends_with(".peregrine-part")), "{:?}", seen.files.keys());
+}
+
+#[test]
 fn data_is_acknowledged_only_once_the_reader_takes_it() {
     let (adb, device) = connect();
     let mut stream = adb.open("slow:").unwrap();
@@ -450,7 +552,7 @@ fn bundles_install_in_one_session_and_obbs_land_where_the_game_looks() {
     let installed =
         crate::package::install_file(&adb, &file.0, &["-r"], &mut |done, total| last = (done, total)).unwrap();
     let total = 600_000 + 17 + 9;
-    assert_eq!(installed, crate::package::Installed { apks: 2, obbs: 1, bytes: total });
+    assert_eq!(installed, crate::package::Installed { apks: 2, obbs: 1, reused: 0, bytes: total });
     assert_eq!(last, (total, total));
     drop(adb);
     let seen = device.join().unwrap();
@@ -462,6 +564,10 @@ fn bundles_install_in_one_session_and_obbs_land_where_the_game_looks() {
             format!("write 77 1_config.arm64_v8a.apk 17 {}", sum(b"split split split")),
             "commit 77".to_string(),
             "mkdir /sdcard/Android/obb/com.example.game".to_string(),
+            // 先传到旁边的临时名字，传完才改成游戏认的名字。
+            "mv /sdcard/Android/obb/com.example.game/.main.3.com.example.game.obb.peregrine-part \
+             /sdcard/Android/obb/com.example.game/main.3.com.example.game.obb"
+                .to_string(),
         ]
     );
     let obb = &seen.files["/sdcard/Android/obb/com.example.game/main.3.com.example.game.obb"];

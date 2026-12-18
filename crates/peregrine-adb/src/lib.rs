@@ -29,6 +29,9 @@ pub enum Error {
     Sync(String),
     #[error("安装包有问题：{0}")]
     BadPackage(String),
+    /// 分包里的应用装好了，数据包没放全。放好的那些留着，没放好的那个原来的文件（如果有）不动。
+    #[error("应用装好了，但数据包没放全：{placed} / {total} 个放好了，{file} 没放好（{cause}）。再装一次同一个文件会补上，已经放好的不再传")]
+    ObbIncomplete { placed: usize, total: usize, file: String, cause: Box<Error> },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -1,6 +1,8 @@
 //! 建在流之上的常用服务：shell、装包、传文件。
 
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 use crate::conn::{Adb, AdbStream};
 use crate::{Error, Result};
@@ -109,6 +111,26 @@ impl Drop for InstallSession<'_> {
             let _ = self.adb.exec_reply(&format!("cmd package install-abandon {}", self.id));
         }
     }
+}
+
+/// 在 `path` 所在的目录里新建一个独占的临时文件（同一目录才能直接改名替换）。
+fn create_temp_beside(path: &Path) -> io::Result<(File, PathBuf)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{} 不是文件路径", path.display())))?;
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    for n in 0u32.. {
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(format!(".{}-{n}.part", std::process::id()));
+        let temp = dir.join(temp_name);
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((file, temp)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// 把一个参数包成设备上的 shell 不会再拆分或展开的形式。
@@ -281,6 +303,51 @@ impl Adb {
             other => Err(Error::Sync(format!("意外的应答 {:?}", String::from_utf8_lossy(other)))),
         };
         let _ = sync_request(&mut stream, b"QUIT", &[]);
+        result
+    }
+
+    /// 和 [`Adb::push`] 一样，但先传到同一目录下的临时名字（`.<文件名>.peregrine-part`），传完再改名成
+    /// `remote_path`：中途失败时原来的同名文件不动，也不会在那里留下半个文件（游戏按名字找数据包，
+    /// 半个包比没有更糟）。临时文件的名字是固定的，失败后没删掉的（比如连接断了）下次照样覆盖。
+    pub fn push_replacing(&self, src: &mut dyn Read, remote_path: &str, mode: u32, mtime: u32) -> Result<u64> {
+        let (dir, name) = remote_path.rsplit_once('/').unwrap_or((".", remote_path));
+        if name.is_empty() {
+            return Err(Error::Sync(format!("{remote_path} 不是文件路径")));
+        }
+        let staging = format!("{dir}/.{name}.peregrine-part");
+        let result = self.push(src, &staging, mode, mtime).and_then(|bytes| {
+            let moved = self.shell(&format!("mv -f {} {}", quote(&staging), quote(remote_path)))?;
+            match moved.exit_code {
+                Some(0) | None => Ok(bytes),
+                Some(code) => Err(Error::Sync(format!(
+                    "传完了，但改名成 {remote_path} 失败（{code}）：{}",
+                    String::from_utf8_lossy(&moved.stderr).trim()
+                ))),
+            }
+        });
+        if result.is_err() {
+            let _ = self.shell(&format!("rm -f {}", quote(&staging)));
+        }
+        result
+    }
+
+    /// 把设备上的 `remote_path` 取回成本机的文件 `local`：先收进同一目录下的临时文件，全部收完、
+    /// 落了盘才改名成 `local`。中途失败（设备上没有这个文件、连接断了、本机磁盘满了）时 `local`
+    /// 原来的内容不动，也不留下临时文件。返回传了多少字节。
+    pub fn pull_to_file(&self, remote_path: &str, local: &Path) -> Result<u64> {
+        let (mut file, temp) = create_temp_beside(local)?;
+        let result = self.pull(remote_path, &mut file).and_then(|bytes| {
+            file.sync_all()?;
+            Ok(bytes)
+        });
+        drop(file);
+        let result = result.and_then(|bytes| {
+            std::fs::rename(&temp, local)?;
+            Ok(bytes)
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
         result
     }
 

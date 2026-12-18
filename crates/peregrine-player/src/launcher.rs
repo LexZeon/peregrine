@@ -51,6 +51,42 @@ pub fn run(event_loop: &mut EventLoop<UserEvent>, instance: &Path, image: &Path)
     }
 }
 
+/// 镜像目录 `image` 不齐时给用户看的说明（齐了是 `None`）。`in_launcher`：在启动器页面上显示（否则是命令行参数指的目录出错）。
+pub fn image_problem(image: &Path, in_launcher: bool) -> Option<String> {
+    use peregrine_runtime::paths::{check_image, default_image_dir, ImageCheck};
+    let dir = image.display();
+    let fetch = match default_image_dir() {
+        Some(default) if default == image => "peregrine image fetch".to_string(),
+        _ => format!("peregrine image fetch --dest {dir}"),
+    };
+    let (zh_then, en_then) = if in_launcher {
+        ("，再打开这里", ", then open this again")
+    } else {
+        ("，或者用 --image 指向完整的镜像目录", ", or point --image at a complete image folder")
+    };
+    match check_image(image) {
+        ImageCheck::Ready => None,
+        ImageCheck::Absent => Some(t!(
+            format!("{dir} 里还没有安卓系统镜像，先在终端运行 {fetch} 下载（约 1.3 GB）{zh_then}"),
+            format!(
+                "There is no Android system image in {dir} yet. Run {fetch} in a terminal to download it \
+                 (about 1.3 GB){en_then}"
+            )
+        )),
+        ImageCheck::Incomplete(missing) => Some(t!(
+            format!(
+                "{dir} 里的安卓系统镜像不全，缺 {}（可能解压到一半，或者拷漏了）。在终端运行 {fetch} 重新下载补齐{zh_then}",
+                missing.join("、")
+            ),
+            format!(
+                "The Android system image in {dir} is incomplete: {} missing (unpacking may have stopped \
+                 halfway, or files were left out when copying). Run {fetch} in a terminal to download it again{en_then}",
+                missing.join(", ")
+            )
+        )),
+    }
+}
+
 /// 不开窗口，把启动器页面直接画成 PNG（测试、文档用）。
 pub fn render_png(instance: &Path, image: &Path, out: &Path, pixels_per_point: f32) -> Result<()> {
     let mut canvas = Canvas::new();
@@ -81,7 +117,9 @@ struct Page {
     /// 用不了显卡渲染时怎么补（缺 gfxstream 的库或 MoltenVK）；能用是 `None`。
     gpu_fix: Option<GpuMissing>,
     /// 系统镜像还没下载时是镜像目录：这时启动不了，按钮变灰、给出下载方法。
-    missing_image: Option<PathBuf>,
+    image: PathBuf,
+    /// 镜像目录齐了，可以启动。
+    image_ready: bool,
     choice: Option<Choice>,
 }
 
@@ -98,7 +136,8 @@ impl Page {
             host_memory_mb: screen::host_memory_mb(),
             host_cpus: std::thread::available_parallelism().map_or(4, |n| n.get() as u32),
             gpu_fix: GpuMissing::probe(),
-            missing_image: (!image.join("boot.img").is_file()).then(|| image.to_path_buf()),
+            image: image.to_path_buf(),
+            image_ready: image_problem(image, true).is_none(),
             choice: None,
         }
     }
@@ -236,7 +275,7 @@ impl Page {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let enabled = self.missing_image.is_none();
+                let enabled = self.image_ready;
                 if ui
                     .add_enabled_ui(enabled, |ui| ui.add_sized([128.0, 36.0], theme::primary(t!("保存并启动", "Save and start"), 14.0)))
                     .inner
@@ -273,20 +312,13 @@ impl Page {
 
             let width = ui.available_width();
             let quick = theme::primary(t!("快速启动", "Quick start"), 19.0).corner_radius(theme::RADIUS_LARGE);
-            if ui.add_enabled_ui(self.missing_image.is_none(), |ui| ui.add_sized([width, 52.0], quick)).inner.clicked()
+            if ui.add_enabled_ui(self.image_ready, |ui| ui.add_sized([width, 52.0], quick)).inner.clicked()
             {
                 self.choice = Some(Choice::Start);
             }
             ui.add_space(4.0);
-            if let Some(image) = &self.missing_image {
-                let image = image.display();
-                let text = t!(
-                    format!("{image} 里还没有安卓系统镜像，先在终端运行 peregrine image fetch 下载（约 1.3 GB），再打开这里"),
-                    format!(
-                        "There is no Android system image in {image} yet. Run peregrine image fetch in a terminal \
-                         to download it (about 1.3 GB), then open this again"
-                    )
-                );
+            // 每帧现算：切换界面语言后跟着变。
+            if let Some(text) = (!self.image_ready).then(|| image_problem(&self.image, true)).flatten() {
                 ui.label(RichText::new(text).size(12.0).color(WARNING));
             }
             ui.horizontal_wrapped(|ui| {
@@ -644,7 +676,7 @@ impl LauncherApp {
             self.frames += 1;
             let level = if self.frames == 1 { log::Level::Info } else { log::Level::Debug };
             log::log!(level, "启动器第 {} 帧：{}×{}，{:?}", self.frames, size.width, size.height, started.elapsed());
-            if self.autostart && self.frames >= 2 && self.page.missing_image.is_none() {
+            if self.autostart && self.frames >= 2 && self.page.image_ready {
                 log::info!("PEREGRINE_LAUNCHER_AUTOSTART：自动点「快速启动」");
                 self.page.choice = Some(Choice::Start);
                 window.request_redraw();

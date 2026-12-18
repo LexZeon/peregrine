@@ -33,9 +33,11 @@ pub fn is_package(path: &Path) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
     pub apks: usize,
-    /// 放好的 OBB 数据包个数。
+    /// 放好的 OBB 数据包个数（包括 `reused`）。
     pub obbs: usize,
-    /// 一共传了多少字节。
+    /// 其中本来就在、没再传的（上次装到一半、数据包放好了一部分，这次再装同一个文件）。
+    pub reused: usize,
+    /// 安装包里要装、要放的一共多少字节。
     pub bytes: u64,
 }
 
@@ -55,7 +57,7 @@ pub fn install_file(adb: &Adb, path: &Path, options: &[&str], progress: &mut dyn
         let mut done = 0;
         let mut reader = Counting { inner: file, done: &mut done, total: size, progress: &mut *progress, failed: None };
         adb.install(&mut reader, size, options).map_err(|e| reader.blame(e))?;
-        return Ok(Installed { apks: 1, obbs: 0, bytes: size });
+        return Ok(Installed { apks: 1, obbs: 0, reused: 0, bytes: size });
     }
     let mtime = meta
         .modified()
@@ -83,18 +85,51 @@ pub fn install_file(adb: &Adb, path: &Path, options: &[&str], progress: &mut dyn
     }
     session.commit()?;
 
-    for (i, remote) in &plan.obbs {
-        let dir = remote.rsplit_once('/').map_or("/sdcard", |(dir, _)| dir);
-        let made = adb.shell(&format!("mkdir -p {}", quote(dir)))?;
-        if made.exit_code.is_some_and(|code| code != 0) {
-            let why = String::from_utf8_lossy(&made.stderr).trim().to_string();
-            return Err(Error::Sync(format!("在安卓里建不了 {dir}：{why}")));
+    // 应用装好了才放数据包：签名不对、版本太老这类装不上的情况几秒就知道，不用先白传几个 GB 的数据包。
+    // 数据包中途失败时应用已经装上了，报 ObbIncomplete 说清楚；再装一次同一个文件时，已经放好的不再传。
+    let mut reused = 0;
+    for (placed, (i, remote)) in plan.obbs.iter().enumerate() {
+        let size = entries[*i].size;
+        let result = (|| -> Result<bool> {
+            if obb_in_place(adb, remote, size, mtime)? {
+                done += size;
+                progress(done, total);
+                return Ok(true);
+            }
+            let inner = archive.reader(*i).map_err(|e| Error::BadPackage(e.to_string()))?;
+            let mut reader = Counting { inner, done: &mut done, total, progress: &mut *progress, failed: None };
+            adb.push_replacing(&mut reader, remote, 0o644, mtime).map_err(|e| reader.blame(e))?;
+            Ok(false)
+        })();
+        match result {
+            Ok(was_there) => reused += was_there as usize,
+            Err(cause) => {
+                return Err(Error::ObbIncomplete {
+                    placed,
+                    total: plan.obbs.len(),
+                    file: remote.rsplit('/').next().unwrap_or(remote).to_string(),
+                    cause: Box::new(cause),
+                })
+            }
         }
-        let inner = archive.reader(*i).map_err(|e| Error::BadPackage(e.to_string()))?;
-        let mut reader = Counting { inner, done: &mut done, total, progress: &mut *progress, failed: None };
-        adb.push(&mut reader, remote, 0o644, mtime).map_err(|e| reader.blame(e))?;
     }
-    Ok(Installed { apks: plan.apks.len(), obbs: plan.obbs.len(), bytes: total })
+    Ok(Installed { apks: plan.apks.len(), obbs: plan.obbs.len(), reused, bytes: total })
+}
+
+/// 建好数据包所在的目录，并看 `remote` 是不是已经放好了：大小一样、修改时间也是这个安装包的
+/// （传的时候把修改时间设成了安装包文件的），就是上次从同一个安装包放进去的。
+fn obb_in_place(adb: &Adb, remote: &str, size: u64, mtime: u32) -> Result<bool> {
+    let dir = remote.rsplit_once('/').map_or("/sdcard", |(dir, _)| dir);
+    let probe = format!("mkdir -p {} && {{ stat -c '%s %Y' {} 2>/dev/null || true; }}", quote(dir), quote(remote));
+    let out = adb.shell(&probe)?;
+    if out.exit_code.is_some_and(|code| code != 0) {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(Error::Sync(format!("在安卓里建不了 {dir}：{why}")));
+    }
+    let text = out.stdout_text();
+    let mut words = text.split_whitespace().map(str::parse::<u64>);
+    Ok(mtime != 0
+        && matches!((words.next(), words.next()), (Some(Ok(s)), Some(Ok(m))) if s == size && m == mtime as u64))
 }
 
 /// 分包里哪些要装、哪些要放到哪。

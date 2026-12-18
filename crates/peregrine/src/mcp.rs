@@ -56,9 +56,10 @@ fn tools() -> Value {
         { "name": "push_file", "description": "把这台电脑上的一个文件传到安卓里。",
           "inputSchema": { "type": "object", "required": ["local", "remote"], "properties": {
               "local": { "type": "string" }, "remote": { "type": "string", "description": "安卓里的完整路径，例如 /sdcard/Download/a.txt" } } } },
-        { "name": "pull_file", "description": "把安卓里的一个文件取回这台电脑。",
+        { "name": "pull_file", "description": "把安卓里的一个文件取回这台电脑。取回失败时本机原来的同名文件不动。",
           "inputSchema": { "type": "object", "required": ["remote", "local"], "properties": {
-              "remote": { "type": "string" }, "local": { "type": "string" } } } },
+              "remote": { "type": "string" },
+              "local": { "type": "string", "description": "存到哪；是已有的文件夹时放进去，用安卓里的文件名" } } } },
     ])
 }
 
@@ -244,9 +245,8 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
         }
         "pull_file" => {
             let (remote, local) = (string(args, "remote")?, string(args, "local")?);
-            let mut file = std::fs::File::create(local).with_context(|| format!("创建 {local}"))?;
-            let bytes = target.adb(ADB_TIMEOUT)?.pull(remote, &mut file)?;
-            Ok(vec![text(format!("取回 {bytes} 字节。"))])
+            let (bytes, saved) = crate::ctl::pull_file(target, remote, std::path::Path::new(local))?;
+            Ok(vec![text(format!("取回 {bytes} 字节，存在 {}。", saved.display()))])
         }
         other => bail!("没有叫 {other} 的工具"),
     }

@@ -129,8 +129,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
 | `peregrine -i <实例> type 文字` | 往当前有焦点的输入框里打字，中文、emoji 等任何文字都行（先 `tap` 一下输入框；没有输入框有焦点时报错） |
 | `peregrine -i <实例> shell <命令…>` | 在安卓里执行命令，退出码原样带回 |
-| `peregrine -i <实例> install [-r] [-g] app.apk` | 装包；也可以是分包 `.xapk` / `.apks` / `.apkm`（几个 APK 一起装，里面的 OBB 放好） |
-| `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件 |
+| `peregrine -i <实例> install [-r] [-g] app.apk` | 装包；也可以是分包 `.xapk` / `.apks` / `.apkm`（几个 APK 一起装，里面的 OBB 放好；数据包没放全时报出来，再装一次只补没放好的） |
+| `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件。`pull` 先收进临时文件，成功了才替换本地同名文件；本地路径是文件夹时放进去 |
 | `peregrine -i <实例> info` | 屏幕大小、adb 地址等（JSON） |
 | `peregrine -i <实例> stop [--force]` | 停机：先让安卓把数据写到磁盘再断电，等进程退出才返回（不到一秒）。`--force` 是直接拔电源，刚写的数据可能丢 |
 | `peregrine -i <实例> bench [--json]` | 量模拟器自己的开销：陷出往返、空闲陷出、截图、触摸到画面、CPU、内存、磁盘、adb 吞吐（约 1 分钟） |
