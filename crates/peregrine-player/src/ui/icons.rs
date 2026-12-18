@@ -35,6 +35,8 @@ pub enum Icon {
     Rotate,
     /// 圆圈里一个实心圆点：录屏。
     Record,
+    /// 地图上的大头针：定位。
+    Pin,
 }
 
 /// 在 `rect` 里画一个图标（按短边缩放、居中）。
@@ -170,6 +172,20 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Video => {
             rounded(p(3.0, 5.0), p(21.0, 19.0), 2.0);
             painter.add(Shape::convex_polygon(vec![p(10.0, 8.5), p(16.0, 12.0), p(10.0, 15.5)], color, Stroke::NONE));
+        }
+        Icon::Pin => {
+            // 上面是圆、下面收成尖：两段弧接到底下的尖上。
+            let (cx, cy, r) = (12.0, 9.5, 6.0);
+            let mut points = Vec::new();
+            for i in 0..=24 {
+                // 从左下 (约 215°) 绕过顶部到右下 (约 -35°)。
+                let a = (215.0 - i as f32 * 250.0 / 24.0).to_radians();
+                points.push(p(cx + r * a.cos(), cy - r * a.sin()));
+            }
+            points.push(p(12.0, 21.0));
+            points.push(points[0]);
+            painter.add(line(points));
+            painter.circle_stroke(p(12.0, 9.5), 2.2 * s, stroke);
         }
         Icon::Record => {
             painter.circle_stroke(p(12.0, 12.0), 8.5 * s, stroke);

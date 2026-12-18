@@ -33,7 +33,7 @@ use crate::menu::Command;
 use crate::profiles::{self, Store};
 use crate::scale::{Rotation, Scaler, Viewport};
 use crate::ui::Canvas;
-use crate::{drop_ui, files_ui, keys, sidebar, typing};
+use crate::{drop_ui, files_ui, keys, location_ui, sidebar, typing};
 
 /// 标题栏上的提示（拖入文件的结果、截图存在哪）留多久。
 const STATUS_SHOWN: Duration = Duration::from_secs(8);
@@ -94,6 +94,8 @@ pub struct Session {
     pub dropped: Vec<PathBuf>,
     /// 录屏（和命令行的 `record` 共用）。Linux 调试时没有。
     pub recorder: Option<peregrine_runtime::record::Recorder>,
+    /// 定位模拟（和命令行的 `location` 共用）。
+    pub gnss: Option<peregrine_runtime::location::Gnss>,
     /// 关窗口时调用，用来停掉虚拟机（先让安卓把数据落盘）。
     pub on_close: Box<dyn FnMut()>,
 }
@@ -140,6 +142,9 @@ struct App {
     /// 「文件」面板（把安卓里的文件取到电脑上）。
     files: Option<files_ui::Panel>,
     files_action: Option<files_ui::Action>,
+    /// 「定位」面板。
+    location: Option<location_ui::Panel>,
+    location_action: Option<location_ui::Action>,
     /// 面板里按住了这一行、开始拖了：下一次鼠标挪动时交给系统的拖放。
     drag_armed: Option<crate::files::Entry>,
     /// 鼠标左键按着（面板开着时才记）。
@@ -260,6 +265,8 @@ pub fn run(
         editor_action: None,
         files: None,
         files_action: None,
+        location: None,
+        location_action: None,
         drag_armed: None,
         left_down: false,
         hints,
@@ -356,6 +363,7 @@ impl App {
     fn overlay(&self) -> bool {
         self.editor.is_some()
             || self.files.is_some()
+            || self.location.is_some()
             || (self.hints && !self.engine.profile().mappings.is_empty())
             || !self.hovered.is_empty()
             || self.drop_card.is_some()
@@ -467,11 +475,13 @@ impl App {
             editor: self.editor.is_some(),
             hints: self.hints,
             files: self.files.is_some(),
+            location: self.location.is_some(),
             has_keymap: !self.engine.profile().mappings.is_empty(),
             gamepad: self.gamepads.connected(),
             recording: self.session.recorder.as_ref().is_some_and(|r| r.status().is_some()),
         };
-        let show_hints = self.hints && self.editor.is_none() && self.files.is_none();
+        let show_hints = self.hints && self.editor.is_none() && self.files.is_none() && self.location.is_none();
+        let location_status = self.session.gnss.as_ref().and_then(|g| g.status());
         let hovering = file_drop::hint(&self.hovered, self.dropper.is_some());
         let now = Instant::now();
         let card = self.drop_card.as_ref().map(|(status, until)| {
@@ -481,6 +491,8 @@ impl App {
         let profile = self.engine.profile();
         let editor = &mut self.editor;
         let files = &mut self.files;
+        let location = &mut self.location;
+        let mut location_action = None;
         let commands = &mut self.commands;
         let mut action = None;
         let mut files_action = None;
@@ -498,6 +510,9 @@ impl App {
             if let Some(panel) = files.as_mut() {
                 files_action = panel.ui(ctx, vp);
             }
+            if let Some(panel) = location.as_mut() {
+                location_action = panel.ui(ctx, vp, location_status.as_ref());
+            }
             if let Some((status, fade)) = card {
                 drop_ui::card(ctx, status, vp, fade);
             }
@@ -511,6 +526,9 @@ impl App {
         if files_action.is_some() {
             self.files_action = files_action;
         }
+        if location_action.is_some() {
+            self.location_action = location_action;
+        }
         self.ui_unpainted = true;
     }
 
@@ -521,6 +539,9 @@ impl App {
         }
         if let Some(action) = self.files_action.take() {
             self.files_action(action);
+        }
+        if let Some(action) = self.location_action.take() {
+            self.location_action(action);
         }
         for command in std::mem::take(&mut self.commands) {
             self.command(event_loop, command);
@@ -548,6 +569,8 @@ impl App {
             Command::Files => self.open_files(),
             Command::Clipboard => self.toggle_clipboard(),
             Command::Rotate => self.rotate(),
+            Command::Location if self.location.is_some() => self.close_location(),
+            Command::Location => self.open_location(),
             Command::Record => self.toggle_recording(),
             Command::NewWindow => crate::app::open_another(),
             Command::Language(choice) => {
@@ -654,6 +677,56 @@ impl App {
                 panel.loaded(Err(e.to_string()));
             }
         }
+    }
+
+    fn open_location(&mut self) {
+        if self.session.gnss.is_none() {
+            self.notice(t!("这台虚拟机没有定位模拟", "This machine has no location simulation").into());
+            return;
+        }
+        if self.files.is_some() {
+            self.close_files();
+        }
+        if self.editor.is_some() {
+            self.close_editor(None);
+        }
+        self.release_everything();
+        self.location = Some(location_ui::Panel::new());
+        self.ui_changed();
+    }
+
+    fn close_location(&mut self) {
+        self.location = None;
+        self.ui_changed();
+    }
+
+    fn location_action(&mut self, action: location_ui::Action) {
+        let Some(gnss) = self.session.gnss.clone() else { return };
+        let result = match action {
+            location_ui::Action::Close => return self.close_location(),
+            location_ui::Action::Set(lat, lon) => gnss.set(peregrine_runtime::location::Fix::at(lat, lon)).map(drop),
+            location_ui::Action::Nudge(north, east) => match gnss.status() {
+                Some(now) => {
+                    let (lat, lon) = location_ui::moved(now.lat, now.lon, north, east);
+                    gnss.set(peregrine_runtime::location::Fix { alt: now.alt, ..peregrine_runtime::location::Fix::at(lat, lon) })
+                        .map(drop)
+                }
+                None => Ok(()),
+            },
+            location_ui::Action::Halt => {
+                gnss.halt();
+                Ok(())
+            }
+        };
+        if let Err(e) = &result {
+            log::warn!("设定位失败：{e}");
+        } else if let Some(s) = gnss.status() {
+            log::info!("定位：{:.6}, {:.6}", s.lat, s.lon);
+        }
+        if let Some(panel) = &mut self.location {
+            panel.result(result);
+        }
+        self.ui_changed();
     }
 
     fn close_files(&mut self) {
@@ -1083,7 +1156,7 @@ impl App {
 
     /// 打字的时候：输入框有焦点，也没在编辑键位。
     fn typing_active(&self) -> bool {
-        self.typing && self.editor.is_none() && self.files.is_none()
+        self.typing && self.editor.is_none() && self.files.is_none() && self.location.is_none()
     }
 
     /// 输入框有焦点时的按键：打出来的字交给输入框，退格、回车、方向键这些直接送进安卓（不经过键位方案）。
@@ -1202,7 +1275,8 @@ impl App {
     /// 打字时打开窗口上电脑的输入法，候选窗放在输入框的光标旁边；不打字时关掉（免得游戏键被输入法吃掉）。
     fn sync_ime(&mut self) {
         let Some(window) = self.window.clone() else { return };
-        let allowed = self.typing_active();
+        // 「定位」面板里的输入框也要电脑的输入法（打全角逗号之类）。
+        let allowed = self.typing_active() || self.location.is_some();
         if allowed != self.ime_allowed {
             self.ime_allowed = allowed;
             self.ime_area = None;
@@ -1211,7 +1285,12 @@ impl App {
         if !allowed {
             return;
         }
-        let area = self.ime_area_now();
+        let area = if self.location.is_some() {
+            let v = self.viewport;
+            (v.x + v.width / 2, v.y + v.height / 2, 1)
+        } else {
+            self.ime_area_now()
+        };
         if self.ime_area != Some(area) {
             self.ime_area = Some(area);
             window.set_ime_cursor_area(PhysicalPosition::new(area.0, area.1), PhysicalSize::new(1, area.2));
@@ -1268,6 +1347,12 @@ impl App {
             }
             return;
         }
+        if self.location.is_some() {
+            if down && code == KeyCode::Escape {
+                self.close_location();
+            }
+            return;
+        }
         let Some(key) = keys::from_keycode(code) else { return };
         if let Some(editor) = &mut self.editor {
             // 编辑时按键都归编辑器（改键、Esc 一层层退），不给安卓。
@@ -1296,6 +1381,12 @@ impl App {
         let WindowEvent::MouseInput { state, button, .. } = *event else { return };
         let key = keys::from_mouse_button(button);
         let down = state == ElementState::Pressed;
+        if self.location.is_some() {
+            if self.canvas.on_event(window, event) {
+                self.ui_changed();
+            }
+            return;
+        }
         if self.files.is_some() {
             if button == winit::event::MouseButton::Left {
                 self.left_down = down;
@@ -1556,7 +1647,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let width = window.inner_size().width;
                 let on_bar = position.x >= width.saturating_sub(bar_pixels(window.scale_factor())) as f64;
                 // 光标离开侧边栏时也告诉界面一声，按钮的悬停效果才会撤掉。
-                let ui_owns = self.editor.is_some() || self.files.is_some();
+                let ui_owns = self.editor.is_some() || self.files.is_some() || self.location.is_some();
                 if (ui_owns || on_bar || self.pointer_on_bar) && self.canvas.on_event(&window, &event) {
                     self.ui_changed();
                 }
@@ -1581,7 +1672,7 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                if self.files.is_some() {
+                if self.files.is_some() || self.location.is_some() {
                     if self.canvas.on_event(&window, &event) {
                         self.ui_changed();
                     }
@@ -1599,6 +1690,22 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.feed(InputEvent::Key { key, down: true });
                 self.feed(InputEvent::Key { key, down: false });
+            }
+            WindowEvent::KeyboardInput { .. } if self.location.is_some() => {
+                // 「定位」面板开着：按键归面板里的输入框（Esc 关上面板）。
+                if self.canvas.on_event(&window, &event) {
+                    self.ui_changed();
+                }
+                if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+                    if key.state == ElementState::Pressed && key.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                        self.close_location();
+                    }
+                }
+            }
+            WindowEvent::Ime(_) if self.location.is_some() => {
+                if self.canvas.on_event(&window, &event) {
+                    self.ui_changed();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };

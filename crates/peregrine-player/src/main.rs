@@ -35,6 +35,8 @@ mod keys;
 #[cfg(target_arch = "aarch64")]
 mod launcher;
 #[cfg(target_arch = "aarch64")]
+mod location_ui;
+#[cfg(target_arch = "aarch64")]
 mod logging;
 #[cfg(target_arch = "aarch64")]
 mod menu;

@@ -85,6 +85,8 @@ const CONSOLES: [&str; 20] = [
 const LOGGED_CONSOLES: usize = 3;
 const HVC_SENSORS_CONTROL: usize = 18;
 const HVC_SENSORS_DATA: usize = 19;
+/// 定位服务问位置的那路（`/dev/gnss1`），见 [`crate::location`]。
+const HVC_LOCATION: usize = 7;
 /// 灯光服务在 vsock 上监听的端口（官方启动器的默认值）。不告诉它端口它会用 0，绑定失败后中止。
 const LIGHTS_VSOCK_PORT: u32 = 6900;
 
@@ -215,6 +217,8 @@ pub struct AndroidVm {
     pub audio: &'static str,
     /// 录屏（命令行和播放器共用，同一时间只录一段）。
     pub recorder: crate::record::Recorder,
+    /// 定位模拟。
+    pub gnss: crate::location::Gnss,
     _finish_recording: FinishRecording,
     _run_file: RunFile,
     /// 放在最后：其余的都放掉（run.json 删掉）之后才解开，别人才能再启动这台。
@@ -466,6 +470,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     let mut inputs = Vec::new();
     let (sensors_tap, sensors_rx) = sensors::control_channel();
     let mut sensors_tap = Some(sensors_tap);
+    let (gnss_tap, gnss_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let mut gnss_tap = Some(gnss_tap);
     for (index, name) in CONSOLES.iter().enumerate() {
         let out: Box<dyn Write + Send> = if index < LOGGED_CONSOLES {
             let (path, file) = open_log(&log_dir, &format!("hvc{index}-{name}"))?;
@@ -480,6 +486,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
             Box::new(crate::background_writer::BackgroundWriter::new(&format!("hvc{index}"), sink).context("启动日志线程")?)
         } else if index == HVC_SENSORS_CONTROL {
             Box::new(sensors_tap.take().expect("控制通道只有一路"))
+        } else if index == HVC_LOCATION {
+            Box::new(ChannelWriter(gnss_tap.take().expect("定位只有一路")))
         } else {
             Box::new(std::io::sink())
         };
@@ -491,6 +499,9 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         sensors::spawn(sensors_rx, inputs[HVC_SENSORS_CONTROL].clone(), inputs[HVC_SENSORS_DATA].clone())
             .context("启动传感器线程")?;
     let shell = inputs[1].clone();
+    let gnss = crate::location::Gnss::new(Some(&config.instance_dir));
+    let location_input = inputs[HVC_LOCATION].clone();
+    crate::location::spawn(gnss.clone(), gnss_rx, move |bytes| location_input.send(bytes)).context("启动定位线程")?;
 
     let machine = Machine::new(MachineConfig {
         cpus: plan.cpus,
@@ -527,6 +538,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         boost: boost.clone(),
         balloon,
         recorder: recorder.clone(),
+        gnss: gnss.clone(),
     })
     .context("打开控制通道")?;
     control.write(&config.instance_dir).context("写 run.json")?;
@@ -557,6 +569,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         boost,
         audio: audio_name,
         recorder: recorder.clone(),
+        gnss,
         _finish_recording: FinishRecording(recorder),
         _run_file: run_file,
         _lock: lock,
@@ -581,4 +594,19 @@ fn pc_sampling(log_dir: &Path) -> Result<Option<peregrine_vmm::sampler::PcSample
         duration: std::time::Duration::from_secs(env("PEREGRINE_PC_SAMPLE_SECS").unwrap_or(20)),
         out,
     }))
+}
+
+/// 控制台的输出端：把客户机写来的字节转给处理线程（处理线程往回答话要用同一路控制台的输入，不能在
+/// 设备处理写入的当口直接答）。
+struct ChannelWriter(std::sync::mpsc::Sender<Vec<u8>>);
+
+impl Write for ChannelWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.send(bytes.to_vec());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

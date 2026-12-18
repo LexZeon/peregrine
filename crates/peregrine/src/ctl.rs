@@ -10,6 +10,7 @@ use clap::{Args, Subcommand};
 use peregrine_adb::{Adb, ShellChunk};
 use peregrine_runtime::control::{Client, Key, KeyAction, Request, RunInfo};
 use peregrine_runtime::ime::TypeError;
+use peregrine_runtime::location;
 
 #[derive(Args)]
 pub struct Target {
@@ -73,6 +74,30 @@ pub enum Ctl {
         /// 安卓转了几个 90°（0..3）；不给就问安卓
         #[arg(long)]
         rotation: Option<u8>,
+    },
+    /// 定位模拟：让安卓里的 GPS 报这个位置（存在实例里，下次开机接着用）。不给参数时显示现在的位置
+    Location {
+        /// 「纬度,经度」（地图上复制来的那种）或者纬度、经度两个数，比如 31.2304,121.4737
+        #[arg(allow_negative_numbers = true, num_args = 0..=2, value_name = "纬度,经度")]
+        point: Vec<String>,
+        /// 海拔，米
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        alt: f64,
+        /// 沿路线走：几个「纬度,经度」，从第一个走到最后一个
+        #[arg(long, num_args = 2.., value_name = "纬度,经度", allow_negative_numbers = true, conflicts_with = "point")]
+        route: Vec<String>,
+        /// 沿 GPX 文件里的轨迹（或路线、航点）走
+        #[arg(long, conflicts_with_all = ["point", "route"])]
+        gpx: Option<PathBuf>,
+        /// 走多快，千米每小时（步行 5、跑步 10、骑车 15、开车 60）
+        #[arg(long, default_value_t = location::DEFAULT_SPEED_KMH)]
+        speed: f64,
+        /// 走完回到起点接着绕
+        #[arg(long = "loop")]
+        looped: bool,
+        /// 停在路线上现在走到的地方
+        #[arg(long, conflicts_with_all = ["point", "route", "gpx"])]
+        stop: bool,
     },
     /// 点一下屏幕
     Tap {
@@ -150,6 +175,24 @@ fn parse_rotation(text: &str) -> u8 {
         "2" | "180" => 2,
         "3" | "270" => 3,
         _ => 0,
+    }
+}
+
+/// 打印定位状态（`info` 的 `location`）。
+fn print_location(status: &serde_json::Value) {
+    if status.is_null() {
+        println!("还没设过位置：安卓里的 GPS 报的是镜像自带的假位置（美国山景城）。设一个：peregrine location 31.2304,121.4737");
+        return;
+    }
+    let f = |k: &str| status[k].as_f64().unwrap_or(0.0);
+    println!("纬度 {:.6}，经度 {:.6}，海拔 {:.0} 米", f("lat"), f("lon"), f("alt"));
+    if status["moving"].as_bool() == Some(true) {
+        let left = status["remaining_m"].as_f64().map_or_else(|| "绕圈走".to_string(), |m| format!("还剩 {:.0} 米", m));
+        println!("正沿路线走：{:.1} 千米每小时，朝 {:.0}°，{left}（停下：peregrine location --stop）", f("speed_kmh"), f("bearing"));
+    }
+    match status["asked_secs_ago"].as_f64() {
+        Some(s) if s < 3.0 => println!("安卓里有应用正在用定位"),
+        _ => println!("安卓里现在没有应用在用定位；打开地图、游戏这类要位置的应用时就会拿到这个位置"),
     }
 }
 
@@ -279,6 +322,26 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             println!("{}（{width}x{height}）", out.display());
         }
         Ctl::Record { out, secs, detach, stop, rotation } => record(&target, out, secs, detach, stop, rotation)?,
+        Ctl::Location { point, alt, route, gpx, speed, looped, stop } => {
+            let mut client = target.control()?;
+            let status = if stop {
+                client.call(&Request::LocationStop)?.json
+            } else if let Some(gpx) = gpx {
+                let text = std::fs::read_to_string(&gpx).with_context(|| format!("读 {}", gpx.display()))?;
+                let points = location::parse_gpx(&text).map_err(anyhow::Error::msg)?;
+                let points = if points.len() == 1 { vec![points[0], points[0]] } else { points };
+                client.call(&Request::LocationRoute { points, speed_kmh: speed, looped, alt })?.json
+            } else if !route.is_empty() {
+                let points = route.iter().map(|p| location::parse_point(p)).collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::msg)?;
+                client.call(&Request::LocationRoute { points, speed_kmh: speed, looped, alt })?.json
+            } else if !point.is_empty() {
+                let (lat, lon) = location::parse_point(&point.join(",")).map_err(anyhow::Error::msg)?;
+                client.call(&Request::Location { lat, lon, alt })?.json
+            } else {
+                client.call(&Request::Info)?.json["location"].clone()
+            };
+            print_location(&status);
+        }
         Ctl::Tap { x, y, ms } => {
             target.control()?.call(&Request::Tap { x, y, ms })?;
         }

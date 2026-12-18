@@ -467,6 +467,7 @@ fn run(mut args: Args) -> Result<()> {
         adb,
         dropped: args.drop.clone(),
         recorder: _android.as_ref().map(|vm| vm.recorder.clone()),
+        gnss: _android.as_ref().map(|vm| vm.gnss.clone()),
         // 关窗口不是拔电源：先让安卓把数据落盘。
         on_close: Box::new(move || peregrine_runtime::shutdown(&closer, adb)),
     };

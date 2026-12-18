@@ -142,6 +142,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 |---|---|
 | `peregrine -i <实例> wait-boot [--no-network]` | 等安卓启动完成（M 系列上从启动命令算起桌面约 4 秒、联网约 8 秒） |
 | `peregrine -i <实例> screenshot out.png` | 截图。直接读显存，约 20 毫秒，不经过安卓 |
+| `peregrine -i <实例> location [纬度,经度]` | 定位模拟：安卓里的 GPS 报这个位置；`--route 点 点 …` / `--gpx 文件` 沿路线走（`--speed` 千米每小时，`--loop`），`--stop` 停下；不给参数时显示现在的（见下面「定位模拟」） |
 | `peregrine -i <实例> record out.mp4 [--secs N]` | 录屏（画面和声音，MP4），Ctrl-C 或到时间停；`--detach` 开始后马上返回，之后 `record --stop`（见下面「录屏」） |
 | `peregrine -i <实例> tap X Y` / `swipe X1 Y1 X2 Y2 [--ms N]` | 触摸。直接进虚拟触摸屏，坐标是屏幕像素 |
 | `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
@@ -222,6 +223,17 @@ gfxstream 的日志里每个应用建 VkDevice 时有一行 `ASTC emulation:off/
 虚拟机关掉时正在录的会先写完再退出。实测（M 系列，1280×720，显卡渲染）：录着时桌面滑动的卡顿帧比例和不录一样（1.4% 对 1.5%），
 每帧取画面平均等 2.6 毫秒，60 帧 / 秒录满。
 
+定位模拟（`location.rs`）：镜像里的定位服务（AOSP 的 `android.hardware.gnss-service.example`）有应用要 GPS 时每秒往
+`/dev/gnss1`（hvc7）写一句 `CMD_GET_LOCATION`，主机答一行 GnssLogger 格式的 `Fix,GPS,纬度,经度,海拔,速度,精度,朝向,时间,…`
+加四个换行。**每一列都得是合法的数**：定位服务用 `stod` 解析，解析不了就抛异常、整个服务崩掉重启（一开始照 NMEA 答就是这样崩的）。
+没设过位置时不答，安卓里是镜像自带的假位置（美国山景城，时间停在 2018 年）。位置存在实例目录的 `location.json`，下次开机接着用；
+沿路线走（`location_route`）时按真实时间匀速插值，朝向跟着路段变，走完停在终点并存下。`info` 的 `location` 是现在的位置，
+其中 `asked_secs_ago` 是定位服务上次来问是几秒前（一两秒内说明安卓里有应用在用 GPS）。控制通道：
+`{"cmd":"location","lat":…,"lon":…,"alt":…}`、`{"cmd":"location_route","points":[[纬度,经度],…],"speed_kmh":5,"loop":false}`、
+`{"cmd":"location_stop"}`。实测改了位置到安卓里的应用收到约 0.6 秒（定位服务一秒问一次）。验证用 `tools/guest-location`：
+构建方法见它的 `build.sh`，装上（`install -g`）后 `am start -n io.github.lexzeon.peregrine.locprobe/.Probe`，
+`logcat -s PeregrineLoc` 里每秒一行收到的位置。
+
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
 `crates/peregrine-runtime/src/control.rs` 开头，地址和口令在 `<实例目录>/run.json`。
@@ -240,7 +252,8 @@ claude mcp add peregrine -- peregrine mcp
 
 工具：`status`、`start`（没在运行就启动并等到可用）、`stop`、`screenshot`（PNG，约 5 毫秒）、`tap`、`swipe`、`key`、
 `type_text`、`clipboard`（读安卓的剪贴板，给了 `text` 就设成它）、`shell`、`launch_app`、`install_apk`、`push_file`、`pull_file`、
-`record_start`（给 `path`，存到这台电脑上的 .mp4）、`record_stop`。坐标都是屏幕像素，和截图一一对应。
+`record_start`（给 `path`，存到这台电脑上的 .mp4）、`record_stop`、`set_location`（`lat` / `lon`，或者 `route` 沿路线走）。
+坐标都是屏幕像素，和截图一一对应。
 
 ### 图形界面
 
@@ -307,8 +320,9 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 
 播放器窗口右侧是侧边栏：键位（打开键位编辑）、提示（在画面上标出每个按钮绑的键，存在 `player.json` 的
 `key_hints`）、返回、主页、任务、应用（安卓的「所有应用」列表：装过的应用都在这里，桌面上不一定有图标）、
-旋转、文件、截图（存到「图片」里的 `Peregrine` 文件夹）、录屏（再点一下停，存到「影片」里的 `Peregrine` 文件夹，录着时按钮是红的、
-标题栏写着「正在录屏」）、全屏、退出。macOS 上同样的操作在菜单栏里（编辑键位 ⌘K、所有应用 ⇧⌘A、旋转屏幕 ⌘R、开始 / 停止录屏 ⌥⌘R）；
+旋转、文件、定位（设安卓里 GPS 报的位置：粘贴地图上复制的「纬度, 经度」、点常用地点，或者朝东南西北挪 10 米）、
+截图（存到「图片」里的 `Peregrine` 文件夹）、录屏（再点一下停，存到「影片」里的 `Peregrine` 文件夹，录着时按钮是红的、
+标题栏写着「正在录屏」）、全屏、退出。macOS 上同样的操作在菜单栏里（编辑键位 ⌘K、所有应用 ⇧⌘A、旋转屏幕 ⌘R、定位 ⇧⌘L、开始 / 停止录屏 ⌥⌘R）；
 F11 全屏，Windows 上 Ctrl+Shift+K 打开键位编辑、Ctrl+Shift+R 旋转。
 
 横竖屏：安卓转屏时不换屏，而是把画面侧着画进同一块屏（虚拟显卡的帧），触摸屏也按帧算坐标。「用电脑的输入法」听安卓的显示变化，

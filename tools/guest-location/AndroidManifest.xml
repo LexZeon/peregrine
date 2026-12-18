@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 定位模拟的验证工具：打开后向 GPS 要位置，每收到一次就在 logcat 里记一行（标签 PeregrineLoc）。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.lexzeon.peregrine.locprobe">
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <application android:label="定位探针" android:allowBackup="false">
+        <activity android:name=".Probe" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

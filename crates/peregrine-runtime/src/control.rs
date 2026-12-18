@@ -92,6 +92,10 @@ pub struct SensorPatch {
     pub humidity: Option<f32>,
 }
 
+fn default_speed() -> f64 {
+    crate::location::DEFAULT_SPEED_KMH
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -132,6 +136,26 @@ pub enum Request {
     },
     /// 停止录屏，写完文件。应答里有文件、秒数（`seconds`）、帧数（`frames`）、文件大小（`size`）、有没有声音（`audio`）。
     RecordStop,
+    /// 定位模拟：停在 `lat`、`lon`（度）、海拔 `alt`（米）。应答是现在的定位状态（同 `info` 的 `location`）。
+    Location {
+        lat: f64,
+        lon: f64,
+        #[serde(default)]
+        alt: f64,
+    },
+    /// 定位模拟：从第一个点开始按 `speed_kmh`（千米每小时，默认 5，步行）沿 `points`（`[[纬度, 经度], …]`）走，
+    /// `loop` 时走回起点接着绕。走完停在终点。
+    LocationRoute {
+        points: Vec<(f64, f64)>,
+        #[serde(default = "default_speed")]
+        speed_kmh: f64,
+        #[serde(default, rename = "loop")]
+        looped: bool,
+        #[serde(default)]
+        alt: f64,
+    },
+    /// 定位模拟：停在路线上现在走到的地方。
+    LocationStop,
     /// 停掉虚拟机。默认先让安卓把数据落盘；`force` 是直接拔电源。
     Stop {
         #[serde(default)]
@@ -274,6 +298,7 @@ mod server {
         /// 内存气球（空闲页上报）的计数；没有这个设备时是 `None`。
         pub balloon: Option<Arc<peregrine_vmm::virtio::balloon::BalloonStats>>,
         pub recorder: crate::record::Recorder,
+        pub gnss: crate::location::Gnss,
     }
 
     /// `info` 的 `memory`：进程占了多少，安卓一共还回来多少（累计，都是 MiB）。
@@ -421,6 +446,7 @@ mod server {
                         "handler_ns": handler_ns,
                         "blk": blk,
                         "memory": memory(t),
+                        "location": t.gnss.status(),
                         "recording": t.recorder.status().map(|(file, elapsed)| json!({
                             "file": file.to_string_lossy(),
                             "seconds": (elapsed.as_secs_f64() * 10.0).round() / 10.0,
@@ -509,6 +535,15 @@ mod server {
                     Vec::new(),
                 ))
             }
+            Request::Location { lat, lon, alt } => {
+                let status = t.gnss.set(crate::location::Fix { alt, ..crate::location::Fix::at(lat, lon) })?;
+                Ok((json!(status), Vec::new()))
+            }
+            Request::LocationRoute { points, speed_kmh, looped, alt } => {
+                let status = t.gnss.walk(points, speed_kmh, looped, alt)?;
+                Ok((json!(status), Vec::new()))
+            }
+            Request::LocationStop => Ok((json!(t.gnss.halt()), Vec::new())),
             Request::Stop { force } => {
                 if let Some(machine) = t.machine.upgrade() {
                     if force {
@@ -590,6 +625,15 @@ mod tests {
             Request::Record { file: "/tmp/a.mp4".into(), rotation: 0 }
         );
         assert_eq!(parse(r#"{"token":"t","cmd":"record_stop"}"#), Request::RecordStop);
+        assert_eq!(
+            parse(r#"{"token":"t","cmd":"location","lat":31.2,"lon":121.5}"#),
+            Request::Location { lat: 31.2, lon: 121.5, alt: 0.0 }
+        );
+        assert_eq!(
+            parse(r#"{"token":"t","cmd":"location_route","points":[[1,2],[3,4]],"loop":true}"#),
+            Request::LocationRoute { points: vec![(1.0, 2.0), (3.0, 4.0)], speed_kmh: 5.0, looped: true, alt: 0.0 }
+        );
+        assert_eq!(parse(r#"{"token":"t","cmd":"location_stop"}"#), Request::LocationStop);
         // 没有 token 的命令不接受。
         assert!(serde_json::from_str::<Envelope>(r#"{"cmd":"stop"}"#).is_err());
     }

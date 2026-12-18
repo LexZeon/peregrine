@@ -62,6 +62,15 @@ fn tools() -> Value {
           "inputSchema": { "type": "object", "required": ["path"], "properties": {
               "path": { "type": "string", "description": "存到这台电脑上的哪个 .mp4 文件" } } } },
         { "name": "record_stop", "description": "停止录屏并写完文件，返回文件路径、时长、帧数。", "inputSchema": no_args },
+        { "name": "set_location", "description": "定位模拟：让安卓里的 GPS 报这个位置（地图、游戏等应用拿到的就是它）。给 route 时从第一个点开始沿路线匀速走，走完停在终点。",
+          "inputSchema": { "type": "object", "properties": {
+              "lat": { "type": "number", "description": "纬度（度，北正南负）" },
+              "lon": { "type": "number", "description": "经度（度，东正西负）" },
+              "alt": { "type": "number", "description": "海拔，米，默认 0" },
+              "route": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                         "description": "沿路线走：[[纬度, 经度], …]，至少两个点。给了就不看 lat / lon" },
+              "speed_kmh": { "type": "number", "description": "沿路线走的速度，千米每小时，默认 5（步行）" },
+              "loop": { "type": "boolean", "description": "走完回到起点接着绕，默认 false" } } } },
         { "name": "pull_file", "description": "把安卓里的一个文件取回这台电脑。取回失败时本机原来的同名文件不动。",
           "inputSchema": { "type": "object", "required": ["remote", "local"], "properties": {
               "remote": { "type": "string" },
@@ -256,6 +265,28 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
             let bytes = target.adb(ADB_TIMEOUT)?.push(&mut file, remote, 0o644, 0)?;
             Ok(vec![text(format!("传了 {bytes} 字节。"))])
         }
+        "set_location" => {
+            let alt = args["alt"].as_f64().unwrap_or(0.0);
+            let request = match args["route"].as_array() {
+                Some(route) => {
+                    let points = route
+                        .iter()
+                        .map(|p| match (p[0].as_f64(), p[1].as_f64()) {
+                            (Some(lat), Some(lon)) => Ok((lat, lon)),
+                            _ => Err(anyhow::anyhow!("route 里的每个点要是 [纬度, 经度]")),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let speed_kmh = args["speed_kmh"].as_f64().unwrap_or(peregrine_runtime::location::DEFAULT_SPEED_KMH);
+                    Request::LocationRoute { points, speed_kmh, looped: args["loop"].as_bool().unwrap_or(false), alt }
+                }
+                None => match (args["lat"].as_f64(), args["lon"].as_f64()) {
+                    (Some(lat), Some(lon)) => Request::Location { lat, lon, alt },
+                    _ => bail!("要给 lat 和 lon（或者 route）"),
+                },
+            };
+            let reply = target.control()?.call(&request)?;
+            Ok(vec![text(format!("定位现在是：{}", reply.json))])
+        }
         "record_start" => {
             let path = std::path::absolute(string(args, "path")?)?;
             let rotation = ctl::android_rotation(target);
@@ -399,7 +430,7 @@ mod tests {
         let list = ask(&target, json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        for expected in ["status", "start", "stop", "screenshot", "tap", "swipe", "key", "type_text", "clipboard", "shell", "launch_app", "install_apk", "record_start", "record_stop"] {
+        for expected in ["status", "start", "stop", "screenshot", "tap", "swipe", "key", "type_text", "clipboard", "shell", "launch_app", "install_apk", "record_start", "record_stop", "set_location"] {
             assert!(names.contains(&expected), "缺工具 {expected}");
         }
         for tool in tools {

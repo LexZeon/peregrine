@@ -12,6 +12,7 @@ mod background_writer;
 pub mod control;
 pub mod ime;
 pub mod instances;
+pub mod location;
 pub mod paths;
 #[cfg(target_arch = "aarch64")]
 mod provision;

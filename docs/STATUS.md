@@ -102,6 +102,10 @@
 - [x] 录屏（`crates/peregrine-runtime/src/record.rs`，只在 macOS 上）：画面从显存取、声音从虚拟声卡分一份，主机用硬件编码写 MP4
       （H.264 + AAC），不经过安卓；`peregrine record`、控制通道 `record` / `record_stop`、MCP `record_start` / `record_stop`、
       播放器侧边栏「录屏」和 ⌥⌘R（存到「影片/Peregrine」）。竖屏时文件里记着旋转，播放器里是正的
+- [x] 定位模拟（`crates/peregrine-runtime/src/location.rs`）：镜像里的定位服务每秒经 hvc7 问一次位置，主机答 GnssLogger 格式的
+      `Fix` 行；停在一点或沿路线（几个点、GPX）匀速走；`peregrine location`、控制通道 `location` / `location_route` /
+      `location_stop`、MCP `set_location`、播放器侧边栏「定位」面板（⇧⌘L）。位置存在实例目录的 `location.json`，下次开机接着用。
+      验证工具 `tools/guest-location`（在安卓里要 GPS、把收到的位置记进 logcat）
 - [x] 一句话安装脚本（macOS 和 Windows 11 ARM64 真机实测过，Windows 上 `-WithGpu` 在本机编译 gfxstream）
 
 已知的问题：
@@ -134,5 +138,5 @@
 还没做的：
 
 - [ ] Windows x64 上的 GPU 加速实测（库照样能构建，但 x64 上安卓还起不来）
-- [ ] 蓝牙、电话、定位、摄像头、麦克风的主机侧
+- [ ] 蓝牙、电话、摄像头、麦克风的主机侧
 - [ ] 与现有模拟器的性能对比

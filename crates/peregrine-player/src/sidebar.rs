@@ -21,6 +21,8 @@ pub struct State {
     pub has_keymap: bool,
     /// 接着手柄（在底下那组按钮上面标一下）。
     pub gamepad: bool,
+    /// 「定位」面板开着。
+    pub location: bool,
     /// 正在录屏：「录屏」按钮变红、改叫「停止」。
     pub recording: bool,
 }
@@ -48,9 +50,10 @@ const MIDDLE: [Button; 4] = [
     Button { icon: Icon::Recents, label: ("任务", "Recents"), command: Command::Recents },
     Button { icon: Icon::Apps, label: ("应用", "Apps"), command: Command::Apps },
 ];
-const BOTTOM: [Button; 6] = [
+const BOTTOM: [Button; 7] = [
     Button { icon: Icon::Rotate, label: ("旋转", "Rotate"), command: Command::Rotate },
     Button { icon: Icon::Folder, label: ("文件", "Files"), command: Command::Files },
+    Button { icon: Icon::Pin, label: ("定位", "GPS"), command: Command::Location },
     Button { icon: Icon::Camera, label: ("截图", "Capture"), command: Command::Screenshot },
     Button { icon: Icon::Record, label: ("录屏", "Record"), command: Command::Record },
     Button { icon: Icon::Fullscreen, label: ("全屏", "Full"), command: Command::Fullscreen },
@@ -105,6 +108,7 @@ fn paint_button(ui: &mut egui::Ui, button: &Button, rect: Rect, compact: bool, s
         Command::Editor => state.editor,
         Command::Hints => state.hints,
         Command::Files => state.files,
+        Command::Location => state.location,
         _ => false,
     };
     let dim = button.command == Command::Hints && !state.has_keymap;

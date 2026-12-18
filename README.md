@@ -51,6 +51,7 @@ It comes in two parts, installed together or separately:
 - 🧠 **Gives memory back.** When Android frees memory (say, after you close a big game), Peregrine hands it back to your Mac within seconds instead of holding on to it.
 - 🔊 **Sound.** Android plays through your Mac's default output and follows you to headphones and Bluetooth. Games' low-latency audio works too. Change the volume in Android's Settings → Sound.
 - 📱 **Feels like a phone.** A slim sidebar with keymap, key hints, back, home, recents, all apps, screenshot, full screen and quit. Esc is Android's Back.
+- 📍 **Location.** Set where Android thinks it is: paste coordinates from a map, pick a city, or step 10 m in any direction, and apps that use GPS get that place. From the command line it can also walk a route (a list of points or a GPX file) at the speed you choose.
 - 🎬 **Screen recording.** One click (or ⌥⌘R) records the screen and sound to an MP4 in Movies → Peregrine. The Mac's hardware encoder does the work, so games don't slow down. macOS only for now.
 - 🌏 **English and Chinese.** The app follows your Mac's languages (Chinese if it is in your list, English otherwise). Switch any time from the launcher's first row or Peregrine → 语言 / Language in the menu bar; the change takes effect at once.
 - 🌐 **Networking without admin rights.** Android sees a Wi-Fi network; on the Mac it is a user-space NAT (TCP, UDP, DNS, ping).
@@ -193,6 +194,7 @@ Peregrine 在 Apple 芯片的 Mac 上跑安卓 17（谷歌给虚拟设备出的 
 - 🧠 **用完的内存还给电脑。** 安卓释放的内存（比如关掉一个大型游戏后）几秒内就还给 Mac，不会一直占着。
 - 🔊 **有声音。** 安卓的声音从 Mac 的默认输出设备放出来，插耳机、连蓝牙时自动跟过去。游戏的低延迟音频也有声。音量在安卓的「设置 → 声音」里调。
 - 📱 **像手机一样操作。** 窗口右侧一条细侧边栏：键位、按键提示、返回、主页、多任务、所有应用、截图、全屏、退出。Esc 就是安卓的「返回」。
+- 📍 **定位模拟。** 设安卓以为自己在哪：粘贴地图上复制的坐标、点一个城市，或者朝东南西北挪 10 米，用 GPS 的应用拿到的就是这里。命令行还能按设定的速度沿路线走（几个点或者 GPX 文件）。
 - 🎬 **录屏。** 点一下（或 ⌥⌘R）把画面和声音录成 MP4，存在「影片」里的 Peregrine 文件夹。用 Mac 的硬件编码，游戏不会因此变卡。目前只在 macOS 上有。
 - 🌏 **中文和英文。** 界面跟着 Mac 的语言走（语言列表里有中文就用中文，否则英文）。启动器第一行、菜单栏的 Peregrine → 语言 / Language 都能随时切换，马上生效。
 - 🌐 **联网不用管理员权限。** 安卓里看到的是一个 Wi-Fi；Mac 这边是用户态的 NAT（TCP、UDP、DNS、ping）。
