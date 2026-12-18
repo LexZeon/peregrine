@@ -128,6 +128,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> tap X Y` / `swipe X1 Y1 X2 Y2 [--ms N]` | 触摸。直接进虚拟触摸屏，坐标是屏幕像素 |
 | `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
 | `peregrine -i <实例> type 文字` | 往当前有焦点的输入框里打字，中文、emoji 等任何文字都行（先 `tap` 一下输入框；没有输入框有焦点时报错） |
+| `peregrine -i <实例> clipboard [文字]` | 不给文字时打印安卓剪贴板里的文字，给了就把安卓的剪贴板设成它（约 10 毫秒；要「用电脑的输入法」是当前输入法） |
 | `peregrine -i <实例> shell <命令…>` | 在安卓里执行命令，退出码原样带回 |
 | `peregrine -i <实例> install [-r] [-g] app.apk` | 装包；也可以是分包 `.xapk` / `.apks` / `.apkm`（几个 APK 一起装，里面的 OBB 放好；数据包没放全时报出来，再装一次只补没放好的） |
 | `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件。`pull` 先收进临时文件，成功了才替换本地同名文件；本地路径是文件夹时放进去 |
@@ -152,7 +153,8 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 开机完成后会自动关掉锁屏并保持亮屏（`boot --keep-lock-screen` / `--allow-sleep` 可以关掉这两件事）。
 还会装好并启用「用电脑的输入法」（`io.github.lexzeon.peregrine.ime`，源码和构建脚本在 `tools/peregrine-ime`，
 构建好的安装包在 `crates/peregrine-runtime/assets/`，编进 `peregrine` 里）：一个没有界面的安卓输入法，经 adb 的抽象套接字
-`peregrine_ime` 收主机送来的字、报告输入框焦点和光标位置，只接受 adb（shell / root）连进来。只在第一次装上时把它设成
+`peregrine_ime` 收主机送来的字、报告输入框焦点和光标位置，读写剪贴板（安卓 10 起只有默认输入法能在后台读剪贴板），
+只接受 adb（shell / root）连进来。只在第一次装上时把它设成
 默认输入法，之后用户在安卓设置里换成别的就不再换回来；按安装包内容判断要不要更新（记在 `/data/local/tmp/peregrine-ime.stamp`）。
 `boot --no-input-method` 不装它。用户换成别的输入法后，`type` 和 `type_text` 对英文、数字和常见符号退回 `input text`。
 跑性能测试时给 `boot` 加 `--no-serial-logcat`：它停掉把 logcat 写到串口的服务，空闲时虚拟机陷出从每秒两千多次降到
@@ -208,7 +210,7 @@ claude mcp add peregrine -- peregrine mcp
 ```
 
 工具：`status`、`start`（没在运行就启动并等到可用）、`stop`、`screenshot`（PNG，约 5 毫秒）、`tap`、`swipe`、`key`、
-`type_text`、`shell`、`launch_app`、`install_apk`、`push_file`、`pull_file`。坐标都是屏幕像素，和截图一一对应。
+`type_text`、`clipboard`（读安卓的剪贴板，给了 `text` 就设成它）、`shell`、`launch_app`、`install_apk`、`push_file`、`pull_file`。坐标都是屏幕像素，和截图一一对应。
 
 ### 图形界面
 
@@ -257,6 +259,13 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 每行的「存到下载」存进电脑的「下载」文件夹，同名时另起「名字 (1)」。取的时候和拖入文件共用画面下方那张进度卡片，
 都是先收进临时文件、收完才改名，失败不留半个文件。面板开着时画面经过 CPU 拷贝，键盘不给安卓，Esc 关上。
 隐藏参数 `--files-png <文件>` 连上已经在运行的那台安卓，把面板画成 PNG（不开窗口），改面板的样子后用它看。
+
+剪贴板互通（只传文字，`clipboard.rs`）：安卓里复制的文字马上放进电脑的剪贴板；电脑上复制的文字在安卓里有输入框得到焦点时
+交过去（之后输入框一直有焦点、窗口在前台时每秒看一次电脑剪贴板的计数）。不在没有输入框时交，是因为安卓 13 起剪贴板一变
+左下角就弹几秒「已复制」预览，玩游戏时会盖住摇杆；安卓 17 只对 adb shell 设的剪贴板才不弹，输入法设的压不住。
+两边都认得自己刚放进去的文字、不再传回去。开关在 macOS 菜单栏「安卓 → 和电脑共用剪贴板」和启动器的「剪贴板」，
+存在 `player.json` 的 `clipboard`（默认开）；安卓里换成别的输入法时不起作用。Windows 上还没接电脑那边的剪贴板。
+改了 `tools/peregrine-ime` 之后要重新构建安装包：工具链（JDK、r8、aapt2、apksig，都从官方下载）放在仓库外，见 `build.sh` 开头。
 
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`
 （`PEREGRINE_HOME` 可以改这个根目录）。播放器里的安卓同样开着控制通道，上面那些命令对它也能用。

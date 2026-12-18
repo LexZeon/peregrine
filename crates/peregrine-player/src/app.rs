@@ -433,6 +433,7 @@ fn run(mut args: Args) -> Result<()> {
         profile,
         pinned_profile: args.profile.is_some(),
         key_hints: instance_dir.as_deref().is_some_and(|dir| Settings::load(dir).key_hints),
+        clipboard: instance_dir.as_deref().is_none_or(|dir| Settings::load(dir).clipboard),
         instance: instance_dir,
         boost: _android.as_ref().map(|vm| vm.boost.clone()),
         gpu_direct: !args.copy_frames && _android.as_ref().is_some_and(|vm| vm.gpu == "gfxstream"),

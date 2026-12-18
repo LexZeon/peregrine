@@ -13,5 +13,6 @@ public class InputMethodService {
     public void onStartInput(EditorInfo attribute, boolean restarting) { throw new RuntimeException("Stub!"); }
     public void onFinishInput() { throw new RuntimeException("Stub!"); }
     public void onUpdateCursorAnchorInfo(CursorAnchorInfo cursorAnchorInfo) { throw new RuntimeException("Stub!"); }
+    public Object getSystemService(String name) { throw new RuntimeException("Stub!"); }
     public InputConnection getCurrentInputConnection() { throw new RuntimeException("Stub!"); }
 }

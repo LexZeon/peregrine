@@ -44,6 +44,8 @@ fn tools() -> Value {
           "inputSchema": { "type": "object", "required": ["key"], "properties": { "key": { "type": "string" } } } },
         { "name": "type_text", "description": "往当前有焦点的输入框里打字，中文、日文、emoji 等任何文字都行；先点一下输入框。",
           "inputSchema": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } } },
+        { "name": "clipboard", "description": "读安卓剪贴板里的文字；给了 text 就把安卓的剪贴板设成它（之后在安卓里长按输入框可以粘贴）。",
+          "inputSchema": { "type": "object", "properties": { "text": { "type": "string", "description": "要放进剪贴板的文字；不给就是读" } } } },
         { "name": "shell", "description": "在安卓里执行一条 shell 命令（身份是 shell 用户；userdebug 镜像里可以用 su 0 提权），返回输出和退出码。",
           "inputSchema": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" } } } },
         { "name": "launch_app", "description": "按包名启动一个应用（相当于在桌面上点它的图标）。",
@@ -210,6 +212,13 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
             ctl::type_text(target, string(args, "text")?)?;
             done()
         }
+        "clipboard" => match args["text"].as_str() {
+            Some(new) => {
+                ctl::set_clipboard(target, new)?;
+                done()
+            }
+            None => Ok(vec![text(ctl::clipboard(target)?)]),
+        },
         "shell" => shell(target, string(args, "command")?),
         "launch_app" => {
             let package = string(args, "package")?;
@@ -368,7 +377,7 @@ mod tests {
         let list = ask(&target, json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        for expected in ["status", "start", "stop", "screenshot", "tap", "swipe", "key", "type_text", "shell", "launch_app", "install_apk"] {
+        for expected in ["status", "start", "stop", "screenshot", "tap", "swipe", "key", "type_text", "clipboard", "shell", "launch_app", "install_apk"] {
             assert!(names.contains(&expected), "缺工具 {expected}");
         }
         for tool in tools {

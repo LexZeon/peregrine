@@ -80,6 +80,8 @@ pub struct Session {
     pub instance: Option<PathBuf>,
     /// 画面上标出按键（上次的选择）。
     pub key_hints: bool,
+    /// 电脑和安卓共用剪贴板（上次的选择）。
+    pub clipboard: bool,
     /// 性能保持：有输入时告诉它，让它马上开（见 `peregrine_hv::HostBoost::poke`）。
     pub boost: Option<Arc<peregrine_hv::HostBoost>>,
     /// 安卓用的是显卡渲染（gfxstream）：试着让渲染器直接画到窗口上，画面不经过 CPU。
@@ -156,6 +158,8 @@ struct App {
 
     /// 和安卓里「用电脑的输入法」的连接（没开 adb 时没有）。
     ime: Option<Arc<ime::Link>>,
+    /// 电脑和安卓共用剪贴板；关着时是 `None`。
+    clipboard: Option<crate::clipboard::Sync>,
     /// 安卓里有输入框有焦点：键盘用来打字，不当游戏键位。
     typing: bool,
     /// 输入框的光标在安卓屏幕上的位置：横坐标、上沿、下沿。
@@ -219,6 +223,7 @@ pub fn run(
     let engine = Engine::new(session.profile.clone());
     let hints = session.key_hints;
     crate::menu::set_checked(Command::Hints, hints);
+    crate::menu::set_checked(Command::Clipboard, session.clipboard);
     let mut app = App {
         engine,
         proxy: event_loop.create_proxy(),
@@ -259,6 +264,7 @@ pub fn run(
         gamepads: Gamepads::new(),
         pad_events: Vec::new(),
         ime,
+        clipboard: session.clipboard.then(crate::clipboard::Sync::default),
         typing: false,
         ime_cursor: None,
         ime_allowed: false,
@@ -525,9 +531,10 @@ impl App {
             Command::Screenshot => self.screenshot(),
             Command::Files if self.files.is_some() => self.close_files(),
             Command::Files => self.open_files(),
+            Command::Clipboard => self.toggle_clipboard(),
             Command::Language(choice) => {
                 crate::i18n::choose(choice);
-                crate::menu::rebuild(self.hints);
+                crate::menu::rebuild(self.hints, self.clipboard.is_some());
                 self.update_title();
                 self.ui_changed();
             }
@@ -682,6 +689,38 @@ impl App {
     fn notice(&mut self, text: String) {
         self.status = Some((text, Some(Instant::now() + STATUS_SHOWN)));
         self.update_title();
+    }
+
+    fn toggle_clipboard(&mut self) {
+        let on = self.clipboard.is_none();
+        self.clipboard = on.then(crate::clipboard::Sync::default);
+        crate::menu::set_checked(Command::Clipboard, on);
+        if on {
+            self.sync_clipboard(true);
+        }
+        if let Some(instance) = &self.session.instance {
+            let mut settings = crate::settings::Settings::load(instance);
+            settings.clipboard = on;
+            if let Err(e) = settings.save(instance) {
+                log::warn!("记不住共用剪贴板的开关：{e:#}");
+            }
+        }
+    }
+
+    /// 电脑的剪贴板变了就交给安卓（`now` 为真时不管到没到点都看一次：窗口刚拿到焦点、输入框刚得到焦点）。
+    ///
+    /// 只在安卓里有输入框有焦点时交：安卓 13 起剪贴板一变，左下角就弹几秒「已复制」的预览，
+    /// 玩游戏时盖住摇杆。真要粘贴时一定先点了输入框，那时再交不晚，弹出来也正好当提示。
+    fn sync_clipboard(&mut self, now: bool) {
+        if !self.typing {
+            if let Some(sync) = &mut self.clipboard {
+                sync.pause();
+            }
+            return;
+        }
+        let Some(sync) = &mut self.clipboard else { return };
+        let ime = &self.ime;
+        sync.poll(Instant::now(), now, |text| ime.as_ref().is_some_and(|link| link.set_clipboard(text)));
     }
 
     fn toggle_hints(&mut self) {
@@ -1004,8 +1043,15 @@ impl App {
                     // 正按着的游戏键先松开（不然角色一直往前走），鼠标视角也退出来，好点输入框。
                     self.release_everything();
                 }
+                self.sync_clipboard(true);
             }
             ime::Event::Cursor { x, top, bottom } => self.ime_cursor = Some((x, top, bottom)),
+            ime::Event::Clipboard(text) => {
+                if let Some(sync) = &mut self.clipboard {
+                    sync.guest_copied(text);
+                }
+                return;
+            }
         }
         self.sync_ime();
     }
@@ -1299,8 +1345,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.ui_changed();
             }
             WindowEvent::Focused(focused) => {
-                if !focused {
+                if focused {
+                    self.sync_clipboard(true);
+                } else {
                     self.release_everything();
+                    if let Some(sync) = &mut self.clipboard {
+                        sync.pause();
+                    }
                 }
                 self.canvas.on_event(&window, &event);
             }
@@ -1423,6 +1474,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.ui_changed();
         }
         self.gamepad();
+        if self.clipboard.as_ref().and_then(|sync| sync.next_poll()).is_some_and(|at| now >= at) {
+            self.sync_clipboard(false);
+        }
         if self.canvas.next_repaint.is_some_and(|at| now >= at) {
             self.canvas.next_repaint = None;
             self.ui_changed();
@@ -1436,6 +1490,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let mut wake = self.last_tick + TICK;
         if let Some(at) = self.canvas.next_repaint {
+            wake = wake.min(at);
+        }
+        if let Some(at) = self.clipboard.as_ref().and_then(|sync| sync.next_poll()) {
             wake = wake.min(at);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));

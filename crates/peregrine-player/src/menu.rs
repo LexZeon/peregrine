@@ -28,12 +28,14 @@ pub enum Command {
     Screenshot,
     /// 打开 / 关上「文件」面板（把安卓里的文件取到电脑上）。
     Files,
+    /// 电脑和安卓共用剪贴板（开 / 关）。
+    Clipboard,
     /// 换界面语言（菜单栏「语言」里的三项）。
     Language(crate::i18n::Choice),
 }
 
 impl Command {
-    const ALL: [Command; 13] = [
+    const ALL: [Command; 14] = [
         Command::Quit,
         Command::Editor,
         Command::Hints,
@@ -44,6 +46,7 @@ impl Command {
         Command::Apps,
         Command::Screenshot,
         Command::Files,
+        Command::Clipboard,
         Command::Language(crate::i18n::Choice::Auto),
         Command::Language(crate::i18n::Choice::Zh),
         Command::Language(crate::i18n::Choice::En),
@@ -75,15 +78,16 @@ pub fn install(proxy: EventLoopProxy<UserEvent>) {
     mac::install();
 }
 
-/// 换了界面语言后重建菜单栏（菜单项的字是建的时候定下的）。按键提示的勾照旧。
-pub fn rebuild(hints: bool) {
+/// 换了界面语言后重建菜单栏（菜单项的字是建的时候定下的）。按键提示、共用剪贴板的勾照旧。
+pub fn rebuild(hints: bool, clipboard: bool) {
     #[cfg(target_os = "macos")]
     {
         mac::build();
         mac::set_checked(Command::Hints, hints);
+        mac::set_checked(Command::Clipboard, clipboard);
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = hints;
+    let _ = (hints, clipboard);
 }
 
 /// 系统要这个程序退出（Dock 上的「退出」、注销、关机），正等着我们落盘后自己结束。
@@ -191,7 +195,7 @@ mod mac {
             if let Command::Language(choice) = command {
                 unsafe { item.setState((choice == crate::i18n::choice()) as isize) };
             }
-            if command == Command::Hints {
+            if matches!(command, Command::Hints | Command::Clipboard) {
                 self.checkable.push((command, item.clone()));
             }
             menu.addItem(&item);
@@ -256,6 +260,7 @@ mod mac {
         b.separator(&menu);
         b.command(&menu, t!("截图", "Screenshot"), Command::Screenshot, "s", CMD | SHIFT);
         b.command(&menu, t!("安卓里的文件…", "Files on Android…"), Command::Files, "o", CMD | SHIFT);
+        b.command(&menu, t!("和电脑共用剪贴板", "Share Clipboard with This Computer"), Command::Clipboard, "", CMD);
 
         let menu = b.submenu(&main, t!("键位", "Keys"));
         b.command(&menu, t!("编辑键位…", "Edit Key Mapping…"), Command::Editor, "k", CMD);

@@ -116,6 +116,8 @@ pub struct Settings {
     pub key_hints: bool,
     /// 安卓的声音从电脑放出来（默认开）。关掉时不给安卓声卡，安卓把声音丢掉。
     pub sound: bool,
+    /// 电脑和安卓共用剪贴板（只传文字，默认开）。
+    pub clipboard: bool,
 }
 
 impl Default for Settings {
@@ -132,6 +134,7 @@ impl Default for Settings {
             skip_launcher: false,
             key_hints: false,
             sound: true,
+            clipboard: true,
         }
     }
 }

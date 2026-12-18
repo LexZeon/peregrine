@@ -1,5 +1,7 @@
 package io.github.lexzeon.peregrine.ime;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.inputmethodservice.InputMethodService;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -27,10 +29,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *
  * <p>消息（两个方向一样）：1 字节类型、4 字节大端长度、内容。
  * <ul>
- *   <li>主机 → 安卓：{@code 'C'} 上屏的文字（UTF-8）；{@code 'P'} 正在拼写的文字（UTF-8，空表示清掉）。
+ *   <li>主机 → 安卓：{@code 'C'} 上屏的文字（UTF-8）；{@code 'P'} 正在拼写的文字（UTF-8，空表示清掉）；
+ *       {@code 'K'} 把安卓的剪贴板设成这段文字（UTF-8）；{@code 'k'} 问安卓的剪贴板里是什么（内容为空）。
  *   <li>安卓 → 主机：{@code 'F'} 输入框焦点（1 字节 0/1，再 4 字节 inputType）；
- *       {@code 'R'} 光标位置（3 个 4 字节整数：横坐标、上沿、下沿，屏幕像素）。
+ *       {@code 'R'} 光标位置（3 个 4 字节整数：横坐标、上沿、下沿，屏幕像素）；
+ *       {@code 'K'} 剪贴板里的文字：安卓里有人复制了文字时发给所有连着的主机，回答 {@code 'k'} 时只发给问的那个。
  * </ul>
+ *
+ * <p>剪贴板放在输入法里做，是因为安卓 10 起只有当前的默认输入法（和前台应用）能在后台读剪贴板。
  */
 public final class PeregrineIme extends InputMethodService {
     private static final String TAG = "PeregrineIme";
@@ -38,6 +44,8 @@ public final class PeregrineIme extends InputMethodService {
     /** adbd 以 shell（2000）身份运行，userdebug 上 adb root 以后是 root（0）。别的应用不许连进来往输入框里塞字。 */
     private static final int SHELL_UID = 2000;
     private static final int MAX_MESSAGE = 1 << 20;
+    /** 剪贴板发给主机时最多这么多字节（主机那边按 1 MiB 收）：再长的截掉，免得一次复制几十 MB 的文字卡住连接。 */
+    private static final int MAX_CLIP = (1 << 20) - 16;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final CopyOnWriteArrayList<DataOutputStream> CLIENTS = new CopyOnWriteArrayList<DataOutputStream>();
@@ -47,11 +55,35 @@ public final class PeregrineIme extends InputMethodService {
     private static volatile PeregrineIme current;
     private static volatile boolean editing;
     private static volatile int inputType;
+    /** 主机刚设进剪贴板的文字：剪贴板随后报「变了」时认出是自己设的，不再发回去（不然两边来回传）。只在主线程用。 */
+    private static String fromHost;
+    private ClipboardManager clipboard;
+    private final ClipboardManager.OnPrimaryClipChangedListener onClip = new ClipboardManager.OnPrimaryClipChangedListener() {
+        @Override
+        public void onPrimaryClipChanged() {
+            String text = clipText();
+            if (text == null) {
+                return;
+            }
+            if (text.equals(fromHost)) {
+                fromHost = null;
+                return;
+            }
+            fromHost = null;
+            for (DataOutputStream out : CLIENTS) {
+                sendClip(out, text);
+            }
+        }
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         current = this;
+        clipboard = (ClipboardManager) getSystemService("clipboard");
+        if (clipboard != null) {
+            clipboard.addPrimaryClipChangedListener(onClip);
+        }
         synchronized (LOCK) {
             if (!serving) {
                 serving = true;
@@ -69,6 +101,9 @@ public final class PeregrineIme extends InputMethodService {
 
     @Override
     public void onDestroy() {
+        if (clipboard != null) {
+            clipboard.removePrimaryClipChangedListener(onClip);
+        }
         if (current == this) {
             current = null;
             setEditing(false, 0);
@@ -197,10 +232,18 @@ public final class PeregrineIme extends InputMethodService {
                 byte[] payload = new byte[length];
                 in.readFully(payload);
                 final String text = new String(payload, StandardCharsets.UTF_8);
+                final DataOutputStream asker = out;
                 MAIN.post(new Runnable() {
                     @Override
                     public void run() {
-                        apply(type, text);
+                        if (type == 'K') {
+                            setClip(text);
+                        } else if (type == 'k') {
+                            String clip = clipText();
+                            sendClip(asker, clip == null ? "" : clip);
+                        } else {
+                            apply(type, text);
+                        }
                     }
                 });
             }
@@ -227,6 +270,64 @@ public final class PeregrineIme extends InputMethodService {
             connection.setComposingText(text, 1);
             if (text.isEmpty()) {
                 connection.finishComposingText();
+            }
+        }
+    }
+
+    /** 剪贴板里的文字；没有、不是文字或者读不到（不再是默认输入法）时是 null。只在主线程调。 */
+    private static String clipText() {
+        PeregrineIme ime = current;
+        ClipboardManager manager = ime == null ? null : ime.clipboard;
+        if (manager == null) {
+            return null;
+        }
+        ClipData clip;
+        try {
+            clip = manager.getPrimaryClip();
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (clip == null || clip.getItemCount() == 0) {
+            return null;
+        }
+        CharSequence text = clip.getItemAt(0).getText();
+        return text == null ? null : text.toString();
+    }
+
+    private static void setClip(String text) {
+        PeregrineIme ime = current;
+        ClipboardManager manager = ime == null ? null : ime.clipboard;
+        if (manager == null) {
+            return;
+        }
+        String now = clipText();
+        if (text.equals(now)) {
+            return;
+        }
+        fromHost = text;
+        try {
+            manager.setPrimaryClip(ClipData.newPlainText("Peregrine", text));
+        } catch (RuntimeException e) {
+            fromHost = null;
+            Log.w(TAG, "设剪贴板失败：" + e);
+        }
+    }
+
+    private static void sendClip(DataOutputStream out, String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        int length = Math.min(bytes.length, MAX_CLIP);
+        // 截断落在一个字的中间时退到这个字的开头，主机那边收到的还是合法的 UTF-8。
+        while (length < bytes.length && length > 0 && (bytes[length] & 0xC0) == 0x80) {
+            length--;
+        }
+        synchronized (out) {
+            try {
+                out.writeByte('K');
+                out.writeInt(length);
+                out.write(bytes, 0, length);
+                out.flush();
+            } catch (IOException e) {
+                CLIENTS.remove(out);
             }
         }
     }

@@ -370,7 +370,7 @@ impl Page {
             });
             if picked != current {
                 crate::i18n::choose(picked);
-                crate::menu::rebuild(false);
+                crate::menu::rebuild(false, false);
                 ui.ctx().request_repaint();
             }
             ui.end_row();
@@ -416,6 +416,10 @@ impl Page {
 
             ui.label(t!("声音", "Sound"));
             ui.checkbox(&mut self.settings.sound, t!("从这台电脑放出安卓的声音", "Play Android's sound on this computer"));
+            ui.end_row();
+
+            ui.label(t!("剪贴板", "Clipboard"));
+            ui.checkbox(&mut self.settings.clipboard, t!("和电脑共用（只传文字）", "Share with this computer (text only)"));
             ui.end_row();
 
             ui.label(t!("刷新率", "Refresh rate"));
@@ -713,7 +717,7 @@ impl ApplicationHandler<UserEvent> for LauncherApp {
             }
             UserEvent::Command(Command::Language(choice)) => {
                 crate::i18n::choose(choice);
-                crate::menu::rebuild(false);
+                crate::menu::rebuild(false, false);
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

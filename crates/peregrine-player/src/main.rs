@@ -8,6 +8,7 @@
 mod i18n;
 #[cfg(target_arch = "aarch64")]
 mod app;
+mod clipboard;
 #[cfg(target_arch = "aarch64")]
 mod drag_out;
 mod drop_ui;

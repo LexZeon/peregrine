@@ -4,6 +4,8 @@
 //!
 //! 它反过来告诉主机：输入框什么时候得到、失去焦点（播放器据此打开电脑的输入法、暂停键位映射，
 //! 免得在聊天框里打 W 时角色往前走），光标在屏幕上哪里（电脑输入法的候选窗放在它旁边）。
+//!
+//! 剪贴板也走它：安卓 10 起只有默认输入法能在后台读剪贴板。安卓里复制了文字它报上来，主机也能把文字放进安卓的剪贴板。
 //! 消息格式见 `PeregrineIme.java` 开头。
 
 use std::io::{self, Read, Write};
@@ -21,20 +23,24 @@ const SERVICE: &str = "localabstract:peregrine_ime";
 const STAMP: &str = "/data/local/tmp/peregrine-ime.stamp";
 /// 连不上安卓里的输入法时隔多久再试（开机头几秒它还没起来；用户也可能换成了别的输入法）。
 const RETRY: Duration = Duration::from_secs(2);
-/// 安卓发来的单条消息不会这么大，超过就是流乱了。
-const MAX_EVENT: usize = 4096;
+/// 安卓发来的单条消息不会这么大，超过就是流乱了。剪贴板的文字安卓那边截到这以内。
+const MAX_EVENT: usize = 1 << 20;
+/// 往安卓的剪贴板里放文字最多这么多字节（输入法那边一条消息最多 1 MiB）。
+pub const MAX_CLIP: usize = (1 << 20) - 16;
 
 /// 开机整备时装进安卓的安装包（`tools/peregrine-ime/build.sh` 构建）。
 #[cfg(target_arch = "aarch64")]
 static APK: &[u8] = include_bytes!("../assets/peregrine-ime.apk");
 
 /// 安卓里的输入法报来的事。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// 有输入框得到（`true`）或失去（`false`）焦点。和输入法断开时也报 `false`。
     Editing(bool),
     /// 光标在安卓屏幕上的位置（像素）：横坐标、上沿、下沿。
     Cursor { x: i32, top: i32, bottom: i32 },
+    /// 安卓的剪贴板里现在是这段文字（安卓里有人复制了文字）。主机自己放进去的不会再报回来。
+    Clipboard(String),
 }
 
 /// 开机整备时调用：没装、或者装的不是这一版就装上。第一次装上时设成默认输入法；
@@ -91,6 +97,11 @@ impl Link {
     /// 正在拼写、还没选定的文字，先显示在输入框里；空字符串表示清掉。
     pub fn compose(&self, text: &str) -> bool {
         self.send(b'P', text)
+    }
+
+    /// 把安卓的剪贴板设成这段文字（太长的截到 [`MAX_CLIP`]）。没连上时返回 `false`。
+    pub fn set_clipboard(&self, text: &str) -> bool {
+        self.send(b'K', clip(text))
     }
 
     fn send(&self, kind: u8, text: &str) -> bool {
@@ -173,6 +184,51 @@ pub fn type_text(adb: &Adb, text: &str) -> Result<(), TypeError> {
     stream.write_all(&frame(b'C', text.as_bytes())).and_then(|()| stream.flush()).map_err(TypeError::Io)
 }
 
+/// 读安卓剪贴板里的文字（命令行和 MCP 用）。剪贴板空着、或者里面不是文字时是空字符串。
+pub fn clipboard(adb: &Adb) -> Result<String, TypeError> {
+    let mut stream = adb.open(SERVICE).map_err(|_| TypeError::NotActive)?;
+    stream.write_all(&frame(b'k', b"")).and_then(|()| stream.flush()).map_err(TypeError::Io)?;
+    loop {
+        let mut answer = None;
+        read_one(&mut stream, &mut |event| {
+            if let Event::Clipboard(text) = event {
+                answer = Some(text);
+            }
+        })
+        .map_err(TypeError::Io)?;
+        if let Some(text) = answer {
+            return Ok(text);
+        }
+    }
+}
+
+/// 把安卓的剪贴板设成这段文字（命令行和 MCP 用）。
+pub fn set_clipboard(adb: &Adb, text: &str) -> Result<(), TypeError> {
+    let mut stream = adb.open(SERVICE).map_err(|_| TypeError::NotActive)?;
+    stream.write_all(&frame(b'K', clip(text).as_bytes())).map_err(TypeError::Io)?;
+    // 再问一次、等到回答：输入法按顺序处理，回答到了说明前面那条已经设好了（直接断开的话那条可能还没处理）。
+    stream.write_all(&frame(b'k', b"")).and_then(|()| stream.flush()).map_err(TypeError::Io)?;
+    loop {
+        let mut done = false;
+        read_one(&mut stream, &mut |event| done |= matches!(event, Event::Clipboard(_))).map_err(TypeError::Io)?;
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+/// 截到 [`MAX_CLIP`] 字节以内，不切断一个字。
+pub fn clip(text: &str) -> &str {
+    if text.len() <= MAX_CLIP {
+        return text;
+    }
+    let mut end = MAX_CLIP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(kind);
@@ -208,6 +264,7 @@ fn parse(kind: u8, body: &[u8]) -> Option<Event> {
     match kind {
         b'F' => Some(Event::Editing(*body.first()? != 0)),
         b'R' => Some(Event::Cursor { x: int(0)?, top: int(4)?, bottom: int(8)? }),
+        b'K' => Some(Event::Clipboard(String::from_utf8_lossy(body).into_owned())),
         _ => None,
     }
 }
@@ -234,6 +291,19 @@ mod tests {
         let result = read_events(&mut &bytes[..], &mut |e| events.push(e));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(events, [Event::Editing(true), Event::Cursor { x: 120, top: 300, bottom: 352 }]);
+    }
+
+    #[test]
+    fn clipboard_text_comes_through_and_long_text_is_cut_between_characters() {
+        let bytes = frame(b'K', "复制的文字".as_bytes());
+        let mut events = Vec::new();
+        let _ = read_events(&mut &bytes[..], &mut |e| events.push(e));
+        assert_eq!(events, [Event::Clipboard("复制的文字".into())]);
+        let long = "字".repeat(MAX_CLIP / 3 + 10);
+        let cut = clip(&long);
+        assert!(cut.len() <= MAX_CLIP && cut.len() > MAX_CLIP - 3);
+        assert!(cut.chars().all(|c| c == '字'));
+        assert_eq!(clip("短"), "短");
     }
 
     #[test]

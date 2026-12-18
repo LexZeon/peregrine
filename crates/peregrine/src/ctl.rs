@@ -79,6 +79,8 @@ pub enum Ctl {
     Key { key: String },
     /// 往当前有焦点的输入框里打字，中文等任何语言都行（先点一下输入框）
     Type { text: String },
+    /// 显示安卓剪贴板里的文字；给了文字就把安卓的剪贴板设成它
+    Clipboard { text: Option<String> },
     /// 停掉虚拟机：先让安卓把数据写到磁盘，再断电（一般不到一秒）
     Stop {
         /// 直接拔电源，不等安卓落盘（刚写的数据可能丢）
@@ -207,6 +209,10 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             target.control()?.call(&Request::Key { key, action: KeyAction::Tap })?;
         }
         Ctl::Type { text } => type_text(&target, &text)?,
+        Ctl::Clipboard { text } => match text {
+            Some(text) => set_clipboard(&target, &text)?,
+            None => println!("{}", clipboard(&target)?),
+        },
         Ctl::Stop { force } => stop(&target, force)?,
         Ctl::WaitBoot { timeout, no_network } => return wait_boot(&target, Duration::from_secs(timeout), !no_network),
         Ctl::Shell { command } => {
@@ -274,6 +280,18 @@ pub(crate) fn type_text(target: &Target, text: &str) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// 安卓剪贴板里的文字（经「用电脑的输入法」：安卓 10 起只有默认输入法能在后台读剪贴板）。
+pub(crate) fn clipboard(target: &Target) -> Result<String> {
+    Ok(peregrine_runtime::ime::clipboard(&target.adb(Duration::from_secs(5))?)?)
+}
+
+pub(crate) fn set_clipboard(target: &Target, text: &str) -> Result<()> {
+    if text.len() > peregrine_runtime::ime::MAX_CLIP {
+        bail!("文字太长：剪贴板最多放 {} 字节", peregrine_runtime::ime::MAX_CLIP);
+    }
+    Ok(peregrine_runtime::ime::set_clipboard(&target.adb(Duration::from_secs(5))?, text)?)
 }
 
 /// 等到安卓可以用了：开机完成，开机整备也做完了；`network` 为真时还要等网络通。
