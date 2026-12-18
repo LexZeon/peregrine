@@ -75,6 +75,8 @@
 - [x] 内置 adb 客户端接入命令行：`shell` / `install` / `push` / `pull` / `wait-boot`（用法见 [AGENTS.md](../AGENTS.md)）
 - [x] 播放器（`peregrine-player`）用同一套运行时启动安卓：窗口显示、鼠标点击、键位方案
 - [x] 播放器里拖入文件：APK 和分包（.xapk / .apks / .apkm）安装，OBB 数据包放到对应的游戏目录，其他文件放进「下载」
+- [x] 把安卓里的文件取到电脑上：侧边栏「文件」面板（`files.rs`、`files_ui.rs`），macOS 上拖到访达 / 桌面（文件承诺，
+      松手时才取，`drag_out.rs`），各系统都能「存到下载」
 - [x] 播放器的启动器页面（快速启动 + 设置），按屏幕缩放自动定清晰度；安装脚本在 macOS「应用程序」里放 Peregrine.app、
       在 Windows 开始菜单里加快捷方式（图标由 `tools/make-icon` 生成）
 - [x] 网络：virtio-net + 用户态 NAT（DHCP、DNS、TCP、UDP、ping；不需要管理员权限）。安卓里显示为连着

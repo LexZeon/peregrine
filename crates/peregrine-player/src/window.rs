@@ -33,7 +33,7 @@ use crate::menu::Command;
 use crate::profiles::{self, Store};
 use crate::scale::{Scaler, Viewport};
 use crate::ui::Canvas;
-use crate::{drop_ui, keys, sidebar, typing};
+use crate::{drop_ui, files_ui, keys, sidebar, typing};
 
 /// 标题栏上的提示（拖入文件的结果、截图存在哪）留多久。
 const STATUS_SHOWN: Duration = Duration::from_secs(8);
@@ -61,6 +61,8 @@ pub enum UserEvent {
     Notice(String),
     /// 安卓里的输入框得到、失去焦点，光标挪了（见 `peregrine_runtime::ime`）。
     Ime(ime::Event),
+    /// 「文件」面板要的文件列表读好了。
+    Files(Result<Vec<crate::files::Entry>, String>),
 }
 
 pub struct Session {
@@ -131,6 +133,13 @@ struct App {
     commands: Vec<Command>,
     editor: Option<Editor>,
     editor_action: Option<keymap_ui::Action>,
+    /// 「文件」面板（把安卓里的文件取到电脑上）。
+    files: Option<files_ui::Panel>,
+    files_action: Option<files_ui::Action>,
+    /// 面板里按住了这一行、开始拖了：下一次鼠标挪动时交给系统的拖放。
+    drag_armed: Option<crate::files::Entry>,
+    /// 鼠标左键按着（面板开着时才记）。
+    left_down: bool,
     hints: bool,
     /// 光标在侧边栏上：鼠标归界面，不给安卓。
     pointer_on_bar: bool,
@@ -236,6 +245,10 @@ pub fn run(
         commands: Vec::new(),
         editor: None,
         editor_action: None,
+        files: None,
+        files_action: None,
+        drag_armed: None,
+        left_down: false,
         hints,
         pointer_on_bar: false,
         engine_buttons: HashSet::new(),
@@ -325,6 +338,7 @@ impl App {
     /// 画面上面要不要画东西（要的话画面得经过 CPU）。拖入文件的提示和卡片只在拖着、传着的时候有。
     fn overlay(&self) -> bool {
         self.editor.is_some()
+            || self.files.is_some()
             || (self.hints && !self.engine.profile().mappings.is_empty())
             || !self.hovered.is_empty()
             || self.drop_card.is_some()
@@ -432,10 +446,11 @@ impl App {
         let state = sidebar::State {
             editor: self.editor.is_some(),
             hints: self.hints,
+            files: self.files.is_some(),
             has_keymap: !self.engine.profile().mappings.is_empty(),
             gamepad: self.gamepads.connected(),
         };
-        let show_hints = self.hints && self.editor.is_none();
+        let show_hints = self.hints && self.editor.is_none() && self.files.is_none();
         let hovering = file_drop::hint(&self.hovered, self.dropper.is_some());
         let now = Instant::now();
         let card = self.drop_card.as_ref().map(|(status, until)| {
@@ -444,8 +459,10 @@ impl App {
         });
         let profile = self.engine.profile();
         let editor = &mut self.editor;
+        let files = &mut self.files;
         let commands = &mut self.commands;
         let mut action = None;
+        let mut files_action = None;
         self.canvas.run(window, |ctx| {
             sidebar::show(ctx, &state, commands);
             match editor.as_mut() {
@@ -457,6 +474,9 @@ impl App {
                 None if show_hints => keymap_ui::hints(ctx, profile, vp),
                 None => {}
             }
+            if let Some(panel) = files.as_mut() {
+                files_action = panel.ui(ctx, vp);
+            }
             if let Some((status, fade)) = card {
                 drop_ui::card(ctx, status, vp, fade);
             }
@@ -467,6 +487,9 @@ impl App {
         if action.is_some() {
             self.editor_action = action;
         }
+        if files_action.is_some() {
+            self.files_action = files_action;
+        }
         self.ui_unpainted = true;
     }
 
@@ -474,6 +497,9 @@ impl App {
     fn after_render(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(action) = self.editor_action.take() {
             self.close_editor(Some(action));
+        }
+        if let Some(action) = self.files_action.take() {
+            self.files_action(action);
         }
         for command in std::mem::take(&mut self.commands) {
             self.command(event_loop, command);
@@ -497,6 +523,8 @@ impl App {
             Command::Recents => self.press(codes::KEY_APPSELECT),
             Command::Apps => self.show_all_apps(),
             Command::Screenshot => self.screenshot(),
+            Command::Files if self.files.is_some() => self.close_files(),
+            Command::Files => self.open_files(),
             Command::Language(choice) => {
                 crate::i18n::choose(choice);
                 crate::menu::rebuild(self.hints);
@@ -569,6 +597,85 @@ impl App {
         });
         if let Err(e) = spawned {
             self.notice(t!(format!("截图失败：{e}"), format!("Screenshot failed: {e}")));
+        }
+    }
+
+    /// 打开「文件」面板，后台读安卓里的文件列表。
+    fn open_files(&mut self) {
+        let Some(adb) = self.session.adb else {
+            self.notice(t!("这台虚拟机没开 adb，取不了文件", "adb isn't enabled for this machine").into());
+            return;
+        };
+        if self.editor.is_some() {
+            self.close_editor(None);
+        }
+        self.release_everything();
+        self.files = Some(files_ui::Panel::new(cfg!(target_os = "macos")));
+        self.list_files(adb);
+        self.ui_changed();
+    }
+
+    fn list_files(&mut self, adb: SocketAddr) {
+        if let Some(panel) = &mut self.files {
+            panel.loading();
+        }
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new().name("list-files".into()).spawn(move || {
+            let _ = proxy.send_event(UserEvent::Files(crate::files::list(adb)));
+        });
+        if let Err(e) = spawned {
+            if let Some(panel) = &mut self.files {
+                panel.loaded(Err(e.to_string()));
+            }
+        }
+    }
+
+    fn close_files(&mut self) {
+        self.files = None;
+        self.drag_armed = None;
+        self.left_down = false;
+        self.ui_changed();
+    }
+
+    /// 取文件的进度、结果都画在拖入文件用的那张卡片上。
+    fn file_reporter(&self) -> impl Fn(Status) + Send + 'static {
+        let proxy = self.proxy.clone();
+        move |status| {
+            let _ = proxy.send_event(UserEvent::Drop(status));
+        }
+    }
+
+    fn files_action(&mut self, action: files_ui::Action) {
+        let Some(adb) = self.session.adb else { return };
+        match action {
+            files_ui::Action::Close => self.close_files(),
+            files_ui::Action::Refresh => {
+                self.list_files(adb);
+                self.ui_changed();
+            }
+            files_ui::Action::Save(entry) => crate::files::save_to_downloads(adb, entry, self.file_reporter()),
+            files_ui::Action::DragOut(entry) => self.drag_armed = Some(entry),
+        }
+    }
+
+    /// 面板里按住一行拖了起来：交给系统的拖放（要在鼠标事件的处理过程中调，那时系统手上的「当前事件」才是这次拖动）。
+    fn start_drag_out(&mut self, window: &Window) {
+        let (Some(entry), Some(adb)) = (self.drag_armed.take(), self.session.adb) else { return };
+        if !self.left_down {
+            return;
+        }
+        let name = entry.name.clone();
+        if crate::drag_out::start(window, adb, entry, self.file_reporter()) {
+            log::info!("往外拖：{name}");
+            // 系统接手了这次拖动，鼠标松开的事件不会再来：告诉界面已经松开，免得它以为还按着。
+            self.left_down = false;
+            let release = WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: ElementState::Released,
+                button: winit::event::MouseButton::Left,
+            };
+            self.canvas.on_event(window, &release);
+            self.ui_changed();
         }
     }
 
@@ -798,7 +905,7 @@ impl App {
 
     /// 打字的时候：输入框有焦点，也没在编辑键位。
     fn typing_active(&self) -> bool {
-        self.typing && self.editor.is_none()
+        self.typing && self.editor.is_none() && self.files.is_none()
     }
 
     /// 输入框有焦点时的按键：打出来的字交给输入框，退格、回车、方向键这些直接送进安卓（不经过键位方案）。
@@ -959,6 +1066,13 @@ impl App {
             }
             return;
         }
+        if self.files.is_some() {
+            // 面板开着时键盘不给安卓；Esc 关上面板。
+            if down && code == KeyCode::Escape {
+                self.close_files();
+            }
+            return;
+        }
         let Some(key) = keys::from_keycode(code) else { return };
         if let Some(editor) = &mut self.editor {
             // 编辑时按键都归编辑器（改键、Esc 一层层退），不给安卓。
@@ -987,6 +1101,18 @@ impl App {
         let WindowEvent::MouseInput { state, button, .. } = *event else { return };
         let key = keys::from_mouse_button(button);
         let down = state == ElementState::Pressed;
+        if self.files.is_some() {
+            if button == winit::event::MouseButton::Left {
+                self.left_down = down;
+                if !down {
+                    self.drag_armed = None;
+                }
+            }
+            if self.canvas.on_event(window, event) {
+                self.ui_changed();
+            }
+            return;
+        }
         if let Some(editor) = &mut self.editor {
             // 左键用来拖、点界面；别的键在等新按键时就是新按键。
             if let Some(key) = key.filter(|&k| down && k != Key::MouseLeft) {
@@ -1147,6 +1273,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Foreground(package) => self.on_foreground(package),
             UserEvent::Notice(text) => self.notice(text),
             UserEvent::Ime(event) => self.on_guest_ime(event),
+            UserEvent::Files(entries) => {
+                if let Some(panel) = &mut self.files {
+                    panel.loaded(entries);
+                    self.ui_changed();
+                }
+            }
         }
     }
 
@@ -1207,11 +1339,15 @@ impl ApplicationHandler<UserEvent> for App {
                 let width = window.inner_size().width;
                 let on_bar = position.x >= width.saturating_sub(bar_pixels(window.scale_factor())) as f64;
                 // 光标离开侧边栏时也告诉界面一声，按钮的悬停效果才会撤掉。
-                if (self.editor.is_some() || on_bar || self.pointer_on_bar) && self.canvas.on_event(&window, &event) {
+                let ui_owns = self.editor.is_some() || self.files.is_some();
+                if (ui_owns || on_bar || self.pointer_on_bar) && self.canvas.on_event(&window, &event) {
                     self.ui_changed();
                 }
                 self.pointer_on_bar = on_bar;
-                if !self.captured && self.editor.is_none() {
+                if self.drag_armed.is_some() {
+                    self.start_drag_out(&window);
+                }
+                if !self.captured && !ui_owns {
                     let (x, y) = self.viewport.normalize(position.x, position.y);
                     self.feed(InputEvent::PointerMove { x, y });
                 }
@@ -1228,6 +1364,12 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
+                if self.files.is_some() {
+                    if self.canvas.on_event(&window, &event) {
+                        self.ui_changed();
+                    }
+                    return;
+                }
                 if amount == 0.0 || self.pointer_on_bar {
                     return;
                 }

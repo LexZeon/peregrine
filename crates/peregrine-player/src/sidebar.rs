@@ -1,4 +1,4 @@
-//! 播放器窗口右边一条窄窄的侧边栏：键位、按键提示、安卓的返回 / 主页 / 最近任务 / 所有应用、截图、全屏、退出。
+//! 播放器窗口右边一条窄窄的侧边栏：键位、按键提示、安卓的返回 / 主页 / 最近任务 / 所有应用、文件、截图、全屏、退出。
 //!
 //! 它画在安卓画面旁边、不盖住画面，所以显卡直接画画面时也能一直显示，平时不花任何力气（有鼠标动静才重画）。
 //! 全屏时收起来，命令都还在菜单栏（macOS）和快捷键上。
@@ -15,6 +15,8 @@ pub const WIDTH: f32 = 60.0;
 pub struct State {
     pub editor: bool,
     pub hints: bool,
+    /// 「文件」面板开着。
+    pub files: bool,
     /// 当前键位方案有没有映射（没有时「提示」按钮变暗）。
     pub has_keymap: bool,
     /// 接着手柄（在底下那组按钮上面标一下）。
@@ -44,7 +46,8 @@ const MIDDLE: [Button; 4] = [
     Button { icon: Icon::Recents, label: ("任务", "Recents"), command: Command::Recents },
     Button { icon: Icon::Apps, label: ("应用", "Apps"), command: Command::Apps },
 ];
-const BOTTOM: [Button; 3] = [
+const BOTTOM: [Button; 4] = [
+    Button { icon: Icon::Folder, label: ("文件", "Files"), command: Command::Files },
     Button { icon: Icon::Camera, label: ("截图", "Capture"), command: Command::Screenshot },
     Button { icon: Icon::Fullscreen, label: ("全屏", "Full"), command: Command::Fullscreen },
     Button { icon: Icon::Power, label: ("退出", "Quit"), command: Command::Quit },
@@ -68,7 +71,7 @@ pub fn show(ctx: &egui::Context, state: &State, commands: &mut Vec<Command>) {
             let mut y = rect.top() + 8.0;
             for (g, group) in groups.iter().enumerate() {
                 if g == 2 {
-                    // 最后一组贴底：截图、全屏、退出离常用的远一点。
+                    // 最后一组贴底：文件、截图、全屏、退出离常用的远一点。
                     let bottom = rect.bottom() - 8.0 - cell * group.len() as f32;
                     if state.gamepad && bottom - y >= 30.0 {
                         let at = Rect::from_center_size(pos2(rect.center().x, bottom - 14.0), vec2(18.0, 18.0));
@@ -97,6 +100,7 @@ fn paint_button(ui: &mut egui::Ui, button: &Button, rect: Rect, compact: bool, s
     let on = match button.command {
         Command::Editor => state.editor,
         Command::Hints => state.hints,
+        Command::Files => state.files,
         _ => false,
     };
     let dim = button.command == Command::Hints && !state.has_keymap;

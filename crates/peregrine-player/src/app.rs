@@ -46,6 +46,10 @@ struct Args {
     #[arg(long, hide = true)]
     launcher_png: Option<PathBuf>,
 
+    /// 【测试】连上已经在运行的这台安卓，把「文件」面板画成 PNG 后退出，不开窗口
+    #[arg(long, hide = true)]
+    files_png: Option<PathBuf>,
+
     /// vCPU 个数（默认：主机逻辑核数的一半，2 到 8 之间）
     #[arg(long)]
     cpus: Option<u32>,
@@ -147,6 +151,17 @@ pub fn main() {
         Some(_) => None,
         None => args.instance.clone().or_else(peregrine_runtime::paths::default_instance_dir),
     };
+    if let (Some(png), Some(instance)) = (&args.files_png, &instance) {
+        crate::logging::init(args.verbose, None);
+        let rendered = peregrine_runtime::control::RunInfo::read(instance)
+            .map_err(|e| anyhow::anyhow!("这台安卓没在运行（{e}）"))
+            .and_then(|run| run.adb.ok_or_else(|| anyhow::anyhow!("这台安卓没开 adb")))
+            .and_then(|adb| crate::files_ui::render_png(crate::files::list(adb), png, 2.0));
+        if let Err(e) = &rendered {
+            eprintln!("{e:#}");
+        }
+        std::process::exit(rendered.is_err() as i32);
+    }
     if let (Some(png), Some(instance)) = (&args.launcher_png, &instance) {
         crate::logging::init(args.verbose, None);
         let image = args.image.clone().or_else(peregrine_runtime::paths::default_image_dir).unwrap_or_default();

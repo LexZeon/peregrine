@@ -26,12 +26,14 @@ pub enum Command {
     /// 打开安卓的应用列表（桌面上不一定有图标，比如用命令行装的游戏）。
     Apps,
     Screenshot,
+    /// 打开 / 关上「文件」面板（把安卓里的文件取到电脑上）。
+    Files,
     /// 换界面语言（菜单栏「语言」里的三项）。
     Language(crate::i18n::Choice),
 }
 
 impl Command {
-    const ALL: [Command; 12] = [
+    const ALL: [Command; 13] = [
         Command::Quit,
         Command::Editor,
         Command::Hints,
@@ -41,6 +43,7 @@ impl Command {
         Command::Recents,
         Command::Apps,
         Command::Screenshot,
+        Command::Files,
         Command::Language(crate::i18n::Choice::Auto),
         Command::Language(crate::i18n::Choice::Zh),
         Command::Language(crate::i18n::Choice::En),
@@ -252,6 +255,7 @@ mod mac {
         b.command(&menu, t!("所有应用", "All Apps"), Command::Apps, "a", CMD | SHIFT);
         b.separator(&menu);
         b.command(&menu, t!("截图", "Screenshot"), Command::Screenshot, "s", CMD | SHIFT);
+        b.command(&menu, t!("安卓里的文件…", "Files on Android…"), Command::Files, "o", CMD | SHIFT);
 
         let menu = b.submenu(&main, t!("键位", "Keys"));
         b.command(&menu, t!("编辑键位…", "Edit Key Mapping…"), Command::Editor, "k", CMD);

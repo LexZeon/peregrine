@@ -23,6 +23,14 @@ pub enum Icon {
     Check,
     /// 圆圈里一个感叹号：出错了、做不了。
     Alert,
+    /// 文件夹：安卓里的文件。
+    Folder,
+    /// 山和太阳：图片。
+    Image,
+    /// 播放三角：视频。
+    Video,
+    /// 音符：音频。
+    Audio,
 }
 
 /// 在 `rect` 里画一个图标（按短边缩放、居中）。
@@ -123,6 +131,33 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.circle_stroke(p(12.0, 12.0), 9.0 * s, stroke);
             painter.add(line(vec![p(12.0, 7.5), p(12.0, 13.0)]));
             painter.circle_filled(p(12.0, 16.3), 1.1 * s, color);
+        }
+        Icon::Folder => {
+            painter.add(line(vec![
+                p(3.0, 6.5),
+                p(3.0, 19.0),
+                p(21.0, 19.0),
+                p(21.0, 8.5),
+                p(11.5, 8.5),
+                p(9.5, 5.5),
+                p(3.0, 5.5),
+                p(3.0, 6.5),
+            ]));
+            painter.add(line(vec![p(3.0, 11.0), p(21.0, 11.0)]));
+        }
+        Icon::Image => {
+            rounded(p(3.0, 5.0), p(21.0, 19.0), 2.0);
+            painter.circle_stroke(p(15.5, 9.5), 1.6 * s, stroke);
+            painter.add(line(vec![p(3.5, 17.0), p(9.0, 11.5), p(13.0, 15.5), p(15.5, 13.0), p(20.5, 17.5)]));
+        }
+        Icon::Video => {
+            rounded(p(3.0, 5.0), p(21.0, 19.0), 2.0);
+            painter.add(Shape::convex_polygon(vec![p(10.0, 8.5), p(16.0, 12.0), p(10.0, 15.5)], color, Stroke::NONE));
+        }
+        Icon::Audio => {
+            painter.add(line(vec![p(9.0, 17.0), p(9.0, 5.0), p(19.0, 3.5), p(19.0, 15.5)]));
+            painter.circle_stroke(p(6.8, 17.2), 2.3 * s, stroke);
+            painter.circle_stroke(p(16.8, 15.7), 2.3 * s, stroke);
         }
     }
 }

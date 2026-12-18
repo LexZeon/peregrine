@@ -335,12 +335,39 @@ impl Adb {
     /// 落了盘才改名成 `local`。中途失败（设备上没有这个文件、连接断了、本机磁盘满了）时 `local`
     /// 原来的内容不动，也不留下临时文件。返回传了多少字节。
     pub fn pull_to_file(&self, remote_path: &str, local: &Path) -> Result<u64> {
-        let (mut file, temp) = create_temp_beside(local)?;
-        let result = self.pull(remote_path, &mut file).and_then(|bytes| {
-            file.sync_all()?;
+        self.pull_to_file_with_progress(remote_path, local, &mut |_| {})
+    }
+
+    /// 同 [`Adb::pull_to_file`]，每收到一块数据就用已经收了多少字节调一次 `progress`。
+    pub fn pull_to_file_with_progress(
+        &self,
+        remote_path: &str,
+        local: &Path,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64> {
+        struct Counting<'a> {
+            file: File,
+            done: u64,
+            progress: &'a mut dyn FnMut(u64),
+        }
+        impl Write for Counting<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.file.write(buf)?;
+                self.done += n as u64;
+                (self.progress)(self.done);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.file.flush()
+            }
+        }
+        let (file, temp) = create_temp_beside(local)?;
+        let mut sink = Counting { file, done: 0, progress };
+        let result = self.pull(remote_path, &mut sink).and_then(|bytes| {
+            sink.file.sync_all()?;
             Ok(bytes)
         });
-        drop(file);
+        drop(sink);
         let result = result.and_then(|bytes| {
             std::fs::rename(&temp, local)?;
             Ok(bytes)

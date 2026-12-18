@@ -39,8 +39,10 @@ gilrs = "0.11.2"
 # macOS 的菜单栏（menu.rs）。和 winit 用同一版绑定，不多编译一份。
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 objc2 = "0.5.2"
-objc2-foundation = { version = "0.2.2", features = ["NSString", "NSThread"] }
-objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSCell", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
+# 把文件从窗口拖到访达（drag_out.rs）：文件承诺要回调块。
+block2 = "0.5.1"
+objc2-foundation = { version = "0.2.2", features = ["block2", "NSArray", "NSDictionary", "NSError", "NSGeometry", "NSOperation", "NSString", "NSThread", "NSURL"] }
+objc2-app-kit = { version = "0.2.2", features = ["block2", "NSApplication", "NSCell", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSView", "NSWorkspace"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
