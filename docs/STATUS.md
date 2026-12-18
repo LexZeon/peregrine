@@ -99,6 +99,9 @@
 - [x] 中文等任意文字输入：安卓里自带的「用电脑的输入法」（`tools/peregrine-ime`），播放器、命令行 `type`、MCP `type_text` 都走它
 - [x] 多开（`crates/peregrine-runtime/src/instances.rs`）：`peregrine instance list|create|copy|rename|delete`，`-i` 可以直接给名字；
       实例目录里的 `lock` 文件保证同一台不会被开两次；启动器里选、新建、复制、改名、删除（进废纸篓），菜单「再开一台安卓…」
+- [x] 录屏（`crates/peregrine-runtime/src/record.rs`，只在 macOS 上）：画面从显存取、声音从虚拟声卡分一份，主机用硬件编码写 MP4
+      （H.264 + AAC），不经过安卓；`peregrine record`、控制通道 `record` / `record_stop`、MCP `record_start` / `record_stop`、
+      播放器侧边栏「录屏」和 ⌥⌘R（存到「影片/Peregrine」）。竖屏时文件里记着旋转，播放器里是正的
 - [x] 一句话安装脚本（macOS 和 Windows 11 ARM64 真机实测过，Windows 上 `-WithGpu` 在本机编译 gfxstream）
 
 已知的问题：

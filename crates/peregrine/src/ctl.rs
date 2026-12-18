@@ -57,6 +57,23 @@ pub enum Ctl {
     Info,
     /// 把当前画面存成 PNG（直接读显存，不经过安卓）
     Screenshot { out: PathBuf },
+    /// 录屏成 MP4（画面和声音；用 Mac 的硬件编码器，不经过安卓）。默认录到按 Ctrl-C 为止
+    Record {
+        /// 存成哪个文件（.mp4）。和 --stop 一起用时不用给
+        out: Option<PathBuf>,
+        /// 录多少秒后自己停
+        #[arg(long)]
+        secs: Option<f64>,
+        /// 开始录就返回，之后用 `record --stop` 停
+        #[arg(long)]
+        detach: bool,
+        /// 停掉正在录的那一段
+        #[arg(long, conflicts_with_all = ["secs", "detach"])]
+        stop: bool,
+        /// 安卓转了几个 90°（0..3）；不给就问安卓
+        #[arg(long)]
+        rotation: Option<u8>,
+    },
     /// 点一下屏幕
     Tap {
         x: u32,
@@ -115,6 +132,69 @@ pub enum Ctl {
     Push { local: PathBuf, remote: String },
     /// 把安卓里的文件取回本机（本机路径是已有的文件夹时放进去；取回失败时本机原来的同名文件不动）
     Pull { remote: String, local: PathBuf },
+}
+
+/// 安卓现在转了几个 90°：问窗口管理器（`mCurrentRotation=ROTATION_90` 这样的一行）。问不到就当没转。
+pub(crate) fn android_rotation(target: &Target) -> u8 {
+    let Ok(adb) = target.adb(Duration::from_secs(3)) else { return 0 };
+    let Ok(out) = adb.shell("dumpsys window displays 2>/dev/null | grep -m1 mCurrentRotation") else { return 0 };
+    parse_rotation(&out.stdout_text())
+}
+
+fn parse_rotation(text: &str) -> u8 {
+    let Some(at) = text.find("mCurrentRotation=") else { return 0 };
+    let value = &text[at + "mCurrentRotation=".len()..];
+    let value = value.split(|c: char| c.is_whitespace()).next().unwrap_or("");
+    match value.trim_start_matches("ROTATION_") {
+        "1" | "90" => 1,
+        "2" | "180" => 2,
+        "3" | "270" => 3,
+        _ => 0,
+    }
+}
+
+fn record(target: &Target, out: Option<PathBuf>, secs: Option<f64>, detach: bool, stop: bool, rotation: Option<u8>) -> Result<()> {
+    let stop_and_report = |client: &mut Client| -> Result<()> {
+        let reply = client.call(&Request::RecordStop)?;
+        let j = &reply.json;
+        println!(
+            "{}（{:.1} 秒，{} 帧，{:.1} MB{}）",
+            j["file"].as_str().unwrap_or("?"),
+            j["seconds"].as_f64().unwrap_or(0.0),
+            j["frames"].as_u64().unwrap_or(0),
+            j["size"].as_u64().unwrap_or(0) as f64 / 1e6,
+            if j["audio"].as_bool() == Some(true) { "，有声音" } else { "，没有声音（虚拟机启动时没开声卡：boot 加 --audio silent）" }
+        );
+        Ok(())
+    };
+    if stop {
+        return stop_and_report(&mut target.control()?);
+    }
+    let out = out.context("要给录屏文件的路径，比如 peregrine record out.mp4")?;
+    let out = std::path::absolute(&out).with_context(|| format!("解析 {}", out.display()))?;
+    let rotation = rotation.unwrap_or_else(|| android_rotation(target)) & 3;
+    let mut client = target.control()?;
+    client.call(&Request::Record { file: out.to_string_lossy().into_owned(), rotation })?;
+    if detach {
+        println!("开始录屏：{}（停的时候运行 peregrine record --stop）", out.display());
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Ctrl-C 只是让这里停下来去收尾，不杀掉进程：文件要写完才能打开。
+    let _ = ctrlc::set_handler(move || {
+        let _ = tx.send(());
+    });
+    match secs {
+        Some(secs) => {
+            eprintln!("录屏中，{secs} 秒后停（Ctrl-C 提前停）……");
+            let _ = rx.recv_timeout(Duration::from_secs_f64(secs.max(0.0)));
+        }
+        None => {
+            eprintln!("录屏中，按 Ctrl-C 停……");
+            let _ = rx.recv();
+        }
+    }
+    stop_and_report(&mut client)
 }
 
 /// 把一帧 `bgra8` 像素存成 PNG。
@@ -198,6 +278,7 @@ pub fn run(target: Target, command: Ctl) -> Result<i32> {
             log::info!("取帧 {:.1} ms，编码 {:.1} ms", fetched.as_secs_f64() * 1e3, (started.elapsed() - fetched).as_secs_f64() * 1e3);
             println!("{}（{width}x{height}）", out.display());
         }
+        Ctl::Record { out, secs, detach, stop, rotation } => record(&target, out, secs, detach, stop, rotation)?,
         Ctl::Tap { x, y, ms } => {
             target.control()?.call(&Request::Tap { x, y, ms })?;
         }
@@ -365,5 +446,16 @@ pub fn describe_installed(done: &peregrine_adb::package::Installed) -> String {
         (apks, 0) => format!("{apks} 个 APK，{size}"),
         (apks, obbs) if done.reused == 0 => format!("{apks} 个 APK、{obbs} 个数据包，{size}"),
         (apks, obbs) => format!("{apks} 个 APK、{obbs} 个数据包（{} 个本来就放好了，没再传），{size}", done.reused),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rotation_from_window_manager() {
+        assert_eq!(super::parse_rotation("    mCurrentRotation=ROTATION_90 mLastOrientation=-1\n"), 1);
+        assert_eq!(super::parse_rotation("mCurrentRotation=ROTATION_270"), 3);
+        assert_eq!(super::parse_rotation("mCurrentRotation=ROTATION_0"), 0);
+        assert_eq!(super::parse_rotation(""), 0);
     }
 }

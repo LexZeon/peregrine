@@ -89,6 +89,9 @@ struct Inner {
     wanted: AtomicBool,
     /// 像素读回来了（配合 `frame` 的锁用）。
     refreshed: Condvar,
+    /// 一共读回过几次（在 `frame` 的锁里加）。等像素的人看它有没有变，而不是看 `stale`：客户机每秒翻页
+    /// 上百次时，读回之后、等的人醒来之前，下一次翻页又把 `stale` 设上了，只看 `stale` 会一直等到超时。
+    reads: AtomicU64,
     /// 叫醒显卡线程去读像素。
     refresher: Mutex<Option<Listener>>,
 }
@@ -113,6 +116,7 @@ impl Display {
                 stale: AtomicBool::new(false),
                 wanted: AtomicBool::new(false),
                 refreshed: Condvar::new(),
+                reads: AtomicU64::new(0),
                 refresher: Mutex::new(None),
             }),
         }
@@ -162,13 +166,14 @@ impl Display {
         if !inner.stale.load(Ordering::Acquire) {
             return self.frame();
         }
+        let before = inner.reads.load(Ordering::Acquire);
         inner.wanted.store(true, Ordering::Release);
         if let Some(refresh) = &*inner.refresher.lock().unwrap() {
             refresh();
         }
         let deadline = Instant::now() + timeout;
         let mut frame = self.frame();
-        while inner.stale.load(Ordering::Acquire) {
+        while inner.reads.load(Ordering::Acquire) == before && inner.stale.load(Ordering::Acquire) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -214,15 +219,17 @@ impl Display {
     pub(crate) fn mark_fresh(&self) {
         let _frame = self.frame();
         self.inner.stale.store(false, Ordering::Release);
+        self.inner.reads.fetch_add(1, Ordering::AcqRel);
         self.inner.refreshed.notify_all();
     }
 
-    /// 显卡侧：修改画面并通知监听者。
-    pub(crate) fn update(&self, f: impl FnOnce(&mut Frame)) {
+    /// 显卡侧：修改画面并通知监听者（别的 crate 的测试也用它造画面）。
+    pub fn update(&self, f: impl FnOnce(&mut Frame)) {
         {
             let mut frame = self.inner.frame.lock().unwrap();
             f(&mut frame);
             self.inner.stale.store(false, Ordering::Release);
+            self.inner.reads.fetch_add(1, Ordering::AcqRel);
             self.inner.refreshed.notify_all();
         }
         self.bump();
@@ -291,6 +298,33 @@ mod tests {
         // 没翻页就不用再读：直接给。
         assert_eq!(display.snapshot().pixels[0], 7);
         assert!(!display.take_wanted());
+        worker.join().unwrap();
+    }
+
+    /// 客户机翻页很快：读回之后马上又翻了一页（又变旧了），等像素的人也要拿到这次读回的，不能等到超时。
+    #[test]
+    fn a_waiter_is_not_starved_by_flips_right_after_the_read_back() {
+        let display = Display::new(2, 1, 60);
+        display.set_pixels_on_demand(true);
+        let gpu = display.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        display.set_refresher(move || tx.send(()).unwrap());
+        let worker = std::thread::spawn(move || {
+            if rx.recv().is_ok() && gpu.take_wanted() {
+                gpu.update(|f| {
+                    f.resize(2, 1);
+                    f.pixels[0] = 9;
+                });
+                // 读回以后紧接着又翻页：等的人醒来时已经又是「旧的」了。
+                gpu.mark_stale();
+            }
+        });
+        display.mark_stale();
+        let started = Instant::now();
+        let frame = display.fresh_frame(Duration::from_secs(2));
+        assert_eq!(frame.pixels[0], 9);
+        assert!(started.elapsed() < Duration::from_millis(500), "等了 {:?}", started.elapsed());
+        drop(frame);
         worker.join().unwrap();
     }
 

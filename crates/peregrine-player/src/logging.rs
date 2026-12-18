@@ -7,6 +7,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,7 @@ struct Logger {
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 /// 终端的标准错误。`capture_stderr` 以后 fd 2 换成了管道，这里是原来那个（日志打到终端走它，不绕回管道）。
+#[cfg(unix)]
 static CONSOLE_FD: AtomicI32 = AtomicI32::new(2);
 
 fn console(line: &str) {

@@ -16,6 +16,8 @@ pub mod paths;
 #[cfg(target_arch = "aarch64")]
 mod provision;
 #[cfg(target_arch = "aarch64")]
+pub mod record;
+#[cfg(target_arch = "aarch64")]
 pub mod sensors;
 #[cfg(target_arch = "aarch64")]
 mod shutdown;

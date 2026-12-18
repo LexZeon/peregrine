@@ -18,6 +18,11 @@ impl Rotation {
         [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270][(quarters & 3) as usize]
     }
 
+    /// 转了几个 90°（0..3，同 `Surface.ROTATION_*`）。
+    pub fn quarters(self) -> u8 {
+        self as u8
+    }
+
     /// 侧着（90° 或 270°）：转正以后宽高对调。
     pub fn sideways(self) -> bool {
         matches!(self, Rotation::R90 | Rotation::R270)

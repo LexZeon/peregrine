@@ -11,8 +11,9 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::queue::{Chain, Queue};
 use super::worker::Worker;
@@ -172,9 +173,45 @@ pub trait AudioOut: Send {
     fn pause(&mut self);
 }
 
+/// 安卓放的一段声音的拷贝（[`Tap`] 交出来的）。
+pub struct TapChunk {
+    /// 声卡收到这段数据的时刻。安卓写数据比真正放出来早一个缓冲（约 0.1 秒），和画面对得更准。
+    pub at: Instant,
+    pub rate: u32,
+    pub frames: Vec<[f32; 2]>,
+}
+
+/// 放音数据的旁路：录屏要一份安卓放的声音。接上以后，声卡每收到一段放音数据就交一份拷贝；
+/// 没接的时候什么都不做（不拷贝、不分配）。
+#[derive(Clone, Default)]
+pub struct Tap(Arc<Mutex<Option<SyncSender<TapChunk>>>>);
+
+impl Tap {
+    /// 接上，返回收拷贝的那头。`backlog` 是最多攒几段没取（取得慢时丢掉新的，不拖住声卡）。
+    /// 再接一次会顶掉上一个。
+    pub fn attach(&self, backlog: usize) -> Receiver<TapChunk> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(backlog);
+        *self.0.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    pub fn detach(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    /// 交一份拷贝（声卡每收到一段放音数据调用一次；测试也用它模拟声音）。
+    pub fn send(&self, rate: u32, frames: &[[f32; 2]]) {
+        let slot = self.0.lock().unwrap();
+        if let Some(tx) = &*slot {
+            let _ = tx.try_send(TapChunk { at: Instant::now(), rate, frames: frames.to_vec() });
+        }
+    }
+}
+
 /// 虚拟声卡。
 pub struct Sound {
     out: Arc<Mutex<Box<dyn AudioOut>>>,
+    tap: Tap,
     worker: Option<Worker>,
     config: [u8; 12],
 }
@@ -184,7 +221,12 @@ impl Sound {
         // jacks = 0、streams = 1、chmaps = 0。没有插孔和声道图，驱动就不建这两种控件，安卓也用不上。
         let mut config = [0u8; 12];
         config[4..8].copy_from_slice(&STREAMS.to_le_bytes());
-        Sound { out: Arc::new(Mutex::new(out)), worker: None, config }
+        Sound { out: Arc::new(Mutex::new(out)), tap: Tap::default(), worker: None, config }
+    }
+
+    /// 放音数据的旁路（录屏用）。
+    pub fn tap(&self) -> Tap {
+        self.tap.clone()
     }
 }
 
@@ -210,7 +252,7 @@ impl VirtioDevice for Sound {
         self.reset();
         let tx = a.queues.remove(TX_QUEUE as usize);
         let control = a.queues.remove(CONTROL_QUEUE as usize);
-        let (mem, irq, out) = (a.mem, a.irq, self.out.clone());
+        let (mem, irq, out, tap) = (a.mem, a.irq, self.out.clone(), self.tap.clone());
         self.worker = Worker::spawn("virtio-snd", move |stop, wake| {
             let mut state = State {
                 mem,
@@ -218,6 +260,7 @@ impl VirtioDevice for Sound {
                 tx,
                 irq,
                 out,
+                tap,
                 wake: wake.clone(),
                 chain: Chain::default(),
                 request: Vec::new(),
@@ -288,6 +331,7 @@ struct State {
     tx: Queue,
     irq: VirtioIrq,
     out: Arc<Mutex<Box<dyn AudioOut>>>,
+    tap: Tap,
     wake: Arc<Wake>,
     chain: Chain,
     request: Vec<u8>,
@@ -524,6 +568,7 @@ impl State {
         to_frames(&self.request[4..], p.channels, &mut self.frames);
         // 放不下的只可能来自不守规矩的驱动（在途数据超过了它自己设的缓冲区），丢掉多出来的。
         ring.push(&self.frames);
+        self.tap.send(p.rate, &self.frames);
         self.pending.push_back(Pending { head, status, end: ring.produced() });
         true
     }
@@ -689,6 +734,7 @@ mod tests {
         control: Driver,
         tx: Driver,
         out: Manual,
+        tap: Tap,
     }
 
     impl Rig {
@@ -696,13 +742,15 @@ mod tests {
             let mem = GuestMemory::new(0x4000_0000, 1 << 20).unwrap();
             let sink = Arc::new(RecordingSink::default());
             let out = Manual::default();
-            let dev = VirtioMmio::new(Box::new(Sound::new(Box::new(out.clone()))), mem.clone(), sink.line(48));
+            let sound = Sound::new(Box::new(out.clone()));
+            let tap = sound.tap();
+            let dev = VirtioMmio::new(Box::new(sound), mem.clone(), sink.line(48));
             let drivers: Vec<Driver> = (0..4).map(|i| Driver::new(&mem, 0x4000_0000 + i * 0x4000, 16)).collect();
             t::init(&dev, &drivers.iter().collect::<Vec<_>>(), 0);
             let mut drivers = drivers.into_iter();
             let control = drivers.next().unwrap();
             let tx = drivers.nth(1).unwrap();
-            Rig { dev, mem, control, tx, out }
+            Rig { dev, mem, control, tx, out, tap }
         }
 
         /// 发一条控制命令，等它回来，返回（状态码, 回来的内容）。
@@ -825,6 +873,29 @@ mod tests {
         assert_eq!(rig.tx.take_used(), None);
         assert_eq!(rig.pcm(code::PCM_RELEASE), status::OK);
         assert_eq!(wait(|| rig.tx.take_used()), Some((second, 8)));
+    }
+
+    #[test]
+    fn the_tap_gets_a_copy_of_what_is_played_only_while_attached() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.command(&set_params(2, 7), 4).0, status::OK);
+        assert_eq!(rig.pcm(code::PCM_PREPARE), status::OK);
+        rig.play(0, 100);
+        assert_eq!(rig.pcm(code::PCM_START), status::OK);
+        let ring = rig.out.0.lock().unwrap().clone().unwrap();
+        wait(|| (ring.queued() == 100).then_some(())).unwrap();
+
+        let copies = rig.tap.attach(4);
+        rig.play(1, 50);
+        let chunk = copies.recv_timeout(Duration::from_secs(2)).expect("接上以后收到拷贝");
+        assert_eq!((chunk.rate, chunk.frames.len()), (48000, 50));
+        assert_eq!(chunk.frames[1], [200.0 / 32768.0, 300.0 / 32768.0]);
+        wait(|| (ring.queued() == 150).then_some(())).expect("拷贝不影响真正放的那一路");
+
+        rig.tap.detach();
+        rig.play(2, 10);
+        wait(|| (ring.queued() == 160).then_some(())).unwrap();
+        assert!(copies.try_recv().is_err(), "断开以后不再给");
     }
 
     #[test]

@@ -47,6 +47,7 @@ fn image_url(product: &str, build: &str) -> String {
 }
 
 /// 启动前确认镜像目录 `image` 里启动要的文件都在，不在就说缺什么、怎么补。
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // 只有 boot 用
 pub fn ensure_ready(image: &Path) -> Result<()> {
     let fetch = match default_dest() {
         Ok(default) if default == image => "peregrine image fetch".to_string(),

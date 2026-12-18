@@ -33,6 +33,8 @@ pub enum Icon {
     Audio,
     /// 横着的手机外面绕一圈箭头：转屏。
     Rotate,
+    /// 圆圈里一个实心圆点：录屏。
+    Record,
 }
 
 /// 在 `rect` 里画一个图标（按短边缩放、居中）。
@@ -168,6 +170,10 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         Icon::Video => {
             rounded(p(3.0, 5.0), p(21.0, 19.0), 2.0);
             painter.add(Shape::convex_polygon(vec![p(10.0, 8.5), p(16.0, 12.0), p(10.0, 15.5)], color, Stroke::NONE));
+        }
+        Icon::Record => {
+            painter.circle_stroke(p(12.0, 12.0), 8.5 * s, stroke);
+            painter.circle_filled(p(12.0, 12.0), 4.2 * s, color);
         }
         Icon::Audio => {
             painter.add(line(vec![p(9.0, 17.0), p(9.0, 5.0), p(19.0, 3.5), p(19.0, 15.5)]));

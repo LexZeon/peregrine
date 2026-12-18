@@ -11,13 +11,25 @@ serde_json.workspace = true
 # 「用电脑的输入法」的连接（ime.rs）各平台都用：x86 上的命令行也能往远处的安卓里打字。
 peregrine-adb = { path = "../peregrine-adb" }
 log.workspace = true
+# 实例目录和默认路径（instances.rs、paths.rs）各平台都用：x86 上的命令行也要认得 -i 给的名字。
+anyhow.workspace = true
+peregrine-image = { path = "../peregrine-image" }
 
 # 拼安卓虚拟机的部分目前只在 arm64 主机上编译（x86 的机器模型还没写）。
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 peregrine-hv.workspace = true
 peregrine-vmm.workspace = true
-peregrine-image = { path = "../peregrine-image" }
-anyhow.workspace = true
 getrandom = "0.3"
 # 虚拟声卡的主机那一头（audio.rs）：macOS 上是 CoreAudio，Windows 上是 WASAPI。
 cpal = "0.18"
+
+# 录屏（record.rs）：Mac 自带的硬件编码器（AVFoundation 的 AVAssetWriter）写 MP4。和 cpal 用同一套 objc2 0.6。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSError", "NSDictionary", "NSValue", "NSObject"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-media", "objc2-core-video", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime", "CMSampleBuffer", "CMBlockBuffer", "CMFormatDescription", "objc2-core-audio-types"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVPixelBufferPool", "CVImageBuffer", "CVBuffer", "CVReturn", "CVBase"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFString", "CFDictionary", "CFNumber", "CFCGTypes"] }

@@ -213,6 +213,9 @@ pub struct AndroidVm {
     pub boost: Arc<peregrine_hv::HostBoost>,
     /// 声音的去向（`AudioMode::name`）：`"off"`、`"speaker"`……
     pub audio: &'static str,
+    /// 录屏（命令行和播放器共用，同一时间只录一段）。
+    pub recorder: crate::record::Recorder,
+    _finish_recording: FinishRecording,
     _run_file: RunFile,
     /// 放在最后：其余的都放掉（run.json 删掉）之后才解开，别人才能再启动这台。
     _lock: crate::instances::Lock,
@@ -222,6 +225,19 @@ impl AndroidVm {
     /// 停机：先让安卓把数据落盘，再断电。
     pub fn shutdown(&self) {
         crate::shutdown::shutdown(&self.machine, self.adb);
+    }
+}
+
+/// 虚拟机没了的时候还在录：把文件写完（MP4 不写完结尾就打不开）。
+struct FinishRecording(crate::record::Recorder);
+
+impl Drop for FinishRecording {
+    fn drop(&mut self) {
+        if self.0.status().is_some() {
+            if let Err(e) = self.0.stop() {
+                log::warn!("关机时收尾录屏失败：{e}");
+            }
+        }
     }
 }
 
@@ -438,9 +454,12 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         devices.push((SLOT_NET_WIFI, Box::new(Net::new(Box::new(nat), mac))));
     }
     let audio_name = audio.name();
+    let mut sound_tap = None;
     if audio != crate::AudioMode::Off {
         let out = crate::audio::output(audio).context("启动放音线程")?;
-        devices.push((SLOT_SOUND, Box::new(Sound::new(out))));
+        let sound = Sound::new(out);
+        sound_tap = Some(sound.tap());
+        devices.push((SLOT_SOUND, Box::new(sound)));
     }
     let serial_out = SharedOut(Arc::new(Mutex::new(config.serial_out)));
     let mut logs = Vec::new();
@@ -494,6 +513,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
     let touch = Arc::new(Mutex::new(touch));
     let keyboard = Arc::new(keyboard);
     let stage = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let recorder = crate::record::Recorder::new(display.clone(), sound_tap);
     let control = control::serve(control::Targets {
         machine: Arc::downgrade(&machine),
         display: display.clone(),
@@ -506,6 +526,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         audio: audio_name,
         boost: boost.clone(),
         balloon,
+        recorder: recorder.clone(),
     })
     .context("打开控制通道")?;
     control.write(&config.instance_dir).context("写 run.json")?;
@@ -535,6 +556,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         gpu,
         boost,
         audio: audio_name,
+        recorder: recorder.clone(),
+        _finish_recording: FinishRecording(recorder),
         _run_file: run_file,
         _lock: lock,
     })

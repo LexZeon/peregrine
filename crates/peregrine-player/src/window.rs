@@ -92,6 +92,8 @@ pub struct Session {
     pub adb: Option<SocketAddr>,
     /// 一启动就当作拖了进来的文件（`--drop`，自动化测试用）。
     pub dropped: Vec<PathBuf>,
+    /// 录屏（和命令行的 `record` 共用）。Linux 调试时没有。
+    pub recorder: Option<peregrine_runtime::record::Recorder>,
     /// 关窗口时调用，用来停掉虚拟机（先让安卓把数据落盘）。
     pub on_close: Box<dyn FnMut()>,
 }
@@ -467,6 +469,7 @@ impl App {
             files: self.files.is_some(),
             has_keymap: !self.engine.profile().mappings.is_empty(),
             gamepad: self.gamepads.connected(),
+            recording: self.session.recorder.as_ref().is_some_and(|r| r.status().is_some()),
         };
         let show_hints = self.hints && self.editor.is_none() && self.files.is_none();
         let hovering = file_drop::hint(&self.hovered, self.dropper.is_some());
@@ -545,6 +548,7 @@ impl App {
             Command::Files => self.open_files(),
             Command::Clipboard => self.toggle_clipboard(),
             Command::Rotate => self.rotate(),
+            Command::Record => self.toggle_recording(),
             Command::NewWindow => crate::app::open_another(),
             Command::Language(choice) => {
                 crate::i18n::choose(choice);
@@ -698,6 +702,59 @@ impl App {
             };
             self.canvas.on_event(window, &release);
             self.ui_changed();
+        }
+    }
+
+    /// 侧边栏的「录屏」：没在录就开始录到「影片/Peregrine」，在录就停下、写完文件。
+    fn toggle_recording(&mut self) {
+        let Some(recorder) = self.session.recorder.clone() else {
+            self.notice(t!("这台虚拟机录不了屏", "This machine can't record its screen").into());
+            return;
+        };
+        if recorder.status().is_some() {
+            // 写完文件要一会儿（等编码器收尾），放到后台做。
+            self.status = Some((t!("正在存录屏……", "Saving the recording…").into(), None));
+            self.update_title();
+            self.ui_changed();
+            let proxy = self.proxy.clone();
+            let spawned = std::thread::Builder::new().name("record-stop".into()).spawn(move || {
+                let text = match recorder.stop() {
+                    Ok(s) => {
+                        let name = s.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        t!(
+                            format!("录屏存好了：「影片」里的 Peregrine 文件夹，{name}（{:.0} 秒）", s.seconds),
+                            format!("Recording saved to the Peregrine folder in Movies: {name} ({:.0} s)", s.seconds)
+                        )
+                    }
+                    Err(e) => {
+                        log::warn!("录屏失败：{e}");
+                        t!(format!("录屏失败：{e}"), format!("Recording failed: {e}"))
+                    }
+                };
+                let _ = proxy.send_event(UserEvent::Notice(text));
+            });
+            if let Err(e) = spawned {
+                self.notice(t!(format!("录屏失败：{e}"), format!("Recording failed: {e}")));
+            }
+            return;
+        }
+        let started = recording_path().and_then(|path| {
+            recorder.start(&path, self.rotation.quarters()).map_err(anyhow::Error::msg)?;
+            Ok(path)
+        });
+        match started {
+            Ok(path) => {
+                log::info!("录屏：{}", path.display());
+                // 一直留在标题栏上，直到停下。
+                let stop = if cfg!(target_os = "macos") { "⌥⌘R" } else { t!("侧边栏「停止」", "Stop on the sidebar") };
+                self.status = Some((
+                    t!(format!("● 正在录屏（{stop} 停止）"), format!("● Recording ({stop} to stop)")),
+                    None,
+                ));
+                self.update_title();
+                self.ui_changed();
+            }
+            Err(e) => self.notice(t!(format!("录屏失败：{e:#}"), format!("Recording failed: {e:#}"))),
         }
     }
 
@@ -1303,6 +1360,14 @@ impl App {
             self.redraw();
         }
     }
+}
+
+/// 下一个录屏文件：「影片/Peregrine/录屏 N.mp4」。
+fn recording_path() -> Result<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("找不到主目录")?;
+    let dir = PathBuf::from(home).join(if cfg!(windows) { "Videos" } else { "Movies" }).join("Peregrine");
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建 {}", dir.display()))?;
+    (1..).map(|n| dir.join(format!("录屏 {n}.mp4"))).find(|p| !p.exists()).context("录屏编号用完了")
 }
 
 /// 截图存进「图片/Peregrine」，返回文件路径。

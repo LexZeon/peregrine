@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense};
 
 use crate::menu::Command;
 use crate::ui::icons::{self, Icon};
-use crate::ui::theme::{ACCENT, HOVER, LINE, MUTED, SURFACE, TEXT};
+use crate::ui::theme::{ACCENT, DANGER, HOVER, LINE, MUTED, SURFACE, TEXT};
 
 /// 宽度（逻辑点）。
 pub const WIDTH: f32 = 60.0;
@@ -21,6 +21,8 @@ pub struct State {
     pub has_keymap: bool,
     /// 接着手柄（在底下那组按钮上面标一下）。
     pub gamepad: bool,
+    /// 正在录屏：「录屏」按钮变红、改叫「停止」。
+    pub recording: bool,
 }
 
 struct Button {
@@ -46,10 +48,11 @@ const MIDDLE: [Button; 4] = [
     Button { icon: Icon::Recents, label: ("任务", "Recents"), command: Command::Recents },
     Button { icon: Icon::Apps, label: ("应用", "Apps"), command: Command::Apps },
 ];
-const BOTTOM: [Button; 5] = [
+const BOTTOM: [Button; 6] = [
     Button { icon: Icon::Rotate, label: ("旋转", "Rotate"), command: Command::Rotate },
     Button { icon: Icon::Folder, label: ("文件", "Files"), command: Command::Files },
     Button { icon: Icon::Camera, label: ("截图", "Capture"), command: Command::Screenshot },
+    Button { icon: Icon::Record, label: ("录屏", "Record"), command: Command::Record },
     Button { icon: Icon::Fullscreen, label: ("全屏", "Full"), command: Command::Fullscreen },
     Button { icon: Icon::Power, label: ("退出", "Quit"), command: Command::Quit },
 ];
@@ -105,11 +108,13 @@ fn paint_button(ui: &mut egui::Ui, button: &Button, rect: Rect, compact: bool, s
         _ => false,
     };
     let dim = button.command == Command::Hints && !state.has_keymap;
+    let recording = button.command == Command::Record && state.recording;
     let painter = ui.painter();
     if response.hovered() || on {
         painter.rect_filled(rect, CornerRadius::same(8), if on { Color32::from_rgb(0x1b, 0x3a, 0x3a) } else { HOVER });
     }
     let color = match (on, response.hovered(), dim) {
+        _ if recording => DANGER,
         (true, _, _) => ACCENT,
         (false, true, _) => TEXT,
         (false, false, true) => Color32::from_rgb(0x55, 0x5c, 0x68),
@@ -122,7 +127,7 @@ fn paint_button(ui: &mut egui::Ui, button: &Button, rect: Rect, compact: bool, s
         painter.text(
             pos2(rect.center().x, rect.bottom() - 9.0),
             Align2::CENTER_CENTER,
-            button.label(),
+            if recording { t!("停止", "Stop") } else { button.label() },
             FontId::proportional(11.0),
             color,
         );

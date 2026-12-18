@@ -1058,8 +1058,13 @@ impl State {
                         accel.accel.renderer.flush(res);
                     }
                     // 没人每帧要像素（没有窗口，或者窗口由 GPU 直接画）：只记下画面变了，截图时再读。
+                    // 有人正等着像素（截图、录屏）就趁这一帧马上读：等到这一批命令处理完再读，
+                    // 录屏时平均要多等几十毫秒（实测 38 毫秒），帧率上不去。
                     if self.display.pixels_on_demand() {
                         self.display.mark_stale();
+                        if self.display.take_wanted() {
+                            present_3d(&self.display, accel, sc, sc.view);
+                        }
                         return Some(RESP_OK_NODATA);
                     }
                     let started = std::time::Instant::now();

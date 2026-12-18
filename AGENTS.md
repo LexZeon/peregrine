@@ -142,6 +142,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 |---|---|
 | `peregrine -i <实例> wait-boot [--no-network]` | 等安卓启动完成（M 系列上从启动命令算起桌面约 4 秒、联网约 8 秒） |
 | `peregrine -i <实例> screenshot out.png` | 截图。直接读显存，约 20 毫秒，不经过安卓 |
+| `peregrine -i <实例> record out.mp4 [--secs N]` | 录屏（画面和声音，MP4），Ctrl-C 或到时间停；`--detach` 开始后马上返回，之后 `record --stop`（见下面「录屏」） |
 | `peregrine -i <实例> tap X Y` / `swipe X1 Y1 X2 Y2 [--ms N]` | 触摸。直接进虚拟触摸屏，坐标是屏幕像素 |
 | `peregrine -i <实例> key home` | 按键：`home` `back` `menu` `power` `volume_up` `volume_down` `app_switch` |
 | `peregrine -i <实例> type 文字` | 往当前有焦点的输入框里打字，中文、emoji 等任何文字都行（先 `tap` 一下输入框；没有输入框有焦点时报错） |
@@ -211,6 +212,16 @@ gfxstream 的日志里每个应用建 VkDevice 时有一行 `ASTC emulation:off/
 | `PEREGRINE_GFXSTREAM_FEATURES` | — | 原样交给 gfxstream 的特性开关，形如 `VulkanAllocateHostMemory:enabled,名字:disabled` |
 | `MVK_CONFIG_FAST_MATH_ENABLED` | 0 | MoltenVK 自己的开关，Peregrine 默认设成 0（关掉快速数学）。开着时绝区零角色的脸满是噪点，关掉只慢 2% 到 3%（见 [docs/research/gpu.md](docs/research/gpu.md)「绝区零建模闪黑」） |
 
+录屏（只在 macOS 上，`record.rs`）：画面直接从显存取（用显卡渲染时，有人要画面就在安卓交上一帧的那一刻从显卡读回），
+声音从虚拟声卡分一份，交给 AVFoundation 用硬件编码写成 MP4（H.264 + AAC 48 kHz 立体声），不经过安卓、安卓里看不出在录。
+帧率跟着 `refresh_hz`（30 到 60），画面不动时不出新帧；码率按分辨率和帧率算（4 到 40 Mbps）。竖屏（安卓转了屏）时画面照帧原样存，
+文件里记着旋转角度，播放器里看是正的：命令行自己问安卓现在转了几个 90°，播放器用它自己知道的方向。
+命令行 `boot` 默认没有声卡，要录声音给 `boot` 加 `--audio silent`（或 `speaker`）；没有声卡时只录画面，结束时会说。
+控制通道：`{"cmd":"record","file":"<绝对路径>","rotation":0..3}`，`{"cmd":"record_stop"}` 回 `file`、`seconds`、`frames`、
+`size`（字节数；不叫 `bytes`，那是协议里「后面跟着多少字节」的字段）、`audio`；`info` 的 `recording` 是正在录的文件和秒数。
+虚拟机关掉时正在录的会先写完再退出。实测（M 系列，1280×720，显卡渲染）：录着时桌面滑动的卡顿帧比例和不录一样（1.4% 对 1.5%），
+每帧取画面平均等 2.6 毫秒，60 帧 / 秒录满。
+
 需要原生 adb 的话，`info` 里的 `adb` 地址可以直接 `adb connect`。
 想在自己的程序里操作虚拟机，控制通道的协议（一行一个 JSON）见
 `crates/peregrine-runtime/src/control.rs` 开头，地址和口令在 `<实例目录>/run.json`。
@@ -228,7 +239,8 @@ claude mcp add peregrine -- peregrine mcp
 ```
 
 工具：`status`、`start`（没在运行就启动并等到可用）、`stop`、`screenshot`（PNG，约 5 毫秒）、`tap`、`swipe`、`key`、
-`type_text`、`clipboard`（读安卓的剪贴板，给了 `text` 就设成它）、`shell`、`launch_app`、`install_apk`、`push_file`、`pull_file`。坐标都是屏幕像素，和截图一一对应。
+`type_text`、`clipboard`（读安卓的剪贴板，给了 `text` 就设成它）、`shell`、`launch_app`、`install_apk`、`push_file`、`pull_file`、
+`record_start`（给 `path`，存到这台电脑上的 .mp4）、`record_stop`。坐标都是屏幕像素，和截图一一对应。
 
 ### 图形界面
 
@@ -295,8 +307,9 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 
 播放器窗口右侧是侧边栏：键位（打开键位编辑）、提示（在画面上标出每个按钮绑的键，存在 `player.json` 的
 `key_hints`）、返回、主页、任务、应用（安卓的「所有应用」列表：装过的应用都在这里，桌面上不一定有图标）、
-旋转、文件、截图（存到「图片」里的 `Peregrine` 文件夹）、全屏、退出。macOS 上同样的操作在菜单栏里（编辑键位 ⌘K、所有应用 ⇧⌘A、
-旋转屏幕 ⌘R）；F11 全屏，Windows 上 Ctrl+Shift+K 打开键位编辑、Ctrl+Shift+R 旋转。
+旋转、文件、截图（存到「图片」里的 `Peregrine` 文件夹）、录屏（再点一下停，存到「影片」里的 `Peregrine` 文件夹，录着时按钮是红的、
+标题栏写着「正在录屏」）、全屏、退出。macOS 上同样的操作在菜单栏里（编辑键位 ⌘K、所有应用 ⇧⌘A、旋转屏幕 ⌘R、开始 / 停止录屏 ⌥⌘R）；
+F11 全屏，Windows 上 Ctrl+Shift+K 打开键位编辑、Ctrl+Shift+R 旋转。
 
 横竖屏：安卓转屏时不换屏，而是把画面侧着画进同一块屏（虚拟显卡的帧），触摸屏也按帧算坐标。「用电脑的输入法」听安卓的显示变化，
 把屏幕转了几个 90° 报给播放器（消息 `O`）；播放器把画面转正、窗口换成新的宽高比（全屏和最大化时加黑边；每个方向记着上次的

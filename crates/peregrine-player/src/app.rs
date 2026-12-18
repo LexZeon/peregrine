@@ -466,6 +466,7 @@ fn run(mut args: Args) -> Result<()> {
         ui_scale: if args.kernel.is_some() { 1.0 } else { 240.0 / density as f64 },
         adb,
         dropped: args.drop.clone(),
+        recorder: _android.as_ref().map(|vm| vm.recorder.clone()),
         // 关窗口不是拔电源：先让安卓把数据落盘。
         on_close: Box::new(move || peregrine_runtime::shutdown(&closer, adb)),
     };

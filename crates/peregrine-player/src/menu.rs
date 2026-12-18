@@ -34,12 +34,14 @@ pub enum Command {
     Rotate,
     /// 再开一个播放器（从启动器选另一台安卓）。
     NewWindow,
+    /// 开始 / 停止录屏。
+    Record,
     /// 换界面语言（菜单栏「语言」里的三项）。
     Language(crate::i18n::Choice),
 }
 
 impl Command {
-    const ALL: [Command; 16] = [
+    const ALL: [Command; 17] = [
         Command::Quit,
         Command::Editor,
         Command::Hints,
@@ -53,6 +55,7 @@ impl Command {
         Command::Clipboard,
         Command::Rotate,
         Command::NewWindow,
+        Command::Record,
         Command::Language(crate::i18n::Choice::Auto),
         Command::Language(crate::i18n::Choice::Zh),
         Command::Language(crate::i18n::Choice::En),
@@ -268,6 +271,7 @@ mod mac {
         b.command(&menu, t!("所有应用", "All Apps"), Command::Apps, "a", CMD | SHIFT);
         b.separator(&menu);
         b.command(&menu, t!("截图", "Screenshot"), Command::Screenshot, "s", CMD | SHIFT);
+        b.command(&menu, t!("开始 / 停止录屏", "Start / Stop Recording"), Command::Record, "r", CMD | OPTION);
         b.command(&menu, t!("安卓里的文件…", "Files on Android…"), Command::Files, "o", CMD | SHIFT);
         b.command(&menu, t!("和电脑共用剪贴板", "Share Clipboard with This Computer"), Command::Clipboard, "", CMD);
 

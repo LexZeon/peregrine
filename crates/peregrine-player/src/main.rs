@@ -8,13 +8,17 @@
 mod i18n;
 #[cfg(target_arch = "aarch64")]
 mod app;
+#[cfg(target_arch = "aarch64")]
 mod clipboard;
 #[cfg(target_arch = "aarch64")]
 mod drag_out;
+#[cfg(target_arch = "aarch64")]
 mod drop_ui;
 #[cfg(target_arch = "aarch64")]
 mod file_drop;
+#[cfg(target_arch = "aarch64")]
 mod files;
+#[cfg(target_arch = "aarch64")]
 mod files_ui;
 #[cfg(target_arch = "aarch64")]
 mod foreground;

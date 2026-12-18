@@ -17,7 +17,6 @@ peregrine-hv.workspace = true
 peregrine-vmm.workspace = true
 anyhow.workspace = true
 log.workspace = true
-libc.workspace = true
 peregrine-adb = { path = "../peregrine-adb" }
 peregrine-keymap = { path = "../peregrine-keymap" }
 peregrine-runtime = { path = "../peregrine-runtime" }
@@ -43,6 +42,10 @@ objc2 = "0.5.2"
 block2 = "0.5.1"
 objc2-foundation = { version = "0.2.2", features = ["block2", "NSArray", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSOperation", "NSString", "NSThread", "NSURL"] }
 objc2-app-kit = { version = "0.2.2", features = ["block2", "NSApplication", "NSCell", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSView", "NSWorkspace"] }
+
+# 日志把标准错误接成管道（logging.rs）。
+[target.'cfg(all(unix, target_arch = "aarch64"))'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

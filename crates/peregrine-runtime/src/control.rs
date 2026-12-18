@@ -123,6 +123,15 @@ pub enum Request {
         action: KeyAction,
     },
     Sensors(SensorPatch),
+    /// 开始录屏，写到主机上的 `file`（MP4）。`rotation` 是安卓现在转了几个 90°（同 `Surface.ROTATION_*`），
+    /// 记在视频里让播放器转正；不知道就给 0。
+    Record {
+        file: String,
+        #[serde(default)]
+        rotation: u8,
+    },
+    /// 停止录屏，写完文件。应答里有文件、秒数（`seconds`）、帧数（`frames`）、文件大小（`size`）、有没有声音（`audio`）。
+    RecordStop,
     /// 停掉虚拟机。默认先让安卓把数据落盘；`force` 是直接拔电源。
     Stop {
         #[serde(default)]
@@ -264,6 +273,7 @@ mod server {
         pub boost: Arc<peregrine_hv::HostBoost>,
         /// 内存气球（空闲页上报）的计数；没有这个设备时是 `None`。
         pub balloon: Option<Arc<peregrine_vmm::virtio::balloon::BalloonStats>>,
+        pub recorder: crate::record::Recorder,
     }
 
     /// `info` 的 `memory`：进程占了多少，安卓一共还回来多少（累计，都是 MiB）。
@@ -411,6 +421,10 @@ mod server {
                         "handler_ns": handler_ns,
                         "blk": blk,
                         "memory": memory(t),
+                        "recording": t.recorder.status().map(|(file, elapsed)| json!({
+                            "file": file.to_string_lossy(),
+                            "seconds": (elapsed.as_secs_f64() * 10.0).round() / 10.0,
+                        })),
                     }),
                     Vec::new(),
                 ))
@@ -472,6 +486,28 @@ mod server {
                     apply!(acceleration, gyroscope, magnetic, temperature, proximity, light, pressure, humidity);
                 });
                 done()
+            }
+            Request::Record { file, rotation } => {
+                let path = std::path::Path::new(&file);
+                if !path.is_absolute() {
+                    return Err("录屏文件要给绝对路径（虚拟机进程的当前目录和你的不一样）".into());
+                }
+                t.recorder.start(path, rotation)?;
+                Ok((json!({"file": file}), Vec::new()))
+            }
+            Request::RecordStop => {
+                let s = t.recorder.stop()?;
+                Ok((
+                    json!({
+                        "file": s.path.to_string_lossy(),
+                        "seconds": (s.seconds * 100.0).round() / 100.0,
+                        "frames": s.frames,
+                        // 不能叫 bytes：那是「应答后面跟着多少字节」。
+                        "size": s.bytes,
+                        "audio": s.audio,
+                    }),
+                    Vec::new(),
+                ))
             }
             Request::Stop { force } => {
                 if let Some(machine) = t.machine.upgrade() {
@@ -549,6 +585,11 @@ mod tests {
             }
         );
         assert_eq!(parse(r#"{"token":"t","cmd":"screenshot"}"#), Request::Screenshot);
+        assert_eq!(
+            parse(r#"{"token":"t","cmd":"record","file":"/tmp/a.mp4"}"#),
+            Request::Record { file: "/tmp/a.mp4".into(), rotation: 0 }
+        );
+        assert_eq!(parse(r#"{"token":"t","cmd":"record_stop"}"#), Request::RecordStop);
         // 没有 token 的命令不接受。
         assert!(serde_json::from_str::<Envelope>(r#"{"cmd":"stop"}"#).is_err());
     }

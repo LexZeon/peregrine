@@ -58,6 +58,10 @@ fn tools() -> Value {
         { "name": "push_file", "description": "把这台电脑上的一个文件传到安卓里。",
           "inputSchema": { "type": "object", "required": ["local", "remote"], "properties": {
               "local": { "type": "string" }, "remote": { "type": "string", "description": "安卓里的完整路径，例如 /sdcard/Download/a.txt" } } } },
+        { "name": "record_start", "description": "开始录屏（画面和声音，MP4），存到这台电脑上。不经过安卓，不影响应用的速度。用 record_stop 停。",
+          "inputSchema": { "type": "object", "required": ["path"], "properties": {
+              "path": { "type": "string", "description": "存到这台电脑上的哪个 .mp4 文件" } } } },
+        { "name": "record_stop", "description": "停止录屏并写完文件，返回文件路径、时长、帧数。", "inputSchema": no_args },
         { "name": "pull_file", "description": "把安卓里的一个文件取回这台电脑。取回失败时本机原来的同名文件不动。",
           "inputSchema": { "type": "object", "required": ["remote", "local"], "properties": {
               "remote": { "type": "string" },
@@ -252,6 +256,24 @@ fn call(target: &Target, name: &str, args: &Value) -> Result<Vec<Value>> {
             let bytes = target.adb(ADB_TIMEOUT)?.push(&mut file, remote, 0o644, 0)?;
             Ok(vec![text(format!("传了 {bytes} 字节。"))])
         }
+        "record_start" => {
+            let path = std::path::absolute(string(args, "path")?)?;
+            let rotation = ctl::android_rotation(target);
+            target.control()?.call(&Request::Record { file: path.to_string_lossy().into_owned(), rotation })?;
+            Ok(vec![text(format!("开始录屏：{}。用 record_stop 停。", path.display()))])
+        }
+        "record_stop" => {
+            let reply = target.control()?.call(&Request::RecordStop)?;
+            let j = &reply.json;
+            Ok(vec![text(format!(
+                "录好了：{}（{:.1} 秒，{} 帧，{} 字节，{}）",
+                j["file"].as_str().unwrap_or("?"),
+                j["seconds"].as_f64().unwrap_or(0.0),
+                j["frames"].as_u64().unwrap_or(0),
+                j["size"].as_u64().unwrap_or(0),
+                if j["audio"].as_bool() == Some(true) { "有声音" } else { "没有声音：这台安卓启动时没开声卡" }
+            ))])
+        }
         "pull_file" => {
             let (remote, local) = (string(args, "remote")?, string(args, "local")?);
             let (bytes, saved) = crate::ctl::pull_file(target, remote, std::path::Path::new(local))?;
@@ -377,7 +399,7 @@ mod tests {
         let list = ask(&target, json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        for expected in ["status", "start", "stop", "screenshot", "tap", "swipe", "key", "type_text", "clipboard", "shell", "launch_app", "install_apk"] {
+        for expected in ["status", "start", "stop", "screenshot", "tap", "swipe", "key", "type_text", "clipboard", "shell", "launch_app", "install_apk", "record_start", "record_stop"] {
             assert!(names.contains(&expected), "缺工具 {expected}");
         }
         for tool in tools {
