@@ -13,6 +13,7 @@ mod hvbench;
 #[cfg(target_arch = "aarch64")]
 mod pcreport;
 mod image;
+mod instance;
 mod logger;
 mod mcp;
 #[cfg(target_arch = "aarch64")]
@@ -56,6 +57,11 @@ enum Command {
         #[command(subcommand)]
         command: image::ImageCommand,
     },
+    /// 多台安卓：列出、新建、复制、改名、删除
+    Instance {
+        #[command(subcommand)]
+        command: instance::InstanceCommand,
+    },
     /// 在正在运行的安卓上量模拟器自己的开销（陷出、截图、输入延迟、磁盘和 adb 吞吐）
     Bench(bench::BenchArgs),
     /// 以 MCP 服务的形式运行（标准输入输出），让 AI agent 直接操作安卓
@@ -82,6 +88,7 @@ fn main() {
         #[cfg(target_arch = "aarch64")]
         Command::Run(args) => run::run(args),
         Command::Image { command } => image::run(command),
+        Command::Instance { command } => instance::run(command),
         Command::Bench(args) => bench::run(cli.target, args),
         Command::Mcp => mcp::run(cli.target),
         #[cfg(target_arch = "aarch64")]

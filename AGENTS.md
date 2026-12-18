@@ -123,6 +123,14 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 4 MiB 整块，和 Cuttlefish 官方的 crosvm 一样）。`info` 的 `memory`：`footprint_mb` 是进程现在占的（活动监视器里那个数），
 `balloon.returned_mb` 是累计还了多少（同一块用完再空出来会再还）。Windows 上没加（没实测过）。
 
+多开（`instances.rs`）：每台安卓就是 `~/.peregrine/instances/<名字>` 一个目录，`-i` / `--instance` 给一个合法的名字
+（1 到 40 个字，不含 `/ \ : * ? " < > |`，中文可以）就是这个目录，给路径就是那个路径。`peregrine instance list [--json]`
+（最近用过的在前，带磁盘实际占用和运行中的进程号）、`create <名字>`、`copy <从> <名字>`（用 APFS 的克隆，
+几十 GB 也是瞬间完成、不多占盘；日志、`run.json` 不带过去）、`rename`、`delete --yes`。虚拟机开着时实例目录里的
+`lock` 文件被锁住（`File::try_lock`，进程退出系统自动放开，崩了也不会残留），同一台再开一次会直接报
+「已经在运行了（进程 N）」；复制、改名、删除也先拿这把锁，运行中的不动。几台同时开时各用各的 adb 端口和控制通道，互不影响
+（实测两台同时开机到桌面 3.4 / 3.6 秒）。
+
 它会一直运行到虚拟机关机。另开一个终端（或把上面那条放到后台）操作它，
 `--instance` 也可以用环境变量 `PEREGRINE_INSTANCE` 给：
 
@@ -142,6 +150,7 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 | `peregrine -i <实例> install [-r] [-g] app.apk` | 装包；也可以是分包 `.xapk` / `.apks` / `.apkm`（几个 APK 一起装，里面的 OBB 放好；数据包没放全时报出来，再装一次只补没放好的） |
 | `peregrine -i <实例> push 本地 设备路径` / `pull 设备路径 本地` | 传文件。`pull` 先收进临时文件，成功了才替换本地同名文件；本地路径是文件夹时放进去 |
 | `peregrine -i <实例> info` | 屏幕大小、adb 地址等（JSON） |
+| `peregrine instance list` / `create` / `copy` / `rename` / `delete` | 管理多台安卓（见上面「多开」） |
 | `peregrine -i <实例> stop [--force]` | 停机：先让安卓把数据写到磁盘再断电，等进程退出才返回（不到一秒）。`--force` 是直接拔电源，刚写的数据可能丢 |
 | `peregrine -i <实例> bench [--json]` | 量模拟器自己的开销：陷出往返、空闲陷出、截图、触摸到画面、CPU、内存、磁盘、adb 吞吐（约 1 分钟） |
 
@@ -275,6 +284,11 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 两边都认得自己刚放进去的文字、不再传回去。开关在 macOS 菜单栏「安卓 → 和电脑共用剪贴板」和启动器的「剪贴板」，
 存在 `player.json` 的 `clipboard`（默认开）；安卓里换成别的输入法时不起作用。Windows 上还没接电脑那边的剪贴板。
 改了 `tools/peregrine-ime` 之后要重新构建安装包：工具链（JDK、r8、aapt2、apksig，都从官方下载）放在仓库外，见 `build.sh` 开头。
+
+播放器的多开：启动器右上角选哪台（标「运行中」的那台不能再启动），下面一行「新建一台 / 复制 / 改名 / 删除」，
+删除在 macOS 上是放进废纸篓（还能找回）。窗口标题是「Peregrine · 名字」（default 那台只写 Peregrine）。菜单栏「安卓 → 再开一台安卓…」
+（⌘N，Windows 上 Ctrl+Shift+N）另起一个播放器进程、先显示启动器：一台安卓一个进程，一个出问题不连累别的。
+不给 `--instance` 打开播放器时用 default；default 已经在运行时换最近用过、没在运行的那台。日志写进所选那台的 `player.log`。
 
 不给 `--image` / `--instance` 时用 `~/.peregrine/images/default` 和 `~/.peregrine/instances/default`
 （`PEREGRINE_HOME` 可以改这个根目录）。播放器里的安卓同样开着控制通道，上面那些命令对它也能用。

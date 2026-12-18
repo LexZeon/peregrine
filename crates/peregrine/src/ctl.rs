@@ -13,8 +13,8 @@ use peregrine_runtime::ime::TypeError;
 
 #[derive(Args)]
 pub struct Target {
-    /// 虚拟机的数据目录（用户数据、日志），一个目录就是一台虚拟机；
-    /// 默认 ~/.peregrine/instances/default
+    /// 哪台安卓：实例名（~/.peregrine/instances 下的，见 peregrine instance list）或数据目录的路径；
+    /// 默认 default
     #[arg(short, long, env = "PEREGRINE_INSTANCE", global = true)]
     instance: Option<PathBuf>,
 }
@@ -28,7 +28,7 @@ impl Target {
     /// 这次操作的是哪台虚拟机（它的数据目录）。
     pub fn dir(&self) -> Result<PathBuf> {
         match &self.instance {
-            Some(dir) => Ok(dir.clone()),
+            Some(given) => Ok(peregrine_runtime::instances::resolve(given)),
             None => peregrine_runtime::paths::default_instance_dir()
                 .context("找不到主目录，请用 --instance（或环境变量 PEREGRINE_INSTANCE）指明虚拟机的数据目录"),
         }

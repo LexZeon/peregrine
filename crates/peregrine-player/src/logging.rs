@@ -34,7 +34,7 @@ fn console(line: &str) {
     #[cfg(not(unix))]
     eprint!("{line}");
 }
-static FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
+static FILE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 impl Logger {
     fn write_file(&self, level: &str, message: &std::fmt::Arguments) {
@@ -74,7 +74,7 @@ pub fn init(verbose: u8, instance: Option<&Path>) {
     let path = instance.map(|dir| dir.join("player.log"));
     let file = path.as_deref().and_then(open);
     if let (Some(path), Some(_)) = (path, &file) {
-        let _ = FILE_PATH.set(path);
+        *FILE_PATH.lock().unwrap() = Some(path);
     }
     let logger = LOGGER.get_or_init(|| Logger { console, file: Mutex::new(file), started: Instant::now() });
     let _ = log::set_logger(logger);
@@ -183,8 +183,20 @@ pub fn to_file(message: &str) {
 }
 
 /// 日志文件在哪（打开了的话）。
-pub fn file_path() -> Option<&'static Path> {
-    FILE_PATH.get().map(PathBuf::as_path)
+pub fn file_path() -> Option<PathBuf> {
+    FILE_PATH.lock().unwrap().clone()
+}
+
+/// 改写到另一台安卓的 `player.log`（启动器里换了一台）。
+pub fn switch_file(instance: &Path) {
+    let path = instance.join("player.log");
+    let Some(file) = open(&path) else { return };
+    if let Some(logger) = LOGGER.get() {
+        logger.write_file("----", &format_args!("换到 {}", instance.display()));
+        *logger.file.lock().unwrap() = Some(file);
+        logger.write_file("----", &format_args!("peregrine-player {} 启动，UTC {}", env!("CARGO_PKG_VERSION"), utc_now()));
+    }
+    *FILE_PATH.lock().unwrap() = Some(path);
 }
 
 fn open(path: &Path) -> Option<File> {

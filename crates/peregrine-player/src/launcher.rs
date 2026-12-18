@@ -1,6 +1,8 @@
 //! 启动器页面：上面一个「快速启动」，下面是设置（清晰度、刷新率、内存……），改完存进实例的
 //! `player.json` 再启动。
 //!
+//! 右上角选哪台安卓（多开时每台各开一个播放器进程），下面一行可以新建、复制、改名、删除（进废纸篓）。
+//!
 //! 它和播放器窗口共用一个 winit 事件循环（winit 一个进程只允许建一次事件循环）：先在上面跑启动器，
 //! 选好之后关掉这个窗口、启动虚拟机，再在同一个事件循环上开播放器窗口。界面和播放器的侧边栏、键位编辑
 //! 共用 [`crate::ui`] 的样式和画法。
@@ -19,6 +21,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::{Window, WindowId};
 
+use peregrine_runtime::instances::{self, Instance};
+
 use crate::menu::Command;
 use crate::screen::{self, ScreenInfo};
 use crate::settings::{Clarity, Settings};
@@ -29,9 +33,10 @@ use crate::window::UserEvent;
 /// 窗口大小，逻辑点。
 const SIZE: (f64, f64) = (540.0, 760.0);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
-    Start,
+    /// 启动这一台（实例目录）。
+    Start(PathBuf),
     Cancel,
 }
 
@@ -42,13 +47,49 @@ pub fn run(event_loop: &mut EventLoop<UserEvent>, instance: &Path, image: &Path)
     if let Some(e) = app.error {
         bail!(e);
     }
-    match app.page.choice {
-        Some(Choice::Start) => {
-            app.page.settings.save(instance)?;
-            Ok(Choice::Start)
+    match app.page.choice.take() {
+        Some(Choice::Start(dir)) => {
+            app.page.settings.save(&dir)?;
+            Ok(Choice::Start(dir))
         }
         _ => Ok(Choice::Cancel),
     }
+}
+
+/// 没指定哪台时开哪台：default；它已经在别的窗口里运行时，换最近用过的、没在运行的那台。
+pub fn pick_instance() -> Option<PathBuf> {
+    let default = peregrine_runtime::paths::default_instance_dir()?;
+    if instances::running(&default).is_none() {
+        return Some(default);
+    }
+    Some(instances::list().into_iter().find(|i| i.running.is_none()).map_or(default, |i| i.dir))
+}
+
+/// 启动器里正在做的实例管理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Manage {
+    New,
+    Copy,
+    Rename,
+    Delete,
+}
+
+/// 把一台安卓放进废纸篓（macOS；别处直接删）。先拿锁：正在运行的不动。
+fn trash(dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+        let lock = instances::Lock::acquire(dir)?;
+        // SAFETY：普通的 Foundation 调用，参数都是有效对象。
+        let result = unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+            NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None)
+        };
+        drop(lock);
+        result.map_err(|e| anyhow!("放进废纸篓失败：{}", e.localizedDescription()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    instances::delete(dir)
 }
 
 /// 镜像目录 `image` 不齐时给用户看的说明（齐了是 `None`）。`in_launcher`：在启动器页面上显示（否则是命令行参数指的目录出错）。
@@ -121,16 +162,27 @@ struct Page {
     /// 镜像目录齐了，可以启动。
     image_ready: bool,
     choice: Option<Choice>,
+    /// 所有安卓（最近用过的在前），选单和管理按钮用。
+    instances: Vec<Instance>,
+    /// 这一台正在别的窗口（或命令行）里运行：不能再启动它。
+    running: bool,
+    /// 正在新建、复制、改名还是删除，和输入的名字、出的错。
+    manage: Option<Manage>,
+    name_input: String,
+    manage_error: Option<String>,
+    /// 名字输入框刚出现：让它拿到键盘焦点（改名、复制时框里已经填了字）。
+    focus_name: bool,
+    /// 换了一台：窗口标题要跟着改。
+    title_changed: bool,
 }
 
 impl Page {
     fn new(instance: &Path, image: &Path) -> Page {
-        let data = instance.join("userdata.img");
-        Page {
-            settings: Settings::load(instance),
-            instance_name: instance.file_name().map_or_else(|| "default".into(), |n| n.to_string_lossy().into_owned()),
-            instance: instance.to_path_buf(),
-            existing_data_gib: std::fs::metadata(&data).ok().filter(|m| m.len() > 0).map(|m| m.len() >> 30),
+        let mut page = Page {
+            settings: Settings::default(),
+            instance_name: String::new(),
+            instance: PathBuf::new(),
+            existing_data_gib: None,
             screen: screen::main_display(),
             display_hz: screen::main_display_refresh_hz(),
             host_memory_mb: screen::host_memory_mb(),
@@ -139,6 +191,154 @@ impl Page {
             image: image.to_path_buf(),
             image_ready: image_problem(image, true).is_none(),
             choice: None,
+            instances: Vec::new(),
+            running: false,
+            manage: None,
+            name_input: String::new(),
+            manage_error: None,
+            focus_name: false,
+            title_changed: false,
+        };
+        page.switch_to(instance);
+        page
+    }
+
+    /// 换成显示、编辑另一台安卓的设置。
+    fn switch_to(&mut self, instance: &Path) {
+        let data = instance.join("userdata.img");
+        self.settings = Settings::load(instance);
+        self.instance_name = instance.file_name().map_or_else(|| "default".into(), |n| n.to_string_lossy().into_owned());
+        self.instance = instance.to_path_buf();
+        self.existing_data_gib = std::fs::metadata(&data).ok().filter(|m| m.len() > 0).map(|m| m.len() >> 30);
+        self.running = instances::running(instance).is_some();
+        self.instances = instances::list();
+        self.manage = None;
+        self.manage_error = None;
+        self.title_changed = true;
+    }
+
+    fn can_start(&self) -> bool {
+        self.image_ready && !self.running
+    }
+
+    /// 点了管理里的「确定」。
+    fn apply_manage(&mut self, action: Manage) {
+        let name = self.name_input.trim().to_string();
+        let result = match action {
+            Manage::New => instances::create(&name),
+            Manage::Copy => instances::copy(&self.instance, &name),
+            Manage::Rename => instances::rename(&self.instance, &name),
+            Manage::Delete => trash(&self.instance).map(|()| {
+                pick_instance().unwrap_or_else(|| self.instance.with_file_name("default"))
+            }),
+        };
+        match result {
+            Ok(dir) => {
+                log::info!("实例管理：{action:?}「{name}」→ {}", dir.display());
+                self.switch_to(&dir);
+            }
+            Err(e) => self.manage_error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// 右上角的选单：换哪台安卓。
+    fn instance_picker(&mut self, ui: &mut egui::Ui) {
+        let label = |i: &Instance| match i.running {
+            Some(_) => t!(format!("{}（运行中）", i.name), format!("{} (running)", i.name)),
+            None => i.name.clone(),
+        };
+        let mut picked = None;
+        let combo = egui::ComboBox::from_id_salt("instance")
+            .selected_text(RichText::new(&self.instance_name).size(13.0))
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for i in &self.instances {
+                    if ui.selectable_label(i.dir == self.instance, label(i)).clicked() {
+                        picked = Some(i.dir.clone());
+                    }
+                }
+                if !self.instances.iter().any(|i| i.dir == self.instance) {
+                    // 还没建出来的 default（第一次用）。
+                    let _ = ui.selectable_label(true, &self.instance_name);
+                }
+            });
+        if combo.response.clicked() {
+            // 打开选单时重新看一遍：别的窗口可能刚开了或关了一台。
+            self.instances = instances::list();
+            self.running = instances::running(&self.instance).is_some();
+        }
+        if let Some(dir) = picked {
+            self.switch_to(&dir);
+        }
+    }
+
+    /// 选单下面一行：新建、复制、改名、删除。点了以后换成输入名字（删除是确认）的一行。
+    fn manage_row(&mut self, ui: &mut egui::Ui) {
+        let exists = self.instance.is_dir();
+        match self.manage {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut open = |ui: &mut egui::Ui, action: Manage, text: &str, enabled: bool| {
+                        if ui.add_enabled(enabled, theme::quiet(text)).clicked() {
+                            self.manage = Some(action);
+                            self.manage_error = None;
+                            self.focus_name = true;
+                            self.name_input = match action {
+                                Manage::Rename => self.instance_name.clone(),
+                                Manage::Copy => t!(format!("{} 副本", self.instance_name), format!("{} copy", self.instance_name)),
+                                _ => String::new(),
+                            };
+                        }
+                    };
+                    let idle = exists && !self.running;
+                    open(ui, Manage::New, t!("＋ 新建一台", "+ New"), true);
+                    open(ui, Manage::Copy, t!("复制", "Copy"), idle);
+                    open(ui, Manage::Rename, t!("改名", "Rename"), idle);
+                    open(ui, Manage::Delete, t!("删除", "Delete"), idle);
+                });
+            }
+            Some(Manage::Delete) => {
+                ui.label(
+                    RichText::new(t!(
+                        format!("把「{}」连同里面装的应用和数据放进废纸篓？", self.instance_name),
+                        format!("Move \"{}\" and all its apps and data to the Trash?", self.instance_name)
+                    ))
+                    .color(WARNING),
+                );
+                ui.horizontal(|ui| {
+                    if ui.add(theme::primary(t!("放进废纸篓", "Move to Trash"), 13.0)).clicked() {
+                        self.apply_manage(Manage::Delete);
+                    }
+                    if ui.add(theme::quiet(t!("取消", "Cancel"))).clicked() {
+                        self.manage = None;
+                    }
+                });
+            }
+            Some(action) => {
+                let prompt = match action {
+                    Manage::New => t!("新的这台叫：", "Name of the new one:"),
+                    Manage::Copy => t!("复制出来的叫（应用和数据都带过去）：", "Name of the copy (apps and data come along):"),
+                    _ => t!("改名成：", "New name:"),
+                };
+                ui.label(RichText::new(prompt).size(12.0).color(MUTED));
+                ui.horizontal(|ui| {
+                    let edit = ui.add(egui::TextEdit::singleline(&mut self.name_input).desired_width(200.0));
+                    if std::mem::take(&mut self.focus_name) {
+                        edit.request_focus();
+                    }
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add(theme::primary(t!("确定", "OK"), 13.0)).clicked() || enter {
+                        self.apply_manage(action);
+                    }
+                    if ui.add(theme::quiet(t!("取消", "Cancel"))).clicked() {
+                        self.manage = None;
+                    }
+                });
+            }
+        }
+        if let Some(error) = &self.manage_error {
+            ui.label(RichText::new(error).size(12.0).color(WARNING));
         }
     }
 
@@ -275,13 +475,13 @@ impl Page {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let enabled = self.image_ready;
+                let enabled = self.can_start();
                 if ui
                     .add_enabled_ui(enabled, |ui| ui.add_sized([128.0, 36.0], theme::primary(t!("保存并启动", "Save and start"), 14.0)))
                     .inner
                     .clicked()
                 {
-                    self.choice = Some(Choice::Start);
+                    self.choice = Some(Choice::Start(self.instance.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_sized([64.0, 36.0], theme::quiet(t!("退出", "Quit"))).clicked() {
@@ -299,24 +499,30 @@ impl Page {
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Peregrine").size(26.0).strong().color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::Frame::new()
-                        .fill(SURFACE)
-                        .corner_radius(theme::RADIUS)
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| ui.label(RichText::new(&self.instance_name).size(12.0).color(MUTED)));
-                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.instance_picker(ui));
             });
             ui.label(RichText::new(t!("安卓模拟器", "Android emulator")).size(13.0).color(MUTED));
-            ui.add_space(20.0);
+            ui.add_space(6.0);
+            self.manage_row(ui);
+            ui.add_space(14.0);
 
             let width = ui.available_width();
             let quick = theme::primary(t!("快速启动", "Quick start"), 19.0).corner_radius(theme::RADIUS_LARGE);
-            if ui.add_enabled_ui(self.image_ready, |ui| ui.add_sized([width, 52.0], quick)).inner.clicked()
+            if ui.add_enabled_ui(self.can_start(), |ui| ui.add_sized([width, 52.0], quick)).inner.clicked()
             {
-                self.choice = Some(Choice::Start);
+                self.choice = Some(Choice::Start(self.instance.clone()));
             }
             ui.add_space(4.0);
+            if self.running {
+                ui.label(
+                    RichText::new(t!(
+                        "这台已经在另一个窗口里运行了。想同时开几台：选别的，或者「新建一台」",
+                        "This one is already running in another window. To run several at once, pick another or make a new one"
+                    ))
+                    .size(12.0)
+                    .color(WARNING),
+                );
+            }
             // 每帧现算：切换界面语言后跟着变。
             if let Some(text) = (!self.image_ready).then(|| image_problem(&self.image, true)).flatten() {
                 ui.label(RichText::new(text).size(12.0).color(WARNING));
@@ -665,6 +871,9 @@ impl LauncherApp {
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return Ok(()) };
         let page = &mut self.page;
         self.canvas.run(window, |ctx| page.ui(ctx));
+        if std::mem::take(&mut self.page.title_changed) {
+            window.set_title(&format!("Peregrine · {}", self.page.instance_name));
+        }
         if self.page.choice.is_some() {
             self.close(event_loop);
             return Ok(());
@@ -680,9 +889,9 @@ impl LauncherApp {
             self.frames += 1;
             let level = if self.frames == 1 { log::Level::Info } else { log::Level::Debug };
             log::log!(level, "启动器第 {} 帧：{}×{}，{:?}", self.frames, size.width, size.height, started.elapsed());
-            if self.autostart && self.frames >= 2 && self.page.image_ready {
+            if self.autostart && self.frames >= 2 && self.page.can_start() {
                 log::info!("PEREGRINE_LAUNCHER_AUTOSTART：自动点「快速启动」");
-                self.page.choice = Some(Choice::Start);
+                self.page.choice = Some(Choice::Start(self.page.instance.clone()));
                 window.request_redraw();
             }
         }
@@ -715,6 +924,7 @@ impl ApplicationHandler<UserEvent> for LauncherApp {
                 self.page.choice = Some(Choice::Cancel);
                 self.close(event_loop);
             }
+            UserEvent::Command(Command::NewWindow) => crate::app::open_another(),
             UserEvent::Command(Command::Language(choice)) => {
                 crate::i18n::choose(choice);
                 crate::menu::rebuild(false, false);
@@ -759,3 +969,28 @@ impl ApplicationHandler<UserEvent> for LauncherApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 真的往废纸篓里放一个空的实例目录，再从废纸篓里删掉（`cargo test -p peregrine-player trash -- --ignored`）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "会动用户的废纸篓（放进去再删掉）"]
+    fn a_deleted_instance_goes_to_the_trash_and_a_running_one_stays() {
+        let name = format!("peregrine-trash-test-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("player.json"), "{}").unwrap();
+        let running = instances::Lock::acquire(&dir).unwrap();
+        assert!(trash(&dir).is_err(), "运行中不能删");
+        drop(running);
+        trash(&dir).unwrap();
+        assert!(!dir.exists());
+        let in_trash = std::path::Path::new(&std::env::var("HOME").unwrap()).join(".Trash").join(&name);
+        assert!(in_trash.join("player.json").exists(), "在废纸篓里：{}", in_trash.display());
+        std::fs::remove_dir_all(&in_trash).unwrap();
+    }
+}
+

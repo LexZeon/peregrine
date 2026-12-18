@@ -30,7 +30,8 @@ struct Args {
     #[arg(long)]
     image: Option<PathBuf>,
 
-    /// 这台安卓的数据目录（默认 ~/.peregrine/instances/default）
+    /// 哪台安卓：实例名（~/.peregrine/instances 下的）或数据目录的路径。默认 default；
+    /// 它已经在运行时换最近用过的、没在运行的那台
     #[arg(long)]
     instance: Option<PathBuf>,
 
@@ -144,13 +145,34 @@ fn save_png(frame: &Frame, path: &Path) -> Result<()> {
     crate::ui::save_png(&frame.pixels, frame.width as usize, frame.height as usize, path)
 }
 
+/// 命令行上给的镜像目录：「再开一台」的新进程也用它。
+static IMAGE_ARG: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// 再开一个播放器进程，先显示启动器（选另一台或新建一台）。每台安卓各占一个进程：一个出问题不连累别的。
+pub fn open_another() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut command = std::process::Command::new(exe);
+    command.arg("--launcher");
+    if let Some(Some(image)) = IMAGE_ARG.get() {
+        command.arg("--image").arg(image);
+    }
+    match command.spawn() {
+        Ok(child) => log::info!("再开一台：新的播放器进程 {}", child.id()),
+        Err(e) => log::warn!("再开一台失败：{e}"),
+    }
+}
+
 pub fn main() {
     crate::i18n::init();
-    let args = Args::parse();
-    let instance = match &args.kernel {
-        Some(_) => None,
-        None => args.instance.clone().or_else(peregrine_runtime::paths::default_instance_dir),
-    };
+    let mut args = Args::parse();
+    let _ = IMAGE_ARG.set(args.image.clone());
+    if args.kernel.is_none() {
+        args.instance = match args.instance.take() {
+            Some(given) => Some(peregrine_runtime::instances::resolve(&given)),
+            None => launcher::pick_instance(),
+        };
+    }
+    let instance = args.instance.clone();
     if let (Some(png), Some(instance)) = (&args.files_png, &instance) {
         crate::logging::init(args.verbose, None);
         let rendered = peregrine_runtime::control::RunInfo::read(instance)
@@ -255,7 +277,11 @@ fn start_android(args: &Args, width: u32, height: u32) -> Result<Running> {
         display: vm.display.clone(),
         touch: vm.touch.clone(),
         keyboard: vm.keyboard.clone(),
-        title: "Peregrine".into(),
+        // 多开时靠标题分清是哪一台；只有默认那台时和以前一样。
+        title: match instance.file_name().and_then(|n| n.to_str()) {
+            Some(name) if name != "default" => format!("Peregrine · {name}"),
+            _ => "Peregrine".into(),
+        },
         _android: Some(vm),
     })
 }
@@ -328,12 +354,8 @@ fn refresh_hz(args: &Args) -> u32 {
 
 /// 命令行上没给的，用这台安卓的启动设置（`player.json`）补上；该显示启动器页面时先让用户看、改。
 /// 用户在启动器里取消时返回 `false`。
-fn apply_settings(
-    args: &mut Args,
-    instance: &Path,
-    image: &Path,
-    event_loop: &mut EventLoop<UserEvent>,
-) -> Result<bool> {
+fn apply_settings(args: &mut Args, image: &Path, event_loop: &mut EventLoop<UserEvent>) -> Result<bool> {
+    let mut instance = args.instance.clone().context("找不到主目录，请用 --instance 指明数据目录")?;
     let shaped = args.size.is_some()
         || args.density.is_some()
         || args.mem.is_some()
@@ -343,12 +365,19 @@ fn apply_settings(
         || args.host_boost.is_some()
         || args.data_size.is_some();
     let automated = args.screenshot.is_some() || args.exit_after.is_some() || !args.drop.is_empty();
-    let mut settings = Settings::load(instance);
+    let mut settings = Settings::load(&instance);
     let show = args.launcher
         || (!args.quick && !shaped && !automated && (!settings.skip_launcher || crate::screen::shift_held()));
     if show {
-        match launcher::run(event_loop, instance, image) {
-            Ok(Choice::Start) => settings = Settings::load(instance),
+        match launcher::run(event_loop, &instance, image) {
+            Ok(Choice::Start(chosen)) => {
+                if chosen != instance {
+                    // 在启动器里换了一台：日志也换到那一台的目录里。
+                    crate::logging::switch_file(&chosen);
+                    instance = chosen;
+                }
+                settings = Settings::load(&instance);
+            }
             Ok(Choice::Cancel) => return Ok(false),
             Err(e) => log::warn!("启动器页面打不开（{e:#}），按上次的设置直接启动"),
         }
@@ -367,6 +396,7 @@ fn apply_settings(
         args.audio = Some(peregrine_runtime::AudioMode::Off);
     }
     args.data_size = args.data_size.or(Some(settings.data_gib));
+    args.instance = Some(instance);
     Ok(true)
 }
 
@@ -386,19 +416,14 @@ fn run(mut args: Args) -> Result<()> {
     crate::menu::install(event_loop.create_proxy());
     let mut instance_dir = None;
     if args.kernel.is_none() {
-        let instance = match &args.instance {
-            Some(dir) => dir.clone(),
-            None => peregrine_runtime::paths::default_instance_dir()
-                .context("找不到主目录，请用 --instance 指明数据目录")?,
-        };
         let image = match &args.image {
             Some(dir) => dir.clone(),
             None => peregrine_runtime::paths::default_image_dir().context("找不到主目录，请用 --image 指明镜像目录")?,
         };
-        if !apply_settings(&mut args, &instance, &image, &mut event_loop)? {
+        if !apply_settings(&mut args, &image, &mut event_loop)? {
             return Ok(());
         }
-        instance_dir = Some(instance);
+        instance_dir = args.instance.clone();
     }
     let (width, height) = parse_size(args.size.as_deref().unwrap_or("1280x720"))?;
     let density = args.density.unwrap_or_else(|| settings::density_for(width.min(height)));

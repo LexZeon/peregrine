@@ -41,7 +41,7 @@ gilrs = "0.11.2"
 objc2 = "0.5.2"
 # 把文件从窗口拖到访达（drag_out.rs）：文件承诺要回调块。
 block2 = "0.5.1"
-objc2-foundation = { version = "0.2.2", features = ["block2", "NSArray", "NSDictionary", "NSError", "NSGeometry", "NSOperation", "NSString", "NSThread", "NSURL"] }
+objc2-foundation = { version = "0.2.2", features = ["block2", "NSArray", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSOperation", "NSString", "NSThread", "NSURL"] }
 objc2-app-kit = { version = "0.2.2", features = ["block2", "NSApplication", "NSCell", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSView", "NSWorkspace"] }
 
 [target.'cfg(windows)'.dependencies]

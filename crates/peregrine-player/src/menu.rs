@@ -32,12 +32,14 @@ pub enum Command {
     Clipboard,
     /// 安卓转屏：横的转成竖的，竖的转回来。
     Rotate,
+    /// 再开一个播放器（从启动器选另一台安卓）。
+    NewWindow,
     /// 换界面语言（菜单栏「语言」里的三项）。
     Language(crate::i18n::Choice),
 }
 
 impl Command {
-    const ALL: [Command; 15] = [
+    const ALL: [Command; 16] = [
         Command::Quit,
         Command::Editor,
         Command::Hints,
@@ -50,6 +52,7 @@ impl Command {
         Command::Files,
         Command::Clipboard,
         Command::Rotate,
+        Command::NewWindow,
         Command::Language(crate::i18n::Choice::Auto),
         Command::Language(crate::i18n::Choice::Zh),
         Command::Language(crate::i18n::Choice::En),
@@ -256,6 +259,8 @@ mod mac {
         b.command(&menu, t!("退出 Peregrine", "Quit Peregrine"), Command::Quit, "q", CMD);
 
         let menu = b.submenu(&main, t!("安卓", "Android"));
+        b.command(&menu, t!("再开一台安卓…", "Open Another Android…"), Command::NewWindow, "n", CMD);
+        b.separator(&menu);
         b.command(&menu, t!("返回", "Back"), Command::Back, "[", CMD);
         b.command(&menu, t!("主屏幕", "Home"), Command::Home, "h", CMD | SHIFT);
         b.command(&menu, t!("旋转屏幕", "Rotate Screen"), Command::Rotate, "r", CMD);

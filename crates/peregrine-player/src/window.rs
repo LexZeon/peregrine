@@ -545,6 +545,7 @@ impl App {
             Command::Files => self.open_files(),
             Command::Clipboard => self.toggle_clipboard(),
             Command::Rotate => self.rotate(),
+            Command::NewWindow => crate::app::open_another(),
             Command::Language(choice) => {
                 crate::i18n::choose(choice);
                 crate::menu::rebuild(self.hints, self.clipboard.is_some());
@@ -1190,6 +1191,8 @@ impl App {
             KeyCode::KeyK if self.modifiers.control_key() && self.modifiers.shift_key() => Some(Command::Editor),
             #[cfg(not(target_os = "macos"))]
             KeyCode::KeyR if self.modifiers.control_key() && self.modifiers.shift_key() => Some(Command::Rotate),
+            #[cfg(not(target_os = "macos"))]
+            KeyCode::KeyN if self.modifiers.control_key() && self.modifiers.shift_key() => Some(Command::NewWindow),
             _ => None,
         }
     }

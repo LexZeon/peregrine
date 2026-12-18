@@ -74,7 +74,11 @@ pub(crate) fn ensure(adb: &Adb) -> Result<(), String> {
         install(adb).map_err(|e| e.to_string())?;
         select = was_default;
     }
-    let mut script = format!("ime enable {ID} >/dev/null");
+    // 刚装上的输入法要等系统的输入法服务处理完安装广播才认得，马上 enable 会报「Unknown input method」
+    // （全新实例第一次开机、电脑忙的时候实测碰到过）：先等它出现在列表里，最多 10 秒。
+    let mut script = format!(
+        "for i in $(seq 50); do ime list -a -s | grep -qx {ID} && break; sleep 0.2; done; ime enable {ID} >/dev/null"
+    );
     if select {
         script.push_str(&format!(" && ime set {ID} >/dev/null"));
     }

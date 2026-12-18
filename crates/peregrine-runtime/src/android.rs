@@ -214,6 +214,8 @@ pub struct AndroidVm {
     /// 声音的去向（`AudioMode::name`）：`"off"`、`"speaker"`……
     pub audio: &'static str,
     _run_file: RunFile,
+    /// 放在最后：其余的都放掉（run.json 删掉）之后才解开，别人才能再启动这台。
+    _lock: crate::instances::Lock,
 }
 
 impl AndroidVm {
@@ -285,8 +287,8 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
             check.fix.map(|fix| format!("\n修复方法：{fix}")).unwrap_or_default()
         );
     }
-    std::fs::create_dir_all(&config.instance_dir)
-        .with_context(|| format!("创建实例目录 {}", config.instance_dir.display()))?;
+    // 先占住这台安卓，再碰它的盘：同一个实例开两次会把用户数据写坏。
+    let lock = crate::instances::Lock::acquire(&config.instance_dir)?;
     let log_dir = config.instance_dir.join("logs");
     std::fs::create_dir_all(&log_dir).with_context(|| format!("创建日志目录 {}", log_dir.display()))?;
 
@@ -534,6 +536,7 @@ pub fn start(config: AndroidConfig) -> Result<AndroidVm> {
         boost,
         audio: audio_name,
         _run_file: run_file,
+        _lock: lock,
     })
 }
 

@@ -97,6 +97,8 @@
 - [x] 播放器侧边栏和 macOS 菜单栏（返回、主页、多任务、所有应用、截图、全屏、退出）；Esc 是安卓的「返回」
 - [x] 播放器界面中英双语（`crates/peregrine-player/src/i18n.rs`）：跟着系统的语言列表走，启动器和菜单栏里随时切换，记在 `ui.json`
 - [x] 中文等任意文字输入：安卓里自带的「用电脑的输入法」（`tools/peregrine-ime`），播放器、命令行 `type`、MCP `type_text` 都走它
+- [x] 多开（`crates/peregrine-runtime/src/instances.rs`）：`peregrine instance list|create|copy|rename|delete`，`-i` 可以直接给名字；
+      实例目录里的 `lock` 文件保证同一台不会被开两次；启动器里选、新建、复制、改名、删除（进废纸篓），菜单「再开一台安卓…」
 - [x] 一句话安装脚本（macOS 和 Windows 11 ARM64 真机实测过，Windows 上 `-WithGpu` 在本机编译 gfxstream）
 
 已知的问题：
