@@ -230,5 +230,84 @@ mod mac {
             assert_eq!(super::super::type_identifier("IMG_1.JPG"), "public.jpeg");
             assert_eq!(super::super::type_identifier("noext"), "public.data");
         }
+
+        /// 扮演访达：走松手后 AppKit 会调的那条路（问文件名、在我们的队列上写到指定位置、等完成回调），
+        /// 对着一台真在运行的安卓。真拖要动鼠标，自动化测试里做不了。
+        #[test]
+        #[ignore = "要一台在运行的安卓：PEREGRINE_TEST_ADB=127.0.0.1:端口 PEREGRINE_TEST_REMOTE=安卓里的文件"]
+        fn a_promised_file_is_fetched_where_the_receiver_asks() {
+            use std::sync::mpsc;
+
+            use block2::RcBlock;
+            use objc2::rc::Retained;
+            use objc2::runtime::ProtocolObject;
+            use objc2::{msg_send, msg_send_id};
+            use objc2_app_kit::NSFilePromiseProvider;
+            use objc2_foundation::{MainThreadMarker, NSError, NSOperationQueue, NSString, NSURL};
+
+            let adb = std::env::var("PEREGRINE_TEST_ADB").unwrap().parse().unwrap();
+            let remote = std::env::var("PEREGRINE_TEST_REMOTE").unwrap();
+            let name = remote.rsplit('/').next().unwrap().to_string();
+            let entry = crate::files::Entry { remote: remote.clone(), name: name.clone(), size: 0, mtime: 0 };
+            let (status_tx, status_rx) = mpsc::channel();
+            let status_tx = std::sync::Mutex::new(status_tx);
+            let report = move |s| status_tx.lock().unwrap().send(s).unwrap();
+            let promise = super::Promise {
+                adb,
+                entry,
+                report: std::sync::Mutex::new(Box::new(report)),
+                queue: unsafe { NSOperationQueue::new() },
+            };
+            // SAFETY：只是建对象、调回调，不碰界面。
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
+            let source = mtm.alloc::<super::DragOut>().set_ivars(promise);
+            let source: Retained<super::DragOut> = unsafe { msg_send_id![super(source), init] };
+            let provider = unsafe {
+                NSFilePromiseProvider::initWithFileType_delegate(
+                    NSFilePromiseProvider::alloc(),
+                    &NSString::from_str("public.data"),
+                    ProtocolObject::from_ref(&*source),
+                )
+            };
+            let offered: Retained<NSString> = unsafe {
+                msg_send_id![&*source, filePromiseProvider: &*provider, fileNameForType: &*NSString::from_str("public.data")]
+            };
+            assert_eq!(offered.to_string(), name);
+
+            let dir = std::env::temp_dir().join(format!("peregrine-promise-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join(&name);
+            let url = unsafe { NSURL::fileURLWithPath(&NSString::from_str(&target.to_string_lossy())) };
+            let (done_tx, done_rx) = mpsc::channel();
+            let done = RcBlock::new(move |error: *mut NSError| done_tx.send(error.is_null()).unwrap());
+            let started = std::time::Instant::now();
+            let _: () = unsafe {
+                msg_send![&*source, filePromiseProvider: &*provider, writePromiseToURL: &*url, completionHandler: &*done]
+            };
+            assert!(done_rx.recv().unwrap(), "完成回调报了错");
+            let bytes = std::fs::metadata(&target).unwrap().len();
+            eprintln!("取出 {bytes} 字节，用时 {:?}", started.elapsed());
+            let last = status_rx.try_iter().last().unwrap();
+            assert!(matches!(last, crate::file_drop::Status::Done(ref d) if d.ok), "{last:?}");
+
+            // 安卓里没有的文件：完成回调带错误，目标位置不留东西。
+            let missing = dir.join("missing.bin");
+            let source2 = mtm.alloc::<super::DragOut>().set_ivars(super::Promise {
+                adb,
+                entry: crate::files::Entry { remote: "/sdcard/没有这个文件".into(), name: "missing.bin".into(), size: 0, mtime: 0 },
+                report: std::sync::Mutex::new(Box::new(|_| {})),
+                queue: unsafe { NSOperationQueue::new() },
+            });
+            let source2: Retained<super::DragOut> = unsafe { msg_send_id![super(source2), init] };
+            let url = unsafe { NSURL::fileURLWithPath(&NSString::from_str(&missing.to_string_lossy())) };
+            let (tx, rx) = mpsc::channel();
+            let done = RcBlock::new(move |error: *mut NSError| tx.send(error.is_null()).unwrap());
+            let _: () = unsafe {
+                msg_send![&*source2, filePromiseProvider: &*provider, writePromiseToURL: &*url, completionHandler: &*done]
+            };
+            assert!(!rx.recv().unwrap());
+            assert!(!missing.exists());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
