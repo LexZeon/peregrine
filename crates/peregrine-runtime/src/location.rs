@@ -591,7 +591,8 @@ mod tests {
         let halted = gnss.halt().unwrap();
         assert!(!halted.moving && halted.lon > 0.0 && halted.lon < 0.01, "{halted:?}");
         let again = Gnss::new(Some(&dir)).status().unwrap();
-        assert_eq!((again.lat, again.lon), (halted.lat, halted.lon));
+        // 经过 JSON 来回一趟，最后一位可能差一点（1e-9 度不到 1 毫米）。
+        assert!((again.lat - halted.lat).abs() < 1e-9 && (again.lon - halted.lon).abs() < 1e-9, "{again:?} {halted:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

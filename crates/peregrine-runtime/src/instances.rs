@@ -8,7 +8,6 @@
 //! 里面写着进程号。复制、改名、删除也先拿这把锁，免得对着正在运行的那台动手。
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -16,8 +15,10 @@ use anyhow::{bail, Context, Result};
 
 /// 锁文件名。
 const LOCK: &str = "lock";
+// 拿着锁的进程号另放一个文件：Windows 的文件锁是强制锁，锁住的文件别的句柄读不了。
+const PID: &str = "lock.pid";
 /// 复制实例时不带过去的：运行时的东西和日志。
-const NOT_COPIED: &[&str] = &[LOCK, "run.json", "logs", "player.log", "player.old.log"];
+const NOT_COPIED: &[&str] = &[LOCK, PID, "run.json", "logs", "player.log", "player.old.log"];
 
 /// 放实例的目录：`<PEREGRINE_HOME>/instances`。
 pub fn root() -> Option<PathBuf> {
@@ -102,14 +103,10 @@ pub fn describe(name: &str, dir: &Path) -> Instance {
 
 /// 这台安卓是不是正在运行：有人拿着它的锁。返回那个进程的进程号（读不到时是 0）。
 pub fn running(dir: &Path) -> Option<u32> {
-    let mut file = OpenOptions::new().read(true).open(dir.join(LOCK)).ok()?;
+    let file = OpenOptions::new().read(true).open(dir.join(LOCK)).ok()?;
     match file.try_lock() {
         Ok(()) => None,
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let mut text = String::new();
-            let _ = file.read_to_string(&mut text);
-            Some(text.trim().parse().unwrap_or(0))
-        }
+        Err(std::fs::TryLockError::WouldBlock) => Some(holder(dir).unwrap_or(0)),
         Err(std::fs::TryLockError::Error(_)) => None,
     }
 }
@@ -150,7 +147,7 @@ impl Lock {
     pub fn acquire(dir: &Path) -> Result<Lock> {
         std::fs::create_dir_all(dir).with_context(|| format!("创建实例目录 {}", dir.display()))?;
         let path = dir.join(LOCK);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -160,22 +157,24 @@ impl Lock {
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
-                let mut text = String::new();
-                let _ = file.read_to_string(&mut text);
-                let who = match text.trim().parse::<u32>() {
-                    Ok(pid) => format!("进程 {pid}"),
-                    Err(_) => "另一个进程".to_string(),
+                let who = match holder(dir) {
+                    Some(pid) => format!("进程 {pid}"),
+                    None => "另一个进程".to_string(),
                 };
                 bail!("这台安卓（{}）已经在运行了（{who}）：同一台不能同时开两次", dir.display());
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("锁 {}", path.display())),
         }
         // 拿到锁以后才写进程号：没拿到的那一方不会改掉它。
-        file.set_len(0)?;
-        file.rewind()?;
-        write!(file, "{}", std::process::id())?;
+        let pid = dir.join(PID);
+        std::fs::write(&pid, std::process::id().to_string()).with_context(|| format!("写 {}", pid.display()))?;
         Ok(Lock { _file: file })
     }
+}
+
+/// 锁的主人记下的进程号。
+fn holder(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(dir.join(PID)).ok()?.trim().parse().ok()
 }
 
 /// 新建一台空的安卓（只建目录，第一次启动时才建盘）。返回它的目录。
@@ -265,6 +264,7 @@ pub fn delete(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Seek, Write};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("peregrine-instances-{name}-{}", std::process::id()));
@@ -337,7 +337,9 @@ mod tests {
         back.read_exact(&mut word).unwrap();
         assert_eq!(&word, b"peregrine");
         assert!(b.join("player.json").exists());
-        assert!(!b.join("logs").exists() && !b.join("player.log").exists() && !b.join(LOCK).exists());
+        assert!(!b.join("logs").exists() && !b.join("player.log").exists() && !b.join(LOCK).exists() && !b.join(PID).exists());
+        // APFS 的克隆不多占盘；Windows 上 disk_bytes 还只是文件长度，不量这一条。
+        #[cfg(target_os = "macos")]
         assert!(disk_bytes(&b) < 64 << 20, "稀疏盘复制后还是稀疏的：{}", disk_bytes(&b));
         assert!(copy_in(&root, &a, "b").is_err(), "重名");
 

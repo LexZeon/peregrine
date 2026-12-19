@@ -795,7 +795,8 @@ mod tests {
         let summary = recorder.stop().unwrap();
         assert!(recorder.stop().is_err(), "停过了");
         assert!(summary.audio);
-        assert!(summary.frames >= 30, "画面一直在变，帧数 {}", summary.frames);
+        // 只证明画面在连续出帧：GitHub 的 Mac 虚拟机没有硬件编码器，1.5 秒只编出十几帧（本机约 90）。
+        assert!(summary.frames >= 5, "画面一直在变，帧数 {}", summary.frames);
         assert!((1.5..2.5).contains(&summary.seconds), "时长 {}", summary.seconds);
 
         let data = std::fs::read(&path).unwrap();
