@@ -192,7 +192,8 @@ fn give_back(mem: &GuestMemory, mapper: &dyn GuestMapper, addr: u64, len: u64) -
     }
 }
 
-#[cfg(test)]
+// 换空白页（mem.rs 的 replace）只在 unix 上实现：Windows 上不加内存气球。
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::irq::testing::RecordingSink;

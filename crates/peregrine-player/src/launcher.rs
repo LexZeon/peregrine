@@ -970,12 +970,11 @@ impl ApplicationHandler<UserEvent> for LauncherApp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
     /// 真的往废纸篓里放一个空的实例目录，再从废纸篓里删掉（`cargo test -p peregrine-player trash -- --ignored`）。
-    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "会动用户的废纸篓（放进去再删掉）"]
     fn a_deleted_instance_goes_to_the_trash_and_a_running_one_stays() {
