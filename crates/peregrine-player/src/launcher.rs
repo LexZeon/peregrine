@@ -9,8 +9,8 @@
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use egui::RichText;
@@ -21,12 +21,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::{Window, WindowId};
 
+use peregrine_runtime::image_fetch::{self, Step, VERIFIED_BUILD};
 use peregrine_runtime::instances::{self, Instance};
 
 use crate::menu::Command;
 use crate::screen::{self, ScreenInfo};
 use crate::settings::{Clarity, Settings};
-use crate::ui::theme::{self, BG, MUTED, SURFACE, TEXT, WARNING};
+use crate::ui::theme::{self, BG, DANGER, MUTED, SURFACE, TEXT, WARNING};
 use crate::ui::Canvas;
 use crate::window::UserEvent;
 
@@ -105,6 +106,29 @@ pub fn image_problem(image: &Path, in_launcher: bool) -> Option<String> {
     } else {
         ("，或者用 --image 指向完整的镜像目录", ", or point --image at a complete image folder")
     };
+    if in_launcher {
+        // 启动器上有「下载安卓系统镜像」按钮，不用让用户去终端。
+        return match check_image(image) {
+            ImageCheck::Ready => None,
+            ImageCheck::Absent => Some(t!(
+                "还没有安卓系统镜像。点上面的按钮从谷歌的 ci.android.com 下载（约 1.3 GB，解压后约 2 GB）".to_string(),
+                "There is no Android system image yet. Click the button above to download it from Google's \
+                 ci.android.com (about 1.3 GB, about 2 GB unpacked)"
+                    .to_string()
+            )),
+            ImageCheck::Incomplete(missing) => Some(t!(
+                format!(
+                    "{dir} 里的安卓系统镜像不全，缺 {}（可能解压到一半，或者拷漏了）。点上面的按钮重新下载补齐",
+                    missing.join("、")
+                ),
+                format!(
+                    "The Android system image in {dir} is incomplete: {} missing (unpacking may have stopped \
+                     halfway, or files were left out when copying). Click the button above to download it again",
+                    missing.join(", ")
+                )
+            )),
+        };
+    }
     match check_image(image) {
         ImageCheck::Ready => None,
         ImageCheck::Absent => Some(t!(
@@ -161,6 +185,8 @@ struct Page {
     image: PathBuf,
     /// 镜像目录齐了，可以启动。
     image_ready: bool,
+    /// 正在（或刚才）下载系统镜像：后台线程写进度，界面每帧读。
+    download: Option<Arc<Mutex<Download>>>,
     choice: Option<Choice>,
     /// 所有安卓（最近用过的在前），选单和管理按钮用。
     instances: Vec<Instance>,
@@ -190,6 +216,7 @@ impl Page {
             gpu_fix: GpuMissing::probe(),
             image: image.to_path_buf(),
             image_ready: image_problem(image, true).is_none(),
+            download: None,
             choice: None,
             instances: Vec::new(),
             running: false,
@@ -215,6 +242,95 @@ impl Page {
         self.manage = None;
         self.manage_error = None;
         self.title_changed = true;
+    }
+
+    /// 没有系统镜像时，快速启动的位置换成「下载安卓系统镜像」和它的进度条。
+    fn image_download(&mut self, ui: &mut egui::Ui, width: f32) {
+        let state = self.download.as_ref().map(|d| {
+            let d = d.lock().unwrap();
+            (d.step, d.error.clone(), d.done)
+        });
+        match state {
+            Some((_, _, true)) => {
+                self.download = None;
+                self.image_ready = image_problem(&self.image, true).is_none();
+                ui.ctx().request_repaint();
+                ui.add_space(52.0);
+            }
+            Some((step, None, false)) => {
+                let mb = |b: u64| b / 1_000_000;
+                let (fraction, text) = match step {
+                    Some(Step::Download { done, total: Some(total) }) if total > 0 => (
+                        done as f32 / total as f32,
+                        t!(
+                            format!("正在下载安卓系统镜像：{} / {} MB", mb(done), mb(total)),
+                            format!("Downloading the Android system image: {} / {} MB", mb(done), mb(total))
+                        ),
+                    ),
+                    Some(Step::Download { done, .. }) => (
+                        0.0,
+                        t!(
+                            format!("正在下载安卓系统镜像：{} MB", mb(done)),
+                            format!("Downloading the Android system image: {} MB", mb(done))
+                        ),
+                    ),
+                    Some(Step::Unpack) => (
+                        1.0,
+                        t!("正在解压（约半分钟）…", "Unpacking (about half a minute)…").to_string(),
+                    ),
+                    _ => (0.0, t!("正在连接 ci.android.com…", "Connecting to ci.android.com…").to_string()),
+                };
+                let bar = egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                    .text(RichText::new(text).size(14.0).color(TEXT))
+                    .corner_radius(theme::RADIUS_LARGE)
+                    .animate(matches!(step, Some(Step::Unpack) | None | Some(Step::Start)));
+                ui.add_sized([width, 52.0], bar);
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+            _ => {
+                let label = t!("下载安卓系统镜像（约 1.3 GB）", "Download the Android system image (about 1.3 GB)");
+                let button = theme::primary(label, 19.0).corner_radius(theme::RADIUS_LARGE);
+                if ui.add_sized([width, 52.0], button).clicked() {
+                    self.start_download();
+                }
+                if let Some((_, Some(error), _)) = state {
+                    ui.label(
+                        RichText::new(t!(
+                            format!("下载没成功：{error}。再点一次会接着下"),
+                            format!("The download failed: {error}. Click again to continue where it stopped")
+                        ))
+                        .size(12.0)
+                        .color(DANGER),
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_download(&mut self) {
+        let state = Arc::new(Mutex::new(Download::default()));
+        let (shared, image) = (state.clone(), self.image.clone());
+        let spawned = std::thread::Builder::new().name("image-fetch".into()).spawn(move || {
+            log::info!("启动器：开始下载系统镜像到 {}", image.display());
+            let result = image_fetch::fetch(VERIFIED_BUILD, &image, false, false, &|step| {
+                shared.lock().unwrap().step = Some(step);
+            });
+            let mut d = shared.lock().unwrap();
+            match result {
+                Ok(_) => {
+                    log::info!("启动器：系统镜像下好了");
+                    d.done = true;
+                }
+                Err(e) => {
+                    log::warn!("启动器：下载系统镜像失败：{e:#}");
+                    d.error = Some(format!("{e:#}"));
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            state.lock().unwrap().error = Some(e.to_string());
+        }
+        self.download = Some(state);
     }
 
     fn can_start(&self) -> bool {
@@ -507,10 +623,13 @@ impl Page {
             ui.add_space(14.0);
 
             let width = ui.available_width();
-            let quick = theme::primary(t!("快速启动", "Quick start"), 19.0).corner_radius(theme::RADIUS_LARGE);
-            if ui.add_enabled_ui(self.can_start(), |ui| ui.add_sized([width, 52.0], quick)).inner.clicked()
-            {
-                self.choice = Some(Choice::Start(self.instance.clone()));
+            if self.image_ready {
+                let quick = theme::primary(t!("快速启动", "Quick start"), 19.0).corner_radius(theme::RADIUS_LARGE);
+                if ui.add_enabled_ui(self.can_start(), |ui| ui.add_sized([width, 52.0], quick)).inner.clicked() {
+                    self.choice = Some(Choice::Start(self.instance.clone()));
+                }
+            } else {
+                self.image_download(ui, width);
             }
             ui.add_space(4.0);
             if self.running {
@@ -524,7 +643,9 @@ impl Page {
                 );
             }
             // 每帧现算：切换界面语言后跟着变。
-            if let Some(text) = (!self.image_ready).then(|| image_problem(&self.image, true)).flatten() {
+            // 下载中不再说「还没有镜像」：进度条已经说明了。
+            let downloading = self.download.as_ref().is_some_and(|d| d.lock().unwrap().error.is_none());
+            if let Some(text) = (!self.image_ready && !downloading).then(|| image_problem(&self.image, true)).flatten() {
                 ui.label(RichText::new(text).size(12.0).color(WARNING));
             }
             ui.horizontal_wrapped(|ui| {
@@ -817,6 +938,14 @@ impl GpuMissing {
 }
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
+
+/// 启动器里下载系统镜像的进度。
+#[derive(Default)]
+struct Download {
+    step: Option<Step>,
+    error: Option<String>,
+    done: bool,
+}
 
 struct LauncherApp {
     page: Page,

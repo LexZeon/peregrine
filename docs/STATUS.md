@@ -87,6 +87,8 @@
 - [x] 网络：virtio-net + 用户态 NAT（DHCP、DNS、TCP、UDP、ping；不需要管理员权限）。安卓里显示为连着
       名叫 VirtWifi 的 Wi-Fi，开机后自动连上
 - [x] `peregrine image fetch` 一条命令下载系统镜像
+- [x] 编好的 Mac 版（v0.1.0 起附在 GitHub release 上，`scripts/package-macos.sh`）：解压就能用，显卡渲染带在里面；
+      启动器上没有系统镜像时有「下载安卓系统镜像」按钮（带进度条），不用碰终端
 - [x] MCP 服务（`peregrine mcp`）：AI agent 直接启动安卓、截图、点击、打字、执行命令、装应用
 - [x] 停机先让安卓把数据落盘再断电（`stop`、关窗口、Ctrl-C 都是；`stop --force` 才是拔电源）
 - [x] `peregrine bench`：量模拟器自己这一层的开销（陷出往返、空闲陷出、截图、触摸到画面、CPU、内存、磁盘、adb）

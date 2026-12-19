@@ -269,6 +269,10 @@ CPU、渲染、性能保持，新实例还有数据盘大小），「保存并�
 `--size`、`--mem` 这类参数、或者 `--screenshot` / `--exit-after` / `--drop` 这类自动化参数时也不显示，命令行参数优先于
 `player.json`。自动化测试想走一遍「启动器 → 播放器窗口」时设环境变量 `PEREGRINE_LAUNCHER_AUTOSTART=1`
 （画完两帧自己点「快速启动」）；隐藏参数 `--launcher-png <文件>` 不开窗口、把启动器页面画成 PNG。
+还没有系统镜像（或不全）时，「快速启动」的位置换成「下载安卓系统镜像」按钮：和 `peregrine image fetch` 是同一段代码
+（`peregrine_runtime::image_fetch`，curl 断点续传 + unzip），下到启动器用的镜像目录，进度条按 `Content-Range` 问到的总长算
+（ci.android.com 不认 HEAD，只要第一个字节）；失败了再点一次接着下，下完自动换回「快速启动」。下载直接用编好的 app 的用户
+靠这个，不用碰终端。
 
 清晰度：默认「自动」，按主显示器全屏时放得下的最大 16:9 画面的实际像素算（全屏时侧边栏收起；72 的倍数，720 到 1440 之间）：
 2560×1440 的屏（不管按 1 倍还是 2 倍显示）和 Retina 的 MacBook 上是 2560×1440，不缩放的 1080p 屏上是 1920×1080，1366×768 的屏上是
@@ -388,6 +392,9 @@ cargo run -p peregrine -- doctor
 
 - macOS 上 `cargo run` / `cargo test` 会经由 `scripts/macos-runner.sh` 自动给刚编译的二进制签名，不需要手动处理。
 - 目录结构见 [docs/STATUS.md](docs/STATUS.md)；前期调研在 `docs/research/`。
+- 发布：打 `v<版本>` 标签，`sh scripts/package-macos.sh` 打出 `dist/Peregrine-macos-arm64.zip`（`Peregrine.app` 里有播放器、
+  命令行 `peregrine`、gfxstream 和 MoltenVK 两个库和它们的许可证；编译时去掉本机路径，ad-hoc 签名、没公证），附到 GitHub release 上。
+  附件名不带版本号，README 里的 `releases/latest/download/…` 链接一直有效。只出 Mac 版，Windows 不出编译好的程序。
 - 代码注释用中文，标识符用英文；注释写「为什么」，不要复述代码。播放器界面上的文字中英两种都写（`t!` 宏，见上面「界面语言」），
   命令行和日志用中文。
 - 性能是这个项目的核心目标：改动数据路径（virtio 队列、块设备、显卡、输入）时避免多余的拷贝、陷出和每请求的堆分配，并用 `peregrine run --stats` 的陷出统计或实际读写速度说明效果。

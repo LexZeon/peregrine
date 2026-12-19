@@ -10,6 +10,7 @@ pub mod audio;
 #[cfg(target_arch = "aarch64")]
 mod background_writer;
 pub mod control;
+pub mod image_fetch;
 pub mod ime;
 pub mod instances;
 pub mod location;

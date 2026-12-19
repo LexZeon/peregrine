@@ -60,11 +60,19 @@ It comes in two parts, installed together or separately:
 
 ### 🚀 Install
 
-**Tell your AI agent** (Claude Code, Codex, Cursor…):
+**Download the app** (Apple silicon, macOS 15 or later): get `Peregrine-macos-arm64.zip` from the [latest release](https://github.com/LexZeon/peregrine/releases/latest), unzip it and drag **Peregrine** into Applications. GPU rendering is included. The app is not notarized by Apple, so the first time macOS will not open it: go to System Settings → Privacy & Security and click **Open Anyway** next to Peregrine. Installing from Terminal skips that step:
+
+```bash
+curl -fL https://github.com/LexZeon/peregrine/releases/latest/download/Peregrine-macos-arm64.zip -o /tmp/Peregrine.zip && ditto -x -k /tmp/Peregrine.zip /Applications && open /Applications/Peregrine.app
+```
+
+On first launch, press **下载安卓系统镜像** (Download the Android system image, about 1.3 GB, from Google's ci.android.com), then **快速启动** (Quick start). The command line is inside the app: `/Applications/Peregrine.app/Contents/MacOS/peregrine`.
+
+**Or build from source.** Tell your AI agent (Claude Code, Codex, Cursor…):
 
 > Install Peregrine on this Mac by following AGENTS.md in https://github.com/LexZeon/peregrine: the player and the command line, with the Android system image and GPU rendering.
 
-**Or run it yourself** in Terminal:
+Or run it yourself in Terminal:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all --with-image --with-gpu
@@ -203,11 +211,19 @@ Peregrine 在 Apple 芯片的 Mac 上跑安卓 17（谷歌给虚拟设备出的 
 
 ### 🚀 安装
 
-**交给你的 AI agent**（Claude Code、Codex、Cursor……），发这句话：
+**直接下载**（Apple 芯片，macOS 15 及以上）：在[最新版本](https://github.com/LexZeon/peregrine/releases/latest)里下载 `Peregrine-macos-arm64.zip`，解压后把 **Peregrine** 拖进「应用程序」。显卡渲染已经带在里面。这个程序没经过苹果公证，第一次打开时 macOS 会拦下：到「系统设置 → 隐私与安全性」里，在 Peregrine 那一行点「仍要打开」。用「终端」安装可以跳过这一步：
+
+```bash
+curl -fL https://github.com/LexZeon/peregrine/releases/latest/download/Peregrine-macos-arm64.zip -o /tmp/Peregrine.zip && ditto -x -k /tmp/Peregrine.zip /Applications && open /Applications/Peregrine.app
+```
+
+第一次打开时点「下载安卓系统镜像」（约 1.3 GB，从谷歌的 ci.android.com 下载），下完点「快速启动」。命令行在 app 里面：`/Applications/Peregrine.app/Contents/MacOS/peregrine`。
+
+**或者从源码构建。** 交给你的 AI agent（Claude Code、Codex、Cursor……），发这句话：
 
 > 按 https://github.com/LexZeon/peregrine 里的 AGENTS.md，把 Peregrine 装到这台 Mac 上：播放器和命令行都装，带上安卓系统镜像和显卡渲染。
 
-**或者自己在「终端」里运行：**
+或者自己在「终端」里运行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LexZeon/peregrine/main/scripts/install.sh | sh -s -- --edition all --with-image --with-gpu
