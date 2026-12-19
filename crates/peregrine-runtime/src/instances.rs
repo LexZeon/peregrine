@@ -336,6 +336,8 @@ mod tests {
         let mut word = [0u8; 9];
         back.read_exact(&mut word).unwrap();
         assert_eq!(&word, b"peregrine");
+        // Windows 上里面有文件开着的目录改不了名，后面要改 b 的名字。
+        drop(back);
         assert!(b.join("player.json").exists());
         assert!(!b.join("logs").exists() && !b.join("player.log").exists() && !b.join(LOCK).exists() && !b.join(PID).exists());
         // APFS 的克隆不多占盘；Windows 上 disk_bytes 还只是文件长度，不量这一条。
