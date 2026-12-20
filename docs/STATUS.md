@@ -81,6 +81,8 @@
       命令行 `peregrine clipboard`、MCP 的 `clipboard`
 - [x] 内存气球（空闲页上报，只在 macOS 上）：安卓空出来的 4 MiB 整块换成空白页还给电脑；安卓 6 GB、占满 4 GB
       再释放，约 20 秒内进程占用从 7.7 GB 回到 4.4 GB。`info` 的 `memory` 里看占用和累计还了多少
+- [x] 磁盘空间回收（virtio-blk DISCARD，macOS 上打洞）：安卓里删了文件，约 25 秒后 `userdata.img` 缩回去
+      （写 1 GB 再删：1228 MB → 186 MB）。升级前删掉的不会自动收回
 - [x] 播放器跟着安卓转屏：输入法报告屏幕方向，画面转正、窗口变成竖的 / 横的，触摸坐标换回帧里；侧边栏「旋转」（⌘R）
 - [x] 播放器的启动器页面（快速启动 + 设置），按屏幕缩放自动定清晰度；安装脚本在 macOS「应用程序」里放 Peregrine.app、
       在 Windows 开始菜单里加快捷方式（图标由 `tools/make-icon` 生成）

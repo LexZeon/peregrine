@@ -48,7 +48,7 @@ It comes in two parts, installed together or separately:
 - 🔄 **Rotate.** Press **旋转** (Rotate) or ⌘R to turn Android between landscape and portrait; the window follows, also when an app turns the screen by itself.
 - 📋 **Shared clipboard.** Text you copy in Android is on your Mac's clipboard right away; text you copy on the Mac is ready to paste as soon as you tap a text field in Android.
 - 🗂️ **Several Androids at once.** Keep separate Androids side by side, each with its own apps, accounts and settings (say, one per game account). Pick, add, copy, rename or delete them on the start page; **安卓 → 再开一台安卓…** (Open Another Android, ⌘N) opens one more window. A copy takes no extra disk space until the two start to differ.
-- 🧠 **Gives memory back.** When Android frees memory (say, after you close a big game), Peregrine hands it back to your Mac within seconds instead of holding on to it.
+- 🧠 **Gives memory and disk space back.** When Android frees memory (say, after you close a big game), Peregrine hands it back to your Mac within seconds instead of holding on to it. Files you delete in Android free the same space on your Mac about half a minute later.
 - 🔊 **Sound.** Android plays through your Mac's default output and follows you to headphones and Bluetooth. Games' low-latency audio works too. Change the volume in Android's Settings → Sound.
 - 📱 **Feels like a phone.** A slim sidebar with keymap, key hints, back, home, recents, all apps, screenshot, full screen and quit. Esc is Android's Back.
 - 📍 **Location.** Set where Android thinks it is: paste coordinates from a map, pick a city, or step 10 m in any direction, and apps that use GPS get that place. From the command line it can also walk a route (a list of points or a GPX file) at the speed you choose.
@@ -199,7 +199,7 @@ Peregrine 在 Apple 芯片的 Mac 上跑安卓 17（谷歌给虚拟设备出的 
 - 🔄 **横竖屏一键切换。** 点侧边栏的「旋转」或按 ⌘R，安卓在横屏、竖屏之间切换，窗口跟着变；应用自己转屏时也一样。
 - 📋 **剪贴板互通。** 安卓里复制的文字马上就在电脑的剪贴板里；电脑上复制的文字，在安卓里点一下输入框就能粘贴。
 - 🗂️ **多开。** 好几台安卓各管各的：应用、账号、设置互不相干（比如一个游戏账号一台）。在启动页上选、新建、复制、改名、删除；菜单栏「安卓 → 再开一台安卓…」（⌘N）再开一个窗口。复制出来的那台在两边出现差别之前不多占磁盘。
-- 🧠 **用完的内存还给电脑。** 安卓释放的内存（比如关掉一个大型游戏后）几秒内就还给 Mac，不会一直占着。
+- 🧠 **用完的内存和磁盘空间还给电脑。** 安卓释放的内存（比如关掉一个大型游戏后）几秒内就还给 Mac，不会一直占着；在安卓里删掉的文件，大约半分钟后 Mac 上也腾出同样的空间。
 - 🔊 **有声音。** 安卓的声音从 Mac 的默认输出设备放出来，插耳机、连蓝牙时自动跟过去。游戏的低延迟音频也有声。音量在安卓的「设置 → 声音」里调。
 - 📱 **像手机一样操作。** 窗口右侧一条细侧边栏：键位、按键提示、返回、主页、多任务、所有应用、截图、全屏、退出。Esc 就是安卓的「返回」。
 - 📍 **定位模拟。** 设安卓以为自己在哪：粘贴地图上复制的坐标、点一个城市，或者朝东南西北挪 10 米，用 GPS 的应用拿到的就是这里。命令行还能按设定的速度沿路线走（几个点或者 GPX 文件）。

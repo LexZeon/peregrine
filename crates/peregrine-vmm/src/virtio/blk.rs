@@ -19,17 +19,26 @@ const F_RO: u64 = 1 << 5;
 const F_BLK_SIZE: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
 const F_MQ: u64 = 1 << 12;
+const F_DISCARD: u64 = 1 << 13;
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
 const T_GET_ID: u32 = 8;
+const T_DISCARD: u32 = 11;
 
 const S_OK: u8 = 0;
 const S_IOERR: u8 = 1;
 const S_UNSUPP: u8 = 2;
 
 const SECTOR: u64 = 512;
+/// 一个 DISCARD 请求最多几段、每段最多多少扇区（2 GiB）。fstrim 一次会发很大的范围。
+const DISCARD_SEGS: u32 = 32;
+const DISCARD_MAX_SECTORS: u32 = (2 << 30) / SECTOR as u32 - 1;
+/// 让安卓按 4 KiB 对齐（扇区数）：主机打洞的单位，见 disk/file.rs 的 HOLE_ALIGN。
+const DISCARD_ALIGN: u32 = 8;
+/// DISCARD 的一段：起始扇区 u64、扇区数 u32、标志 u32。
+const DISCARD_SEG_LEN: usize = 16;
 const QUEUE_SIZE: u16 = 256;
 /// 默认的请求队列数（`PEREGRINE_BLK_QUEUES` 可以改，试验用），每个队列一个工作线程。客户机把各个 CPU 分到这些队列上，几个 CPU 同时读盘时
 /// 就是几个线程同时读主机文件，不用排一个队：Windows 上读一次主机文件平均要 100 微秒，
@@ -88,6 +97,8 @@ pub mod profile {
     pub(super) static WRITE_NANOS: AtomicU64 = AtomicU64::new(0);
     pub(super) static FLUSHES: AtomicU64 = AtomicU64::new(0);
     pub(super) static FLUSH_NANOS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DISCARDS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DISCARD_NANOS: AtomicU64 = AtomicU64::new(0);
 
     /// 进程内单调时钟，纳秒。0 留给「没有记录」。
     pub(super) fn now() -> u64 {
@@ -111,6 +122,9 @@ pub mod profile {
         pub write_nanos: u64,
         pub flushes: u64,
         pub flush_nanos: u64,
+        /// DISCARD 请求（安卓 TRIM 时发）的个数和打洞耗时。
+        pub discards: u64,
+        pub discard_nanos: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -126,6 +140,8 @@ pub mod profile {
             write_nanos: load(&WRITE_NANOS),
             flushes: load(&FLUSHES),
             flush_nanos: load(&FLUSH_NANOS),
+            discards: load(&DISCARDS),
+            discard_nanos: load(&DISCARD_NANOS),
         }
     }
 }
@@ -165,6 +181,11 @@ impl Blk {
         let mut id_bytes = [0u8; 20];
         let n = id.len().min(20);
         id_bytes[..n].copy_from_slice(&id.as_bytes()[..n]);
+        if !disk.read_only() {
+            config[36..40].copy_from_slice(&DISCARD_MAX_SECTORS.to_le_bytes());
+            config[40..44].copy_from_slice(&DISCARD_SEGS.to_le_bytes());
+            config[44..48].copy_from_slice(&DISCARD_ALIGN.to_le_bytes());
+        }
         Blk { disk, config, id: id_bytes, queues, workers: Vec::new() }
     }
 }
@@ -175,7 +196,7 @@ impl VirtioDevice for Blk {
     }
 
     fn features(&self) -> u64 {
-        F_SEG_MAX | F_BLK_SIZE | F_FLUSH | F_MQ | if self.disk.read_only() { F_RO } else { 0 }
+        F_SEG_MAX | F_BLK_SIZE | F_FLUSH | F_MQ | if self.disk.read_only() { F_RO } else { F_DISCARD }
     }
 
     fn queue_sizes(&self) -> &[u16] {
@@ -330,6 +351,8 @@ struct Scratch {
     /// 设备可写的数据段（读请求的落点），不含最后的状态字节。
     inn: Vec<(u64, usize)>,
     iov: Vec<IoBuf>,
+    /// DISCARD 请求的段表。
+    segs: Vec<u8>,
 }
 
 /// 处理一个请求，返回写进可写缓冲区的字节数（含状态字节）。
@@ -401,6 +424,8 @@ fn handle(disk: &dyn Disk, mem: &GuestMemory, chain: &Chain, s: &mut Scratch, id
                     }
                 }
             }
+            T_DISCARD if disk.read_only() => (S_UNSUPP, 0),
+            T_DISCARD => (discard(disk, mem, &s.out, &mut s.segs), 0),
             T_GET_ID => match s.inn.first() {
                 Some(&(addr, len)) => {
                     let n = len.min(id.len());
@@ -418,6 +443,45 @@ fn handle(disk: &dyn Disk, mem: &GuestMemory, chain: &Chain, s: &mut Scratch, id
         return 0;
     }
     data_written as u32 + 1
+}
+
+/// DISCARD：把驱动给的段表读出来，逐段交给磁盘后端还空间。
+fn discard(disk: &dyn Disk, mem: &GuestMemory, out: &[(u64, usize)], segs: &mut Vec<u8>) -> u8 {
+    let total: usize = out.iter().map(|&(_, len)| len).sum();
+    if total == 0 || !total.is_multiple_of(DISCARD_SEG_LEN) || total / DISCARD_SEG_LEN > DISCARD_SEGS as usize {
+        return S_IOERR;
+    }
+    segs.clear();
+    segs.resize(total, 0);
+    let mut at = 0;
+    for &(addr, len) in out {
+        if mem.read(addr, &mut segs[at..at + len]).is_err() {
+            return S_IOERR;
+        }
+        at += len;
+    }
+    let started = profile::now();
+    for seg in segs.as_chunks::<DISCARD_SEG_LEN>().0 {
+        let sector = u64::from_le_bytes(seg[0..8].try_into().unwrap());
+        let count = u32::from_le_bytes(seg[8..12].try_into().unwrap());
+        let flags = u32::from_le_bytes(seg[12..16].try_into().unwrap());
+        // DISCARD 的标志位只有 WRITE_ZEROES 才用（unmap），这里必须是 0。
+        if flags != 0 || count > DISCARD_MAX_SECTORS {
+            return S_UNSUPP;
+        }
+        let Some(offset) = sector.checked_mul(SECTOR) else { return S_IOERR };
+        let len = count as u64 * SECTOR;
+        if offset.checked_add(len).is_none_or(|end| end > disk.size()) {
+            return S_IOERR;
+        }
+        if let Err(e) = disk.discard(offset, len) {
+            log::warn!("virtio-blk: 回收扇区 {sector} 起 {count} 个失败: {e}");
+            return S_IOERR;
+        }
+    }
+    profile::DISCARDS.fetch_add(1, Ordering::Relaxed);
+    profile::DISCARD_NANOS.fetch_add(profile::now() - started, Ordering::Relaxed);
+    S_OK
 }
 
 fn transfer(
@@ -587,5 +651,87 @@ mod tests {
         t::notify(&dev, 0);
         assert_eq!(wait_used(&mut drv), (h, 1));
         assert_eq!(mem.read_obj::<u8>(0x4003_0000).unwrap(), S_IOERR);
+
+        // 只读盘不声明 DISCARD，来了也不做。
+        assert_eq!(accepted & F_DISCARD, 0);
+        mem.write(0x4002_0000, &discard_seg(0, 8, 0)).unwrap();
+        let h = drv.submit(&[
+            header(&mem, 0x4001_0000, T_DISCARD, 0),
+            Buf { addr: 0x4002_0000, len: 16, writable: false },
+            Buf { addr: 0x4003_0000, len: 1, writable: true },
+        ]);
+        t::notify(&dev, 0);
+        assert_eq!(wait_used(&mut drv), (h, 1));
+        assert_eq!(mem.read_obj::<u8>(0x4003_0000).unwrap(), S_UNSUPP);
+    }
+
+    fn discard_seg(sector: u64, count: u32, flags: u32) -> [u8; 16] {
+        let mut seg = [0u8; 16];
+        seg[0..8].copy_from_slice(&sector.to_le_bytes());
+        seg[8..12].copy_from_slice(&count.to_le_bytes());
+        seg[12..16].copy_from_slice(&flags.to_le_bytes());
+        seg
+    }
+
+    /// 文件实际占的磁盘空间（字节）。
+    #[cfg(unix)]
+    fn allocated(path: &std::path::Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn discard_gives_whole_blocks_back_and_keeps_the_rest() {
+        // 1 MiB 的盘，内容全是非零（真的占着空间）。
+        let image = temp_image("discard", 1 << 20);
+        let mem = GuestMemory::new(0x4000_0000, 1 << 20).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let disk = Arc::new(FileDisk::open(&image.0, false).unwrap());
+        let dev = VirtioMmio::new(Box::new(Blk::new(disk, "discard")), mem.clone(), sink.line(52));
+        let mut drv = Driver::new(&mem, 0x4000_0000, 16);
+        let accepted = t::init(&dev, &[&drv], F_DISCARD);
+        assert_ne!(accepted & F_DISCARD, 0, "可写盘声明 DISCARD");
+        assert_eq!(t::config(&dev, 40, 4), DISCARD_SEGS as u64);
+        assert_eq!(t::config(&dev, 44, 4), DISCARD_ALIGN as u64, "按 4 KiB 对齐");
+        #[cfg(unix)]
+        let before = allocated(&image.0);
+
+        let (hdr, segs, status) = (0x4001_0000u64, 0x4002_0000u64, 0x4003_0000u64);
+        let status_buf = Buf { addr: status, len: 1, writable: true };
+        let submit = |drv: &mut Driver, list: &[[u8; 16]]| {
+            let bytes: Vec<u8> = list.concat();
+            mem.write(segs, &bytes).unwrap();
+            mem.write_obj(status, 0xffu8).unwrap();
+            let h = drv.submit(&[
+                header(&mem, hdr, T_DISCARD, 0),
+                Buf { addr: segs, len: bytes.len() as u32, writable: false },
+                status_buf,
+            ]);
+            t::notify(&dev, 0);
+            assert_eq!(wait_used(drv), (h, 1));
+            mem.read_obj::<u8>(status).unwrap()
+        };
+
+        // 两段：扇区 1..1025（头尾都没按 4 KiB 对齐，中间整块的 504 KiB 还掉），和扇区 1536 起的 256 KiB。
+        assert_eq!(submit(&mut drv, &[discard_seg(1, 1024, 0), discard_seg(1536, 512, 0)]), S_OK);
+        let mut file = std::fs::File::open(&image.0).unwrap();
+        let mut on_disk = vec![0u8; 1 << 20];
+        file.read_exact(&mut on_disk).unwrap();
+        let want = |i: usize| (i / 512 + i % 251) as u8;
+        // 不满一块的头（扇区 1..8）和尾（扇区 1024）原样留着。
+        assert!((512..4096).all(|i| on_disk[i] == want(i)), "头上不满一块的留着");
+        assert!((4096..1024 * 512).all(|i| on_disk[i] == 0), "整块的读回零");
+        assert!((1024 * 512..1025 * 512).all(|i| on_disk[i] == want(i)), "尾上不满一块的留着");
+        assert!((1536 * 512..2048 * 512).all(|i| on_disk[i] == 0));
+        #[cfg(target_os = "macos")]
+        {
+            let freed = before - allocated(&image.0);
+            assert!(freed >= (504 + 256) << 10, "APFS 上空间真的还掉了：{freed} 字节");
+        }
+
+        // 标志位非零（那是 WRITE_ZEROES 的）、越界、段表长度不对。
+        assert_eq!(submit(&mut drv, &[discard_seg(0, 8, 1)]), S_UNSUPP);
+        assert_eq!(submit(&mut drv, &[discard_seg(2040, 16, 0)]), S_IOERR);
+        assert_eq!(submit(&mut drv, &[[0u8; 16]; DISCARD_SEGS as usize + 1]), S_IOERR);
     }
 }

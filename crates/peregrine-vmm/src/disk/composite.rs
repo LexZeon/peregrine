@@ -396,6 +396,31 @@ impl Disk for CompositeDisk {
         Ok(())
     }
 
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        let end = check_range(offset, len, self.size)?;
+        if offset == end {
+            return Ok(());
+        }
+        let mut index = self.locate(offset);
+        let mut pos = offset;
+        // 只转给可写的成员盘；分区表、空隙、只读分区上的就忽略（DISCARD 只是提示）。
+        while pos < end {
+            let region = &self.regions[index];
+            let next = self.regions[index + 1].start.min(end);
+            if let Kind::Member(member) = region.kind {
+                let member = &self.members[member];
+                if member.writable {
+                    member.disk.discard(pos - region.start, next - pos)?;
+                    // 打洞改的是文件的块映射，下一次 FLUSH 要把它落盘。
+                    member.dirty.store(true, Ordering::Release);
+                }
+            }
+            pos = next;
+            index += 1;
+        }
+        Ok(())
+    }
+
     fn flush(&self) -> io::Result<()> {
         let mut result = Ok(());
         for member in self.members.iter().filter(|m| m.writable) {
@@ -654,6 +679,25 @@ mod tests {
         // 越界。
         let mut buf = [0u8; 1024];
         assert!(f.disk.read_exact_at(size as u64 - 512, &mut buf).is_err());
+    }
+
+    #[test]
+    fn discards_reach_writable_members_only() {
+        let f = sample();
+        let parts = f.disk.partitions().to_vec();
+        let (boot, misc, userdata) = (&parts[0], &parts[1], &parts[2]);
+        // 从盘头（分区表）一直到 userdata 里 8 KiB：分区表、只读的 boot_a、空隙都跳过，
+        // misc 整个、userdata 的开头按各自的偏移收到。
+        f.disk.discard(0, userdata.offset + 8192).unwrap();
+        assert!(f.members[0].discards.lock().unwrap().is_empty(), "只读分区不碰");
+        assert_eq!(*f.members[1].discards.lock().unwrap(), [(0, misc.size)]);
+        assert_eq!(*f.members[2].discards.lock().unwrap(), [(0, 8192)]);
+        assert!(boot.offset > 0);
+        // 打过洞的成员下次 FLUSH 要落盘。
+        f.disk.flush().unwrap();
+        assert_eq!(f.members[1].flushes.load(Ordering::Relaxed), 1);
+        assert_eq!(f.members[2].flushes.load(Ordering::Relaxed), 1);
+        assert!(f.disk.discard(f.disk.size() - 512, 1024).is_err(), "越界");
     }
 
     #[test]

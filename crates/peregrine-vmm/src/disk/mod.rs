@@ -58,6 +58,13 @@ pub trait Disk: Send + Sync + 'static {
     /// 把已写入的数据交给存储设备。
     fn flush(&self) -> io::Result<()>;
 
+    /// 客户机说 `offset` 起 `len` 字节不再用了（virtio-blk 的 DISCARD，安卓删文件后 TRIM 时发）：
+    /// 能把背后的空间还给主机就还掉。这只是提示——virtio 不承诺之后读回零，内容随便——
+    /// 所以还不了的后端（只读盘、COW 层）什么都不做也是对的。
+    fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
+
     /// 读满一段主机侧的缓冲区。给镜像解析、导出、测试这类不在客户机 IO 路径上的调用方用，
     /// 省得它们自己拼 [`IoBuf`]、写 `unsafe`。
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {

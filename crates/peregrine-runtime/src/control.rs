@@ -414,6 +414,7 @@ mod server {
                     "irqs": p.irqs, "irq_ns": p.irq_nanos,
                     "writes": p.writes, "write_ns": p.write_nanos,
                     "flushes": p.flushes, "flush_ns": p.flush_nanos,
+                    "discards": p.discards, "discard_ns": p.discard_nanos,
                 });
                 let b = t.boost.status();
                 let ms = |d: std::time::Duration| d.as_millis() as u64;

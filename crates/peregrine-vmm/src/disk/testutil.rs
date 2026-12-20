@@ -38,6 +38,8 @@ pub struct MemDisk {
     pub reads: AtomicUsize,
     pub writes: AtomicUsize,
     pub flushes: AtomicUsize,
+    /// 收到的 discard（偏移、长度）。
+    pub discards: Mutex<Vec<(u64, u64)>>,
 }
 
 impl MemDisk {
@@ -48,6 +50,7 @@ impl MemDisk {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             flushes: AtomicUsize::new(0),
+            discards: Mutex::new(Vec::new()),
         }
     }
 
@@ -59,6 +62,12 @@ impl MemDisk {
 impl Disk for MemDisk {
     fn size(&self) -> u64 {
         self.data.lock().unwrap().len() as u64
+    }
+
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        check_range(offset, len, self.size())?;
+        self.discards.lock().unwrap().push((offset, len));
+        Ok(())
     }
 
     fn read_only(&self) -> bool {

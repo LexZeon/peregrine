@@ -123,6 +123,14 @@ peregrine boot --image <镜像目录> --instance <实例目录> --quiet
 4 MiB 整块，和 Cuttlefish 官方的 crosvm 一样）。`info` 的 `memory`：`footprint_mb` 是进程现在占的（活动监视器里那个数），
 `balloon.returned_mb` 是累计还了多少（同一块用完再空出来会再还）。Windows 上没加（没实测过）。
 
+磁盘空间回收（只在 macOS 上真还，`virtio/blk.rs` 的 DISCARD、`disk/file.rs` 的 `punch_hole`）：块设备向安卓声明
+DISCARD（每段最多 2 GiB、一次 32 段、按 4 KiB 对齐），安卓的 `/data` 是带 `discard` 选项的 f2fs，删了文件攒一批（约 25 秒）
+就发下来；组合盘转给可写的分区，文件盘用 `fcntl(F_PUNCHHOLE)` 在 APFS 上打洞，稀疏的 `userdata.img` 当场缩回去。
+头尾不满 4 KiB 的不打（DISCARD 只是提示）；只读分区、COW 层、Windows 上什么都不做。实测写 1 GB 再删，约 25 秒后
+`userdata.img` 从 1228 MB 回到 186 MB，打洞共 62 毫秒。**只管以后删的**：升级前（v0.1.0 及以前，没有 DISCARD 时）删掉的
+数据 f2fs 认为早就空着、不会再发，`sm fstrim` 对 `/data` 也报 0 字节；要收回只能在安卓里写一个大文件占满空闲空间再删掉。
+`info` 的 `blk.discards` / `discard_ns` 是收到的回收请求数和打洞耗时。
+
 多开（`instances.rs`）：每台安卓就是 `~/.peregrine/instances/<名字>` 一个目录，`-i` / `--instance` 给一个合法的名字
 （1 到 40 个字，不含 `/ \ : * ? " < > |`，中文可以）就是这个目录，给路径就是那个路径。`peregrine instance list [--json]`
 （最近用过的在前，带磁盘实际占用和运行中的进程号）、`create <名字>`、`copy <从> <名字>`（用 APFS 的克隆，

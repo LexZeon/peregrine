@@ -129,7 +129,24 @@ impl Disk for FileDisk {
     fn flush(&self) -> io::Result<()> {
         flush(&self.file)
     }
+
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let end = offset.saturating_add(len).min(self.size);
+        // 打洞要按文件系统的块对齐（APFS 是 4 KiB，不对齐就报 EINVAL）：只打完整落在里面的块，
+        // 头尾不满一块的留着——DISCARD 只是提示，留着不影响正确性。
+        let (start, end) = (offset.div_ceil(HOLE_ALIGN) * HOLE_ALIGN, end / HOLE_ALIGN * HOLE_ALIGN);
+        if start >= end {
+            return Ok(());
+        }
+        os::punch_hole(&self.file, start, end - start)
+    }
 }
+
+/// 打洞的对齐单位。APFS 的块是 4 KiB；块设备也按 4 KiB 告诉安卓对齐（blk.rs 的 DISCARD_ALIGN）。
+const HOLE_ALIGN: u64 = 4096;
 
 /// 把一段主机侧的缓冲区读满 / 写完。只给打开镜像、落盘元数据这些冷路径用。
 pub(crate) fn read_exact_at(file: &HostFile, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -227,6 +244,24 @@ mod os {
                 done += r;
             }
         }
+        Ok(())
+    }
+
+    /// 把一段换成空洞：数据丢掉，占的磁盘空间当场还给文件系统，读回来是零。
+    #[cfg(target_os = "macos")]
+    pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
+        let hole = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: offset as i64, fp_length: len as i64 };
+        // SAFETY：描述符在 `file` 存活期间有效；参数结构体是本地变量，调用期间有效。
+        loop {
+            if let Some(r) = check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } as isize) {
+                return r.map(|_| ());
+            }
+        }
+    }
+
+    /// 别的 unix（只在开发时编译到）不还空间：DISCARD 只是提示。
+    #[cfg(not(target_os = "macos"))]
+    pub fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
 
@@ -437,6 +472,11 @@ mod os {
             done += n;
             offset += n as u64;
         }
+        Ok(())
+    }
+
+    /// Windows 上还没做（2026-12-11 起暂停）：要 FSCTL_SET_ZERO_DATA，而且文件得是稀疏的才真还空间。
+    pub fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
 
