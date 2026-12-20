@@ -720,11 +720,12 @@ mod tests {
         let want = |i: usize| (i / 512 + i % 251) as u8;
         // 不满一块的头（扇区 1..8）和尾（扇区 1024）原样留着。
         assert!((512..4096).all(|i| on_disk[i] == want(i)), "头上不满一块的留着");
-        assert!((4096..1024 * 512).all(|i| on_disk[i] == 0), "整块的读回零");
         assert!((1024 * 512..1025 * 512).all(|i| on_disk[i] == want(i)), "尾上不满一块的留着");
-        assert!((1536 * 512..2048 * 512).all(|i| on_disk[i] == 0));
+        // 整块的在 macOS 上打成了洞、读回零；别的系统不打洞（DISCARD 之后读到什么规范没规定）。
         #[cfg(target_os = "macos")]
         {
+            assert!((4096..1024 * 512).all(|i| on_disk[i] == 0), "整块的读回零");
+            assert!((1536 * 512..2048 * 512).all(|i| on_disk[i] == 0));
             let freed = before - allocated(&image.0);
             assert!(freed >= (504 + 256) << 10, "APFS 上空间真的还掉了：{freed} 字节");
         }
